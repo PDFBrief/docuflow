@@ -5,12 +5,16 @@ import { Icon } from '../common/Icon'
 import { PersonalFileTree } from '../../features/preparation/PersonalFileTree'
 
 export type SidebarProps = {
+  workspaceLoading: boolean
+  workspaceError: string
+  onWorkspaceRetry: () => void
+  uploadingNoticeIds: string[]
   user: AuthUser | null
   checkingAuth: boolean
   notices: Notice[]
   documents: Record<string, Doc[]>
   selectedNoticeId: string | null
-  selectedFileId: number | null
+  selectedFileId: string | null
   search: string
   onSearch: (value: string) => void
   onNavigate: (tab: WorkspaceTab) => void
@@ -22,6 +26,9 @@ export type SidebarProps = {
   onClose: () => void
 }
 export function Sidebar({
+  workspaceLoading,
+  workspaceError,
+  onWorkspaceRetry,
   user,
   checkingAuth,
   onNavigate,
@@ -58,7 +65,8 @@ export function Sidebar({
         </div>
       ) : user ? (
         <>
-          <PersonalFileTree {...tree} />
+          {workspaceError && <div className="workspace-load-error" role="alert">{workspaceError}<Button onClick={onWorkspaceRetry}>다시 불러오기</Button></div>}
+          {workspaceLoading && !tree.notices.length ? <div className="sidebar-auth-pending" role="status">준비 목록을 불러오는 중…</div> : <PersonalFileTree {...tree} />}
           <div className="sidebar-account">
             <span className="avatar">{user.username.slice(0, 1)}</span>
             <span title={user.username}>{user.username}</span>

@@ -32,12 +32,11 @@ export async function fetchNotices(
     throw new Error('공고 응답 형식을 확인할 수 없습니다.')
   return {
     ...body,
-    items: body.items.map((item: Notice) => ({
-      ...item,
-      field: item.category,
-      area: item.regions.join(' · '),
-      period: periodLabel(item),
-      days: deadlineLabel(item),
-    })),
+    items: body.items.map(decorateNotice),
   }
+}
+
+export function decorateNotice(item: Notice): Notice {
+  return { ...item, field: item.category, area: item.regions.join(' · '),
+    period: periodLabel(item), days: deadlineLabel(item) }
 }

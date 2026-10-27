@@ -42,11 +42,17 @@ export type NoticeResponse = {
   truncated: boolean
 }
 export type Doc = {
-  id: number
+  id: string
   name: string
   size: string
   category: string
-  relativePath?: string
+  relativePath: string
+  downloadUrl: string
+  byteSize: number
+  versionId: string
+  versionNumber: number
+  processingStatus: string
+  createdAt: string
 }
 export type WorkspaceTab = 'browse' | 'saved'
 export type NoticeFilters = {

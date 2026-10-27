@@ -12,11 +12,11 @@ import type { AuthState } from './types/auth'
 import type { Notice } from './types/workspace'
 
 function WorkspaceApp({ auth }: { auth: AuthState }) {
-  const workspace = useWorkspace()
+  const workspace = useWorkspace(auth.user?.id || null)
   const explorer = useNoticeExplorer()
   const [treeSearch, setTreeSearch] = useState('')
   const [loginOpen, setLoginOpen] = useState(false)
-  const [selectedFileId, setSelectedFileId] = useState<number | null>(null)
+  const [selectedFileId, setSelectedFileId] = useState<string | null>(null)
   const savedResults = filterSaved(workspace.savedNotices, explorer.filters)
   const savedPage = Math.min(
     explorer.filters.page,
@@ -40,6 +40,10 @@ function WorkspaceApp({ auth }: { auth: AuthState }) {
   return (
     <>
       <AppLayout
+        workspaceLoading={workspace.loading}
+        workspaceError={workspace.error}
+        onWorkspaceRetry={workspace.reload}
+        uploadingNoticeIds={workspace.uploadingNoticeIds}
         user={auth.user}
         checkingAuth={auth.checking}
         title={
@@ -85,6 +89,7 @@ function WorkspaceApp({ auth }: { auth: AuthState }) {
       >
         {workspace.activeNotice && auth.user ? (
           <PreparationPage
+            uploading={workspace.uploadingNoticeIds.includes(workspace.activeNotice.id)}
             notice={workspace.activeNotice}
             documents={workspace.activeDocuments}
             selectedFileId={selectedFileId}

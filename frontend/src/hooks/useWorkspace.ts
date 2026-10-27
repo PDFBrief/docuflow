@@ -1,146 +1,142 @@
 import { useEffect, useRef, useState } from 'react'
-import { initialCategories } from '../data/notices'
 import type { Doc, Notice, WorkspaceTab } from '../types/workspace'
+import { deleteDocument, fetchPreparations, savePreparation, uploadDocument } from '../services/preparations'
 
-export function useWorkspace() {
+export function useWorkspace(userId: string | null) {
   const [tab, setTab] = useState<WorkspaceTab>('browse')
   const [savedNotices, setSavedNotices] = useState<Notice[]>([])
   const [activeNotice, setActiveNotice] = useState<Notice | null>(null)
-  const selected = activeNotice?.id ?? null
   const [documents, setDocuments] = useState<Record<string, Doc[]>>({})
-  const [categories, setCategories] = useState(initialCategories)
+  const [loading, setLoading] = useState(Boolean(userId))
+  const [error, setError] = useState('')
+  const [refreshKey, setRefreshKey] = useState(0)
+  const [uploadCounts, setUploadCounts] = useState<Record<string, number>>({})
   const [toast, setToast] = useState('')
   const toastTimer = useRef<ReturnType<typeof window.setTimeout> | null>(null)
-
-  useEffect(
-    () => () => {
+  const generation = useRef(0)
+  const alive = useRef(true)
+  const requests = useRef(new Set<AbortController>())
+  useEffect(() => {
+    alive.current = true
+    const activeRequests = requests.current
+    return () => {
+      alive.current = false
+      activeRequests.forEach((controller) => controller.abort())
       if (toastTimer.current !== null) window.clearTimeout(toastTimer.current)
-    },
-    [],
-  )
-
+    }
+  }, [])
+  useEffect(() => {
+    if (!userId) return
+    const controller = new AbortController()
+    const snapshotGeneration = generation.current
+    fetchPreparations(controller.signal)
+      .then((items) => {
+        if (controller.signal.aborted) return
+        // A completed save/upload/delete makes an earlier snapshot stale. Fetch it again.
+        if (snapshotGeneration !== generation.current) {
+          setRefreshKey((value) => value + 1)
+          return
+        }
+        setSavedNotices(items.map((item) => item.notice))
+        setDocuments(Object.fromEntries(items.map((item) => [item.notice.id, item.documents])))
+        setError('')
+        setLoading(false)
+      })
+      .catch((reason) => {
+        if (!controller.signal.aborted) {
+          setError(reason instanceof Error ? reason.message : '준비 목록을 불러오지 못했습니다.')
+          setLoading(false)
+        }
+      })
+    return () => controller.abort()
+  }, [userId, refreshKey])
   const notify = (message: string) => {
+    if (!alive.current) return
     if (toastTimer.current !== null) window.clearTimeout(toastTimer.current)
     setToast(message)
-    toastTimer.current = window.setTimeout(() => setToast(''), 3500)
+    toastTimer.current = window.setTimeout(() => setToast(''), 4000)
   }
-
-  const navigate = (nextTab: WorkspaceTab) => {
-    setTab(nextTab)
-    setActiveNotice(null)
+  const requestController = () => {
+    const controller = new AbortController()
+    requests.current.add(controller)
+    return controller
   }
-
-  const saveNotice = (notice: Notice) => {
-    setSavedNotices((previous) =>
-      previous.some((n) => n.id === notice.id)
-        ? previous
-        : [...previous, notice],
-    )
-    notify('내 준비 목록에 추가했어요.')
+  const rememberNotice = (notice: Notice) => setSavedNotices((previous) =>
+    previous.some((saved) => saved.id === notice.id) ? previous : [...previous, notice])
+  const saveNotice = async (notice: Notice) => {
+    if (!userId) return
+    const controller = requestController()
+    try {
+      const saved = await savePreparation(notice.id, controller.signal)
+      if (!alive.current || controller.signal.aborted) return
+      generation.current += 1
+      rememberNotice(saved.notice)
+      setDocuments((previous) => previous[notice.id] ? previous : { ...previous, [notice.id]: saved.documents })
+      notify('내 준비 목록에 저장했어요.')
+    } catch (reason) {
+      if (!controller.signal.aborted) notify(reason instanceof Error ? reason.message : '준비 목록에 저장하지 못했습니다.')
+    } finally { requests.current.delete(controller) }
   }
-
-  const openNotice = (notice: Notice) => {
-    setActiveNotice(notice)
-    setTab('saved')
-  }
-
-  const receiveFiles = (files: FileList | null, notice = activeNotice) => {
-    if (!files?.length || !notice) return
-    const targetId = notice.id
-    const supported = /\.(zip|pdf|png|jpg|jpeg|hwp|hwpx|docx|xlsx|pptx)$/i
-    const accepted = Array.from(files).filter((file) =>
-      supported.test(file.name),
-    )
-    const added = accepted.map((file, index) => ({
-      id: Date.now() + index,
-      name: file.name,
-      relativePath: file.webkitRelativePath || file.name,
-      size:
-        file.size < 1048576
-          ? (file.size / 1024).toFixed(1) + ' KB'
-          : (file.size / 1048576).toFixed(1) + ' MB',
-      category: '미분류',
-    }))
-    if (added.length) {
-      setSavedNotices((previous) =>
-        previous.some((saved) => saved.id === notice.id) ? previous : [...previous, notice],
-      )
+  const receiveFiles = async (files: FileList | null, notice = activeNotice) => {
+    if (!files?.length || !notice || !userId) return
+    // Copy immediately: the input is reset as soon as this handler returns.
+    const selected = Array.from(files)
+    const accepted = selected.filter((file) => /\.(zip|pdf|png|jpg|jpeg|hwp|hwpx|docx|xlsx|pptx)$/i.test(file.name))
+    if (!accepted.length) { notify('지원하는 형식의 파일을 선택해 주세요.'); return }
+    const controller = requestController()
+    setUploadCounts((previous) => ({ ...previous, [notice.id]: (previous[notice.id] || 0) + 1 }))
+    let count = 0
+    let failure = ''
+    try {
+      for (const file of accepted) {
+        if (controller.signal.aborted) break
+        try {
+          const document = await uploadDocument(notice.id, file, controller.signal)
+          if (!alive.current || controller.signal.aborted) return
+          generation.current += 1
+          rememberNotice(notice)
+          setDocuments((previous) => {
+            const current = previous[notice.id] || []
+            return { ...previous, [notice.id]: current.some((doc) => doc.id === document.id)
+              ? current.map((doc) => doc.id === document.id ? document : doc) : [...current, document] }
+          })
+          count += 1
+        } catch (reason) {
+          if (controller.signal.aborted) return
+          failure = reason instanceof Error ? reason.message : '파일을 저장하지 못했습니다.'
+        }
+      }
+      const skipped = selected.length - count
+      notify(skipped ? count + '개 저장 · ' + skipped + '개 제외/실패. ' + (failure || '지원하지 않는 파일 형식입니다.') : count + '개 파일을 저장했어요.')
+    } finally {
+      requests.current.delete(controller)
+      if (alive.current) setUploadCounts((previous) => ({ ...previous, [notice.id]: Math.max(0, (previous[notice.id] || 1) - 1) }))
     }
-    setDocuments((previous) => ({
-      ...previous,
-      [targetId]: [...(previous[targetId] || []), ...added],
-    }))
-    notify(
-      accepted.length === files.length
-        ? '파일을 목록에 추가했어요. 이 화면에서는 서버에 전송되지 않아요.'
-        : '지원하지 않는 형식은 제외했어요.',
-    )
   }
-
-  const changeDocumentCategory = (id: number, category: string) => {
-    if (selected === null) return
-    setDocuments((previous) => ({
-      ...previous,
-      [selected]: (previous[selected] || []).map((doc) =>
-        doc.id === id ? { ...doc, category } : doc,
-      ),
-    }))
+  const removeDocument = async (id: string) => {
+    const noticeId = activeNotice?.id
+    if (!noticeId) return
+    const doc = documents[noticeId]?.find((item) => item.id === id)
+    if (!doc) return
+    const controller = requestController()
+    try {
+      await deleteDocument(doc.downloadUrl, controller.signal)
+      if (!alive.current || controller.signal.aborted) return
+      generation.current += 1
+      setDocuments((previous) => ({ ...previous, [noticeId]: (previous[noticeId] || []).filter((item) => item.id !== id) }))
+      notify('파일을 삭제했어요.')
+    } catch (reason) {
+      if (!controller.signal.aborted) notify(reason instanceof Error ? reason.message : '파일을 삭제하지 못했습니다.')
+    } finally { requests.current.delete(controller) }
   }
-
-  const removeDocument = (id: number) => {
-    if (selected === null) return
-    setDocuments((previous) => ({
-      ...previous,
-      [selected]: (previous[selected] || []).filter((doc) => doc.id !== id),
-    }))
-  }
-
-  const addCategory = (category: string) => {
-    const name = category.trim()
-    if (!name || name === '미분류') return
-    setCategories((previous) =>
-      previous.includes(name) ? previous : [...previous, name],
-    )
-  }
-
-  const removeCategory = (category: string) => {
-    setCategories((previous) => previous.filter((value) => value !== category))
-    setDocuments((previous) =>
-      Object.fromEntries(
-        Object.entries(previous).map(([id, docs]) => [
-          id,
-          docs.map((doc) =>
-            doc.category === category ? { ...doc, category: '미분류' } : doc,
-          ),
-        ]),
-      ),
-    )
-  }
-
-  const activeDocuments = selected === null ? [] : documents[selected] || []
-  const documentCount = Object.values(documents).reduce(
-    (count, docs) => count + docs.length,
-    0,
-  )
-
   return {
-    tab,
-    savedNotices,
-    categories,
-    toast,
-    activeNotice,
-    activeDocuments,
-    documentCount,
-    documents,
-    notify,
-    navigate,
-    saveNotice,
-    openNotice,
-    receiveFiles,
-    changeDocumentCategory,
-    removeDocument,
-    addCategory,
-    removeCategory,
+    tab, savedNotices, activeNotice, documents, toast, loading, error, notify,
+    uploadingNoticeIds: Object.keys(uploadCounts).filter((id) => uploadCounts[id] > 0),
+    activeDocuments: activeNotice ? documents[activeNotice.id] || [] : [],
+    reload: () => { setLoading(true); setError(''); setRefreshKey((value) => value + 1) },
+    navigate: (nextTab: WorkspaceTab) => { setTab(nextTab); setActiveNotice(null) },
+    openNotice: (notice: Notice) => { setActiveNotice(notice); setTab('saved') },
     closeNotice: () => setActiveNotice(null),
+    saveNotice, receiveFiles, removeDocument,
   }
 }

@@ -143,7 +143,7 @@ DB 통합 10개와 기존 공고 조회 검사 8개를 통과했습니다.
 ## 이번 범위
 
 테이블·연결 설정·마이그레이션 구성까지 완료했습니다.
-로그인과 공고 정기 수집·공식 첨부 원본 저장을 DB에 연결했습니다. 회원가입 API, 개인 준비 목록·문서 업로드·OCR·RAG·Agent 실행은 아직 연결 전입니다.
+로그인과 공고 정기 수집·공식 첨부 원본 저장을 DB에 연결했습니다. 개인 준비 목록·문서 업로드·원본 다운로드·삭제도 연결했습니다. 회원가입 API와 실제 OCR·RAG·Agent 실행은 아직 연결 전입니다.
 
 공고 수집 상태 테이블 notice_sync_state와 documents 다운로드 상태 필드는 0002_notice_sync 마이그레이션으로 추가합니다. 자세한 설정은 [공고 정기 수집](notice-collection.md)을 참고하세요.
 
@@ -156,3 +156,5 @@ SESSION_TTL_SECONDS, SESSION_COOKIE_SECURE, AUTH_ALLOWED_ORIGINS로 설정합니
 ## 공고별 채팅
 
 0003_agent_chat에 agent_conversations와 agent_conversation_messages를 추가했습니다. 사용자·공고별 독립 기록을 저장하고 기존 agent_messages(실행 로그)와 수명을 분리합니다. [채팅 설계와 API](agent-chat.md)를 참고하세요.
+
+개인 파일과 준비 공간의 소유권·버전·원본 저장 방식은 [개인 저장 문서](private-storage.md)를 참고하세요.

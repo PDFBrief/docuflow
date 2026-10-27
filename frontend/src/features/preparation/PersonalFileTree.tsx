@@ -8,10 +8,11 @@ import { buildFileTree, countTreeFiles } from './fileTree'
 import type { FileTreeNode } from './fileTree'
 
 type Props = {
+  uploadingNoticeIds: string[]
   notices: Notice[]
   documents: Record<string, Doc[]>
   selectedNoticeId: string | null
-  selectedFileId: number | null
+  selectedFileId: string | null
   search: string
   onSearch: (value: string) => void
   onNoticeSelect: (notice: Notice) => void
@@ -19,6 +20,7 @@ type Props = {
   onUploadFiles: (notice: Notice, files: FileList | null) => void
 }
 export function PersonalFileTree({
+  uploadingNoticeIds,
   notices,
   documents,
   selectedNoticeId,
@@ -146,6 +148,7 @@ export function PersonalFileTree({
               <span className="tree-count">{countTreeFiles(node)}</span>
               <Button
                 className="tree-upload-button"
+                disabled={uploadingNoticeIds.includes(node.notice.id)}
                 aria-label={node.name + ' 서류 업로드'}
                 title="서류 업로드"
                 onClick={(event) => {
@@ -155,7 +158,7 @@ export function PersonalFileTree({
                 }}
               >
                 <Icon name="upload" size={13} />
-                <span>업로드</span>
+                <span>{uploadingNoticeIds.includes(node.notice.id) ? '저장 중' : '업로드'}</span>
               </Button>
             </>
           )}

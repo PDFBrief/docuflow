@@ -3,9 +3,9 @@ import { Button } from '../../components/common/Button'
 import { Icon } from '../../components/common/Icon'
 
 type DocumentListProps = {
-  selectedFileId?: number | null
+  selectedFileId?: string | null
   documents: Doc[]
-  onRemove: (id: number) => void
+  onRemove: (id: string) => void
 }
 
 export function DocumentList({
@@ -19,7 +19,7 @@ export function DocumentList({
         <h3>
           업로드 파일 <span>{documents.length}</span>
         </h3>
-        <span>현재 화면에서만 보관됩니다</span>
+        <span>서버에 안전하게 저장됩니다</span>
       </div>
       {documents.length === 0 ? (
         <div className="empty-files">
@@ -40,8 +40,8 @@ export function DocumentList({
                 <Icon name="file" />
               </span>
               <div className="file-name">
-                <strong>{doc.name}</strong>
-                <small>{doc.size}</small>
+                <a className="document-download" href={doc.downloadUrl} title="원본 다운로드"><strong>{doc.name}</strong></a>
+                <small>{doc.size}{doc.versionNumber > 1 ? ' · 버전 ' + doc.versionNumber : ''}</small>
               </div>
               <span className="document-category-label">{doc.category}</span>
               <Button

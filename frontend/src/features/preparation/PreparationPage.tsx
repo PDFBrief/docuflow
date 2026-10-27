@@ -8,15 +8,17 @@ import { DocumentUpload } from './DocumentUpload'
 import { PreparationSteps } from './PreparationSteps'
 
 type PreparationPageProps = {
+  uploading: boolean
   notice: Notice
-  selectedFileId?: number | null
+  selectedFileId?: string | null
   documents: Doc[]
   onBack: () => void
   onFilesSelected: (files: FileList | null) => void
-  onRemoveDocument: (id: number) => void
+  onRemoveDocument: (id: string) => void
 }
 
 export function PreparationPage({
+  uploading,
   notice: active,
   documents,
   selectedFileId,
@@ -52,7 +54,7 @@ export function PreparationPage({
             action={<span>공고별로 안전하게 정리</span>}
             description="이 공고에 사용할 신청서와 증빙자료를 한곳에 모아보세요."
           >
-            <DocumentUpload onFilesSelected={onFilesSelected} />
+            <DocumentUpload uploading={uploading} onFilesSelected={onFilesSelected} />
             <DocumentList
               selectedFileId={selectedFileId}
               documents={documents}

@@ -91,7 +91,7 @@ export function NoticeListPage({
             ? '저장된 ' +
               data.scannedCount.toLocaleString() +
               '건에서 검색 · 매일 14시 갱신'
-            : '담은 공고와 업로드 목록은 새로고침 시 초기화됩니다'}
+            : '준비 목록과 파일은 계정에 저장됩니다'}
         </span>
       </div>
       <div aria-live="polite" className="sr-only">
