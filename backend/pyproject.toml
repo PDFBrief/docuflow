@@ -1,0 +1,9 @@
+[project]
+name = "autodocument-backend"
+version = "0.1.0"
+description = "AutoDocument FastAPI backend"
+requires-python = ">=3.12,<3.15"
+dependencies = ["fastapi[standard]>=0.115,<1"]
+
+[tool.fastapi]
+entrypoint = "app.main:app"

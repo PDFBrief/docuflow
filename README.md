@@ -1,0 +1,39 @@
+# AutoDocument
+
+React + TypeScript + Tailwind CSS 프론트엔드와 FastAPI 백엔드 기본 프로젝트입니다.
+
+## 실행
+
+프로젝트 루트에서 터미널 두 개를 열어 각각 실행합니다.
+
+### 백엔드
+
+Python 3.12~3.14와 uv를 사용합니다.
+
+```powershell
+cd backend
+uv sync
+uv run uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+### 프론트엔드
+
+```powershell
+cd frontend
+npm ci
+npm run dev
+```
+
+- 시작 화면: http://localhost:5173
+- API 문서: http://127.0.0.1:8000/docs
+- 상태 확인: http://127.0.0.1:8000/api/health
+
+개발 중 /api 요청은 Vite 프록시가 백엔드로 전달합니다.
+배포 환경에서도 /api 경로를 백엔드로 연결해야 합니다.
+
+## 검증
+
+frontend 폴더에서 npm run build 및 npm run lint로 확인합니다.
+의존성 버전은 frontend/package-lock.json과 backend/uv.lock으로 관리합니다.
+
+현재 기본 화면과 API 연결 확인만 구현되어 있습니다.
