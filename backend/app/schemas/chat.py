@@ -1,0 +1,30 @@
+from datetime import datetime
+from typing import Literal
+from uuid import UUID
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+class ChatMessageInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    clientMessageId: UUID
+    content: str = Field(min_length=1, max_length=20000)
+
+    @field_validator("content")
+    @classmethod
+    def validate_content(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("Message cannot be blank")
+        return value
+
+class ChatMessage(BaseModel):
+    id: str
+    clientMessageId: UUID
+    role: Literal["user", "assistant"]
+    content: str
+    createdAt: datetime
+
+class ChatHistory(BaseModel):
+    conversationId: UUID | None
+    messages: list[ChatMessage]
+    hasMore: bool = False
+    agentAvailable: bool = False

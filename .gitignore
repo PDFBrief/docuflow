@@ -8,3 +8,8 @@ __pycache__/
 .env.*
 !.env.example
 *.log
+
+.work/
+
+# Downloaded announcement originals
+backend/storage/
