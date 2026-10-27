@@ -29,7 +29,7 @@ export function buildFileTree(
           .toLocaleLowerCase()
           .includes(query),
     )
-    if (!matching.length) return []
+    if (query && !matchesNotice && !matching.length) return []
     const root: FileTreeNode = {
       id: 'notice:' + notice.id,
       name: notice.title,

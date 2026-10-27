@@ -94,3 +94,31 @@ class AgentMessage(Base):
         sa.CheckConstraint("role IN ('user','assistant','tool','system')", name="role"),
         {"comment": "사용자별 실행에 격리된 대화·보완 질문·응답."},
     )
+
+
+class AgentConversation(Timestamps, Base):
+    __tablename__ = "agent_conversations"
+    id = uuid_pk()
+    owner_id = sa.Column(UUID(as_uuid=True), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    announcement_id = sa.Column(sa.String(64), sa.ForeignKey("announcements.id", ondelete="CASCADE"), nullable=False)
+    __table_args__ = (
+        sa.UniqueConstraint("owner_id", "announcement_id", name="uq_agent_conversations_owner_announcement"),
+        {"comment": "사용자와 지원공고별 독립 채팅방. 에이전트 실행 로그와 대화방 수명을 분리."},
+    )
+
+
+class AgentConversationMessage(Base):
+    __tablename__ = "agent_conversation_messages"
+    id = sa.Column(sa.BigInteger, sa.Identity(), primary_key=True)
+    conversation_id = sa.Column(UUID(as_uuid=True), sa.ForeignKey("agent_conversations.id", ondelete="CASCADE"), nullable=False)
+    client_message_id = sa.Column(UUID(as_uuid=True), nullable=False)
+    role = sa.Column(sa.String(16), nullable=False)
+    content = sa.Column(sa.Text, nullable=False)
+    created_at = sa.Column(sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now())
+    __table_args__ = (
+        sa.UniqueConstraint("conversation_id", "client_message_id", name="uq_conversation_messages_client"),
+        sa.Index("ix_conversation_messages_history", "conversation_id", "id"),
+        sa.CheckConstraint("role IN ('user','assistant')", name="role"),
+        sa.CheckConstraint("length(trim(content)) BETWEEN 1 AND 20000", name="content_length"),
+        {"comment": "공고별 채팅 기록. 클라이언트 메시지 ID로 중복 전송 방지."},
+    )

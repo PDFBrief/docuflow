@@ -46,3 +46,21 @@ class Preparation(Timestamps, Base):
         sa.CheckConstraint("status IN ('preparing','ready','archived')", name="status"),
         {"comment": "사용자가 담은 공고별 준비 공간. 파일 존재 여부와 담기 상태를 분리."},
     )
+
+
+class NoticeSyncState(Base):
+    __tablename__ = "notice_sync_state"
+    source = sa.Column(sa.String(32), primary_key=True)
+    status = sa.Column(sa.String(16), nullable=False, server_default="idle")
+    last_scheduled_date = sa.Column(sa.Date)
+    started_at = sa.Column(sa.DateTime(timezone=True))
+    finished_at = sa.Column(sa.DateTime(timezone=True))
+    upstream_total = sa.Column(sa.Integer, nullable=False, server_default="0")
+    notice_count = sa.Column(sa.Integer, nullable=False, server_default="0")
+    downloaded_count = sa.Column(sa.Integer, nullable=False, server_default="0")
+    failed_count = sa.Column(sa.Integer, nullable=False, server_default="0")
+    error_message = sa.Column(sa.Text)
+    __table_args__ = (
+        sa.CheckConstraint("status IN ('idle','running','completed','partial','failed')", name="status"),
+        {"comment": "한국시간 매일 14시 공고 수집의 영속 상태 및 요약. DB 잠금으로 중복 실행 방지."},
+    )

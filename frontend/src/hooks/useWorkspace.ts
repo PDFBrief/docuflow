@@ -44,8 +44,9 @@ export function useWorkspace() {
     setTab('saved')
   }
 
-  const receiveFiles = (files: FileList | null) => {
-    if (!files || selected === null) return
+  const receiveFiles = (files: FileList | null, notice = activeNotice) => {
+    if (!files?.length || !notice) return
+    const targetId = notice.id
     const supported = /\.(zip|pdf|png|jpg|jpeg|hwp|hwpx|docx|xlsx|pptx)$/i
     const accepted = Array.from(files).filter((file) =>
       supported.test(file.name),
@@ -60,9 +61,14 @@ export function useWorkspace() {
           : (file.size / 1048576).toFixed(1) + ' MB',
       category: '미분류',
     }))
+    if (added.length) {
+      setSavedNotices((previous) =>
+        previous.some((saved) => saved.id === notice.id) ? previous : [...previous, notice],
+      )
+    }
     setDocuments((previous) => ({
       ...previous,
-      [selected]: [...(previous[selected] || []), ...added],
+      [targetId]: [...(previous[targetId] || []), ...added],
     }))
     notify(
       accepted.length === files.length

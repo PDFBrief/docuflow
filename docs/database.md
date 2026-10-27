@@ -5,7 +5,7 @@
 - 접속: localhost:5432 / 사용자 postgres
 - 프로젝트 DB: docuflow (기본 postgres DB와 분리)
 - PostgreSQL: 18.6
-- 업무 테이블: 25개, 추가 관리 테이블: alembic_version
+- 업무 테이블: 28개, 추가 관리 테이블: alembic_version
 - 적용 버전: 0001_core
 - 테스트 계정·문서·공고는 남기지 않았습니다.
 - 비밀번호·DATABASE_URL은 Git에서 제외된 backend/.env에만 보관합니다.
@@ -143,11 +143,16 @@ DB 통합 10개와 기존 공고 조회 검사 8개를 통과했습니다.
 ## 이번 범위
 
 테이블·연결 설정·마이그레이션 구성까지 완료했습니다.
-로그인 API는 users/sessions와 연결했습니다. 회원가입 API, 준비 목록 영속화, 공고 수집의 DB 저장,
-문서 업로드·OCR·RAG·Agent 실행은 아직 이 테이블에 연결하지 않았습니다.
+로그인과 공고 정기 수집·공식 첨부 원본 저장을 DB에 연결했습니다. 회원가입 API, 개인 준비 목록·문서 업로드·OCR·RAG·Agent 실행은 아직 연결 전입니다.
+
+공고 수집 상태 테이블 notice_sync_state와 documents 다운로드 상태 필드는 0002_notice_sync 마이그레이션으로 추가합니다. 자세한 설정은 [공고 정기 수집](notice-collection.md)을 참고하세요.
 
 ## 로그인 API
 
 POST /api/auth/login은 username/password를 받아 Argon2 해시를 검증합니다. GET /api/auth/me는 현재 사용자 또는 user:null을 반환하며, POST /api/auth/logout은 세션을 폐기합니다. 세션 원문은 HttpOnly/SameSite=Lax 쿠키에만 전달하고 DB에는 SHA-256 해시를 저장합니다. 기본 만료는 8시간입니다.
 
 SESSION_TTL_SECONDS, SESSION_COOKIE_SECURE, AUTH_ALLOWED_ORIGINS로 설정합니다. HTTPS 배포 시 Secure 쿠키를 활성화하고 실제 프론트 주소를 허용 목록에 설정합니다. 로그인 시도 제한은 프로세스별 메모리 기준입니다. 여러 워커에 걸친 공유 제한은 별도 저장소가 필요합니다.
+
+## 공고별 채팅
+
+0003_agent_chat에 agent_conversations와 agent_conversation_messages를 추가했습니다. 사용자·공고별 독립 기록을 저장하고 기존 agent_messages(실행 로그)와 수명을 분리합니다. [채팅 설계와 API](agent-chat.md)를 참고하세요.

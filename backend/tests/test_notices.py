@@ -75,14 +75,14 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
     async def test_cached_requests_do_not_refetch(self):
         cached={"time":time.monotonic(),"rows":[row()],"total":1,"fetchedAt":"now"}
         with patch.dict(os.environ,{"BIZINFO_API_KEY":"test-key"}),patch.dict(service._cache,cached,clear=True),patch.object(service.httpx,"AsyncClient") as network:
-            first,second=await asyncio.gather(service.load_notices(),service.load_notices())
+            first,second=await asyncio.gather(service.fetch_notice_snapshot(),service.fetch_notice_snapshot())
             self.assertEqual(first["rows"],second["rows"])
             network.assert_not_called()
 
     async def test_missing_key_is_sanitized(self):
         with patch.dict(os.environ,{"BIZINFO_API_KEY":""}):
             with self.assertRaises(Exception) as context:
-                await service.load_notices()
+                await service.fetch_notice_snapshot()
             self.assertEqual(context.exception.status_code,503)
 
 if __name__ == "__main__":

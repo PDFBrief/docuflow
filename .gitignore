@@ -10,3 +10,6 @@ __pycache__/
 *.log
 
 .work/
+
+# Downloaded announcement originals
+backend/storage/

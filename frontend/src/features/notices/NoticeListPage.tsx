@@ -88,9 +88,9 @@ export function NoticeListPage({
         </h2>
         <span>
           {tab === 'browse' && data
-            ? '최근 ' +
+            ? '저장된 ' +
               data.scannedCount.toLocaleString() +
-              '건에서 검색 · 5분 캐시'
+              '건에서 검색 · 매일 14시 갱신'
             : '담은 공고와 업로드 목록은 새로고침 시 초기화됩니다'}
         </span>
       </div>

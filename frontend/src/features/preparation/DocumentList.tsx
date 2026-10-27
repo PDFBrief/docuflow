@@ -5,16 +5,12 @@ import { Icon } from '../../components/common/Icon'
 type DocumentListProps = {
   selectedFileId?: number | null
   documents: Doc[]
-  categories: string[]
-  onCategoryChange: (id: number, category: string) => void
   onRemove: (id: number) => void
 }
 
 export function DocumentList({
   documents,
   selectedFileId,
-  categories,
-  onCategoryChange,
   onRemove,
 }: DocumentListProps) {
   return (
@@ -47,16 +43,7 @@ export function DocumentList({
                 <strong>{doc.name}</strong>
                 <small>{doc.size}</small>
               </div>
-              <select
-                aria-label={doc.name + ' 분류'}
-                value={doc.category}
-                onChange={(e) => onCategoryChange(doc.id, e.target.value)}
-              >
-                <option>미분류</option>
-                {categories.map((category) => (
-                  <option key={category}>{category}</option>
-                ))}
-              </select>
+              <span className="document-category-label">{doc.category}</span>
               <Button
                 className="icon-button"
                 aria-label={doc.name + ' 삭제'}

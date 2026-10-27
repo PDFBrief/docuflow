@@ -28,7 +28,7 @@ def initialize(with_vectors=False):
     if with_vectors and not vector_available:
         raise RuntimeError("Server-side pgvector is not installed. Install the matching PostgreSQL extension first.")
     cfg = Config(str(ROOT / "alembic.ini"))
-    command.upgrade(cfg, "head" if with_vectors or vector_available else "0001_core")
+    command.upgrade(cfg, "head" if with_vectors or vector_available else "0003_agent_chat")
     with psycopg.connect(**params, dbname=url.database) as connection:
         count = connection.execute("SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tablename <> 'alembic_version'").fetchone()[0]
         revision = connection.execute("SELECT version_num FROM alembic_version").fetchone()[0]

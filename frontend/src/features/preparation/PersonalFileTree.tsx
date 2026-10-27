@@ -16,6 +16,7 @@ type Props = {
   onSearch: (value: string) => void
   onNoticeSelect: (notice: Notice) => void
   onFileSelect: (notice: Notice, doc: Doc) => void
+  onUploadFiles: (notice: Notice, files: FileList | null) => void
 }
 export function PersonalFileTree({
   notices,
@@ -26,10 +27,13 @@ export function PersonalFileTree({
   onSearch,
   onNoticeSelect,
   onFileSelect,
+  onUploadFiles,
 }: Props) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [focused, setFocused] = useState('')
   const tree = useRef<HTMLDivElement>(null)
+  const uploadInput = useRef<HTMLInputElement>(null)
+  const uploadNotice = useRef<Notice | null>(null)
   const roots = buildFileTree(notices, documents, search)
   const isExpanded = (node: FileTreeNode) =>
     expanded[node.id] ?? node.kind === 'notice'
@@ -60,7 +64,7 @@ export function PersonalFileTree({
     if (node.kind === 'file' && node.document)
       onFileSelect(node.notice, node.document)
     else {
-      if (node.children.length) toggle(node)
+      if (node.kind !== 'file') toggle(node)
       if (node.kind === 'notice') onNoticeSelect(node.notice)
     }
   }
@@ -85,12 +89,12 @@ export function PersonalFileTree({
     if (event.key === 'ArrowUp') focus(visible[Math.max(index - 1, 0)]?.node.id)
     if (event.key === 'Home') focus(visible[0]?.node.id)
     if (event.key === 'End') focus(visible.at(-1)?.node.id)
-    if (event.key === 'ArrowRight' && node.children.length) {
+    if (event.key === 'ArrowRight' && node.kind !== 'file') {
       if (search || isExpanded(node)) focus(node.children[0]?.id)
       else toggle(node)
     }
     if (event.key === 'ArrowLeft') {
-      if (!search && node.children.length && isExpanded(node)) toggle(node)
+      if (!search && node.kind !== 'file' && isExpanded(node)) toggle(node)
       else focus(visible[index]?.parent?.id)
     }
     if (event.key === 'Enter' || event.key === ' ') activate(node)
@@ -110,7 +114,7 @@ export function PersonalFileTree({
         role="treeitem"
         aria-label={node.name}
         aria-level={level}
-        aria-expanded={node.children.length ? open : undefined}
+        aria-expanded={node.kind !== 'file' ? open : undefined}
         aria-selected={selected}
         tabIndex={focusedId === node.id ? 0 : -1}
         data-key={node.id}
@@ -138,12 +142,31 @@ export function PersonalFileTree({
           )}
           <span className="tree-title">{node.name}</span>
           {node.kind === 'notice' && (
-            <span className="tree-count">{countTreeFiles(node)}</span>
+            <>
+              <span className="tree-count">{countTreeFiles(node)}</span>
+              <Button
+                className="tree-upload-button"
+                aria-label={node.name + ' 서류 업로드'}
+                title="서류 업로드"
+                onClick={(event) => {
+                  event.stopPropagation()
+                  uploadNotice.current = node.notice
+                  uploadInput.current?.click()
+                }}
+              >
+                <Icon name="upload" size={13} />
+                <span>업로드</span>
+              </Button>
+            </>
           )}
         </div>
-        {node.children.length > 0 && open && (
+        {(node.children.length > 0 || node.kind === 'notice') && open && (
           <div className="personal-tree-children" role="group">
-            {node.children.map((child) => render(child, level + 1))}
+            {node.children.length ? (
+              node.children.map((child) => render(child, level + 1))
+            ) : (
+              <div className="tree-empty-notice">서류를 업로드해 주세요.</div>
+            )}
           </div>
         )}
       </div>
@@ -151,6 +174,22 @@ export function PersonalFileTree({
   }
   return (
     <>
+      <input
+        ref={uploadInput}
+        type="file"
+        multiple
+        hidden
+        accept=".zip,.pdf,.png,.jpg,.jpeg,.hwp,.hwpx,.docx,.xlsx,.pptx"
+        onChange={(event) => {
+          const notice = uploadNotice.current
+          if (notice && event.target.files?.length) {
+            onUploadFiles(notice, event.target.files)
+            setExpanded((previous) => ({ ...previous, ['notice:' + notice.id]: true }))
+          }
+          event.target.value = ''
+          uploadNotice.current = null
+        }}
+      />
       <label className="explorer-search">
         <Icon name="search" size={16} />
         <input
@@ -171,7 +210,7 @@ export function PersonalFileTree({
         )}
       </label>
       <div className="explorer-caption">
-        <strong>MY FILES</strong>
+        <strong>준비 중인 공고</strong>
         <span>
           공고 {roots.length} · 파일{' '}
           {roots.reduce((count, root) => count + countTreeFiles(root), 0)}
@@ -189,18 +228,18 @@ export function PersonalFileTree({
           <div className="personal-tree-empty">
             <Icon name="folder" size={28} />
             <strong>
-              {search ? '검색 결과가 없어요' : '업로드한 서류가 없어요'}
+              {search ? '검색 결과가 없어요' : '준비 중인 공고가 없어요'}
             </strong>
             <p>
               {search
                 ? '공고명이나 파일명을 바꿔 검색해 보세요.'
-                : '공고에 파일을 추가하면 이곳에 폴더 구조로 표시됩니다.'}
+                : '지원사업에서 준비할 공고를 담아 주세요.'}
             </p>
           </div>
         )}
       </div>
       <div className="personal-tree-note">
-        내가 파일을 추가한 공고만 표시됩니다.
+        공고 옆 업로드 버튼으로 서류를 추가하세요.
       </div>
     </>
   )

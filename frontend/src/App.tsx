@@ -42,8 +42,6 @@ function WorkspaceApp({ auth }: { auth: AuthState }) {
       <AppLayout
         user={auth.user}
         checkingAuth={auth.checking}
-        tab={workspace.tab}
-        savedCount={workspace.savedNotices.length}
         title={
           workspace.activeNotice
             ? '신청 준비'
@@ -69,6 +67,9 @@ function WorkspaceApp({ auth }: { auth: AuthState }) {
             setSelectedFileId(doc.id)
           })
         }
+        onUploadFiles={(notice, files) =>
+          withLogin(() => workspace.receiveFiles(files, notice))
+        }
         onLogin={() => setLoginOpen(true)}
         onLogout={() => {
           auth
@@ -86,16 +87,12 @@ function WorkspaceApp({ auth }: { auth: AuthState }) {
           <PreparationPage
             notice={workspace.activeNotice}
             documents={workspace.activeDocuments}
-            categories={workspace.categories}
             selectedFileId={selectedFileId}
             onBack={workspace.closeNotice}
             onFilesSelected={(files) =>
               withLogin(() => workspace.receiveFiles(files))
             }
-            onCategoryChange={workspace.changeDocumentCategory}
             onRemoveDocument={workspace.removeDocument}
-            onAddCategory={workspace.addCategory}
-            onRemoveCategory={workspace.removeCategory}
           />
         ) : (
           <NoticeListPage

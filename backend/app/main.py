@@ -1,3 +1,7 @@
+from contextlib import asynccontextmanager
+import asyncio
+import os
+import threading
 from fastapi import FastAPI
 from pydantic import BaseModel
 from pathlib import Path
@@ -7,10 +11,26 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
 
 from app.routers.notices import router as notices_router
 from app.routers.auth import router as auth_router
+from app.routers.chat import router as chat_router
 
-app = FastAPI(title="AutoDocument API", version="0.1.0")
+@asynccontextmanager
+async def lifespan(app):
+    stop = threading.Event()
+    task = None
+    if os.getenv("NOTICE_SYNC_ENABLED", "true").lower() in ("1", "true", "yes"):
+        from app.services.notice_collection import scheduler
+        task = asyncio.create_task(scheduler(stop))
+    try:
+        yield
+    finally:
+        stop.set()
+        if task:
+            await task
+
+app = FastAPI(title="AutoDocument API", version="0.1.0", lifespan=lifespan)
 app.include_router(notices_router)
 app.include_router(auth_router)
+app.include_router(chat_router)
 
 
 class HealthResponse(BaseModel):

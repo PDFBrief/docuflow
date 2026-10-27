@@ -13,7 +13,7 @@ export function PreparationSteps() {
       </span>
       <i />
       <span>
-        <b>3</b>분류 확인
+        <b>3</b>에이전트와 준비
       </span>
       <i />
       <span>

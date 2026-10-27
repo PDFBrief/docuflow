@@ -2,7 +2,7 @@
 from pathlib import Path
 from alembic import op
 revision = "0002_vectors"
-down_revision = "0001_core"
+down_revision = "0003_agent_chat"
 branch_labels = None
 depends_on = None
 

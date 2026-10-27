@@ -31,8 +31,16 @@ class Document(Timestamps, Base):
     relative_path = sa.Column(sa.Text, nullable=False)
     source_url = sa.Column(sa.Text)
     deleted_at = sa.Column(sa.DateTime(timezone=True))
+    download_status = sa.Column(sa.String(16))
+    download_error = sa.Column(sa.Text)
+    last_downloaded_at = sa.Column(sa.DateTime(timezone=True))
+
     __table_args__ = (
         sa.UniqueConstraint("id", "owner_id", name="uq_documents_id_owner"),
+        sa.Index("uq_documents_announcement_source", "announcement_id", "source_url", unique=True,
+                 postgresql_where=sa.text("source_type = 'announcement' AND deleted_at IS NULL")),
+        sa.CheckConstraint("download_status IS NULL OR download_status IN ('pending','completed','failed')", name="download_status"),
+
         sa.ForeignKeyConstraint(["parent_document_id","owner_id"], ["documents.id","documents.owner_id"], ondelete="CASCADE", name="fk_documents_parent_owner"),
         sa.CheckConstraint("id <> parent_document_id", name="not_own_parent"),
         sa.ForeignKeyConstraint(["folder_id", "owner_id"], ["folders.id", "folders.owner_id"], ondelete="CASCADE", name="fk_documents_folder_owner"),

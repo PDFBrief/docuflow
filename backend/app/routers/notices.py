@@ -1,4 +1,5 @@
 from typing import Literal
+from uuid import UUID
 from fastapi import APIRouter, Query
 from app.schemas.notices import NoticeResponse
 from app.services.notices import filter_notices, load_notices, normalize_notice
@@ -21,3 +22,29 @@ async def list_notices(
     start = (page - 1) * pageSize
     return NoticeResponse(total=len(items), items=items[start:start + pageSize], page=page, pageSize=pageSize,
         fetchedAt=cache["fetchedAt"], sourceTotal=cache["total"], scannedCount=len(cache["rows"]), truncated=len(cache["rows"]) < cache["total"])
+
+
+@router.get("/sync/status")
+def sync_status():
+    import os
+    from app.database import get_session_factory
+    from app.models import NoticeSyncState
+    from app.services.notice_collection import next_collection
+    with get_session_factory()() as db:
+        state = db.get(NoticeSyncState, "bizinfo")
+        return dict(enabled=os.getenv("NOTICE_SYNC_ENABLED", "true").lower() in ("1", "true", "yes"),
+            timezone="Asia/Seoul", schedule="14:00", nextRunAt=next_collection().isoformat(),
+            status=state.status if state else "idle",
+            lastScheduledDate=state.last_scheduled_date if state else None,
+            startedAt=state.started_at if state else None, finishedAt=state.finished_at if state else None,
+            notices=state.notice_count if state else 0, downloaded=state.downloaded_count if state else 0,
+            failed=state.failed_count if state else 0, error=state.error_message if state else None)
+
+
+@router.get("/files/{document_id}")
+def download_notice_file(document_id: UUID):
+    from fastapi.responses import FileResponse
+    from app.services.notice_store import get_original
+    path, name, mime = get_original(document_id)
+    return FileResponse(path, filename=name, media_type=mime, content_disposition_type="attachment",
+                        headers={"X-Content-Type-Options": "nosniff"})

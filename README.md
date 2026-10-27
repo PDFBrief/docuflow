@@ -50,3 +50,7 @@ frontend 폴더에서 npm run build 및 npm run lint로 확인합니다.
 ## PostgreSQL
 
 프로젝트 DB는 docuflow입니다. 테이블 구성·마이그레이션·pgvector 설치 상태는 [DB 설계](docs/database.md)를 참고하세요.
+
+## 공고 정기 수집
+
+백엔드 실행 중 매일 한국시간 14시에 공고와 공식 첨부파일을 수집합니다. 본문·메타데이터는 PostgreSQL, 파일 원본은 backend/storage에 보관합니다. 화면은 저장된 공고를 조회합니다. 설정과 수동 실행은 [공고 수집 문서](docs/notice-collection.md)를 참고하세요.

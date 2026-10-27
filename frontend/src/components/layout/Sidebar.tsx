@@ -7,8 +7,6 @@ import { PersonalFileTree } from '../../features/preparation/PersonalFileTree'
 export type SidebarProps = {
   user: AuthUser | null
   checkingAuth: boolean
-  tab: WorkspaceTab
-  savedCount: number
   notices: Notice[]
   documents: Record<string, Doc[]>
   selectedNoticeId: string | null
@@ -18,6 +16,7 @@ export type SidebarProps = {
   onNavigate: (tab: WorkspaceTab) => void
   onNoticeSelect: (notice: Notice) => void
   onFileSelect: (notice: Notice, doc: Doc) => void
+  onUploadFiles: (notice: Notice, files: FileList | null) => void
   onLogin: () => void
   onLogout: () => void
   onClose: () => void
@@ -25,8 +24,6 @@ export type SidebarProps = {
 export function Sidebar({
   user,
   checkingAuth,
-  tab,
-  savedCount,
   onNavigate,
   onClose,
   onLogin,
@@ -61,22 +58,6 @@ export function Sidebar({
         </div>
       ) : user ? (
         <>
-          <nav
-            className="workspace-tabs personal-workspace-tab"
-            aria-label="내 작업 공간"
-          >
-            <Button
-              aria-current={tab === 'saved' ? 'page' : undefined}
-              className={tab === 'saved' ? 'active' : ''}
-              onClick={() => {
-                onNavigate('saved')
-                onClose()
-              }}
-            >
-              <Icon name="folder" size={16} />내 준비 목록
-              <span>{savedCount}</span>
-            </Button>
-          </nav>
           <PersonalFileTree {...tree} />
           <div className="sidebar-account">
             <span className="avatar">{user.username.slice(0, 1)}</span>

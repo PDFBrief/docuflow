@@ -55,17 +55,23 @@ def status_for(start, end, today):
 def normalize_files(raw):
     files, names, urls = [], set(), set()
     for nk, uk in (("fileNm", "flpthNm"), ("printFileNm", "printFlpthNm")):
-        name, url = plain(raw.get(nk)), safe_url(raw.get(uk))
-        if not name:
-            continue
-        normalized_name, normalized_url = unquote(name).casefold(), unquote(url)
-        if normalized_name in names or (url and normalized_url in urls):
-            continue
-        names.add(normalized_name)
-        if url:
-            urls.add(normalized_url)
-        # TODO: Read OCR status from processing tables once available.
-        files.append(NoticeFile(name=name, ext=PurePosixPath(name).suffix.lstrip(".").lower() or "file", downloadUrl=url))
+        # Bizinfo concatenates multiple attachment names and URLs with @.
+        raw_url = str(raw.get(uk) or "").strip()
+        links = re.split(r"@(?=https?://|/)", raw_url) if raw_url else [""]
+        raw_name = plain(raw.get(nk))
+        file_names = raw_name.split("@") if len(links) > 1 else [raw_name]
+        for index, link in enumerate(links):
+            name = file_names[index].strip() if index < len(file_names) else "첨부파일 " + str(index + 1)
+            url = safe_url(link)
+            if not name:
+                continue
+            normalized_name, normalized_url = unquote(name).casefold(), unquote(url)
+            if normalized_name in names or (url and normalized_url in urls):
+                continue
+            names.add(normalized_name)
+            if url:
+                urls.add(normalized_url)
+            files.append(NoticeFile(name=name, ext=PurePosixPath(name).suffix.lstrip(".").lower() or "file", downloadUrl=url))
     return files
 
 def normalize_notice(raw, today=None):
@@ -81,7 +87,7 @@ def normalize_notice(raw, today=None):
         views = max(0, int(str(raw.get("inqireCo") or 0).replace(",", "")))
     except ValueError:
         views = 0
-    return Notice(
+    notice = Notice(
         id=plain(raw.get("pblancId") or raw.get("seq")), title=plain(raw.get("pblancNm") or raw.get("title")),
         agency=plain(raw.get("jrsdInsttNm") or raw.get("author")),
         category=plain(raw.get("pldirSportRealmLclasCodeNm") or raw.get("lcategory")) or "기타",
@@ -92,6 +98,14 @@ def normalize_notice(raw, today=None):
         description=plain(raw.get("bsnsSumryCn") or raw.get("description")),
         keywords=tags, files=normalize_files(raw),
     )
+    if "_storedFiles" in raw:
+        notice.files = [NoticeFile.model_validate(f) for f in raw["_storedFiles"]]
+    return notice
+
+async def load_notices():
+    from starlette.concurrency import run_in_threadpool
+    from app.services.notice_store import read_notice_snapshot
+    return await run_in_threadpool(read_notice_snapshot)
 
 def unpack(data):
     payload = data.get("jsonArray", data) if isinstance(data, dict) else data
@@ -107,18 +121,18 @@ def unpack(data):
         raise ValueError("invalid item")
     return payload
 
-async def load_notices():
+async def fetch_notice_snapshot(*, force=False, limit=None):
     key = os.getenv("BIZINFO_API_KEY", "").strip()
     if not key or key == "your_api_key":
         raise HTTPException(503, "기업마당 인증키가 설정되지 않았습니다. 백엔드의 BIZINFO_API_KEY를 설정해 주세요.")
     async with _lock:
-        if _cache and time.monotonic() - _cache["time"] < 300:
+        if not force and limit is None and _cache and time.monotonic() - _cache["time"] < 300:
             return _cache
         # Bounded upstream collection; the UI explicitly shows this search scope.
-        limit = max(100, min(int(os.getenv("BIZINFO_NOTICE_LIMIT", "500")), 2000))
+        limit = max(1, min(limit if limit is not None else int(os.getenv("BIZINFO_NOTICE_LIMIT", "500")), 10000))
         async with httpx.AsyncClient(timeout=25, follow_redirects=True) as client:
             async def fetch(page):
-                response = await client.get(API_URL, params={"crtfcKey": key, "dataType": "json", "searchCnt": 100, "pageUnit": 100, "pageIndex": page})
+                response = await client.get(API_URL, params={"crtfcKey": key, "dataType": "json", "searchCnt": 0, "pageUnit": 100, "pageIndex": page})
                 response.raise_for_status()
                 return unpack(response.json())
             try:

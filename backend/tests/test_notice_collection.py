@@ -1,0 +1,95 @@
+import os
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+from datetime import datetime, timezone
+from unittest.mock import patch
+import httpx
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from app.services.notice_collection import due_date, next_collection, download_original, DownloadError, upsert_notice, persist_download
+from app.services.notices import normalize_files
+from app.database import get_engine
+from app.models import Announcement, Document, DocumentVersion
+
+class ScheduleTests(unittest.TestCase):
+    def test_exact_korean_deadline(self):
+        before = datetime(2026,10,27,4,59,59,tzinfo=timezone.utc)
+        exact = datetime(2026,10,27,5,0,tzinfo=timezone.utc)
+        self.assertEqual(str(due_date(before)), '2026-10-26')
+        self.assertEqual(str(due_date(exact)), '2026-10-27')
+        self.assertEqual(next_collection(before).isoformat(),'2026-10-27T14:00:00+09:00')
+        self.assertEqual(next_collection(exact).isoformat(),'2026-10-28T14:00:00+09:00')
+    def test_multiple_attachments(self):
+        files = normalize_files({'fileNm':'one.pdf@two.hwp','flpthNm':'https://www.bizinfo.go.kr/a@https://www.bizinfo.go.kr/b'})
+        self.assertEqual([(f.name,f.ext) for f in files],[('one.pdf','pdf'),('two.hwp','hwp')])
+        self.assertTrue(all('@https' not in f.downloadUrl for f in files))
+
+class DownloadTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.env = patch.dict(os.environ, {'DOCUMENT_STORAGE_PATH':self.temp.name,'NOTICE_MAX_FILE_MB':'1'})
+        self.env.start()
+    def tearDown(self):
+        self.env.stop()
+        self.temp.cleanup()
+    def client(self, handler):
+        return httpx.Client(transport=httpx.MockTransport(handler))
+    def test_saved_hash_and_dedup(self):
+        with self.client(lambda r: httpx.Response(200,content=b'%PDF-test',headers={'content-type':'application/pdf'})) as c:
+            first=download_original(c,'https://www.bizinfo.go.kr/file')
+            second=download_original(c,'https://www.bizinfo.go.kr/file')
+        self.assertEqual(first,second)
+        self.assertEqual((Path(self.temp.name)/first['storage_key']).read_bytes(), b'%PDF-test')
+        self.assertEqual(len(list(Path(self.temp.name).rglob('*.part'))),0)
+    def test_redirect_private_host_is_never_requested(self):
+        seen=[]
+        def response(r):
+            seen.append(str(r.url))
+            return httpx.Response(302,headers={'location':'http://127.0.0.1/private'})
+        with self.client(response) as c, self.assertRaises(DownloadError):
+            download_original(c,'https://www.bizinfo.go.kr/file')
+        self.assertEqual(len(seen),1)
+    def test_reject_error_page_and_oversize(self):
+        for body, headers in [(b'<html>bad</html>',{'content-type':'application/octet-stream'}),(b'x',{'content-length':'9999999'})]:
+            with self.subTest(headers=headers), self.client(lambda r:httpx.Response(200,content=body,headers=headers)) as c, self.assertRaises(DownloadError):
+                download_original(c,'https://www.bizinfo.go.kr/file')
+        self.assertFalse(list(Path(self.temp.name).rglob('*.part')))
+
+@unittest.skipUnless(os.getenv('RUN_DB_TESTS')=='1','Requires local PostgreSQL')
+class NoticePersistenceTests(unittest.TestCase):
+    def setUp(self):
+        self.connection=get_engine().connect()
+        self.tx=self.connection.begin()
+        self.db=Session(bind=self.connection,join_transaction_mode='create_savepoint',expire_on_commit=False)
+        self.ident='NOTICE_TEST_'+uuid.uuid4().hex
+        self.raw={'pblancId':self.ident,'pblancNm':'initial','bsnsSumryCn':'<p>본문</p>',
+                  'fileNm':'test.pdf','flpthNm':'https://www.bizinfo.go.kr/test'}
+    def tearDown(self):
+        self.db.close();self.tx.rollback();self.connection.close()
+    def test_upsert_and_file_version_changes(self):
+        now=datetime.now(timezone.utc)
+        doc=upsert_notice(self.db,self.raw,now)[0];self.db.commit()
+        again=upsert_notice(self.db,{**self.raw,'pblancNm':'updated'},now)[0];self.db.commit()
+        self.assertEqual(doc.id,again.id)
+        self.assertEqual(self.db.get(Announcement,self.ident).title,'updated')
+        self.assertEqual(self.db.get(Announcement,self.ident).description,'본문')
+        self.assertEqual(len(self.db.scalars(select(Document).where(Document.announcement_id==self.ident)).all()),1)
+        first=dict(sha256='a'*64,storage_key='tests/a',mime_type='application/pdf',byte_size=8)
+        persist_download(self.db,doc,first,now);self.db.commit()
+        persist_download(self.db,doc,first,now);self.db.commit()
+        second={**first,'sha256':'b'*64,'storage_key':'tests/b'}
+        persist_download(self.db,doc,second,now);self.db.commit()
+        versions=self.db.scalars(select(DocumentVersion).where(DocumentVersion.document_id==doc.id)).all()
+        self.assertEqual(len(versions),2)
+        self.assertEqual([v.sha256 for v in versions if v.is_current],['b'*64])
+        persist_download(self.db,doc,first,now);self.db.commit()
+        versions=self.db.scalars(select(DocumentVersion).where(DocumentVersion.document_id==doc.id)).all()
+        self.assertEqual(len(versions),2)
+        self.assertEqual([v.sha256 for v in versions if v.is_current],['a'*64])
+    def test_removed_attachments_are_retained_but_hidden(self):
+        now=datetime.now(timezone.utc)
+        doc=upsert_notice(self.db,self.raw,now)[0];self.db.commit()
+        upsert_notice(self.db,{**self.raw,'fileNm':'','flpthNm':''},now);self.db.commit()
+        self.assertIsNotNone(self.db.get(Document,doc.id).deleted_at)
