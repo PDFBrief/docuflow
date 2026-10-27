@@ -8,12 +8,14 @@ React + TypeScript + Tailwind CSS 프론트엔드와 FastAPI 백엔드 기본 �
 
 ### 백엔드
 
-Python 3.12~3.14와 uv를 사용합니다.
+Python 3.12와 venv, pip를 사용합니다.
 
 ```powershell
 cd backend
-uv sync
-uv run uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+py -3.12 -m venv .venv --prompt .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
 ### 프론트엔드
@@ -34,6 +36,17 @@ npm run dev
 ## 검증
 
 frontend 폴더에서 npm run build 및 npm run lint로 확인합니다.
-의존성 버전은 frontend/package-lock.json과 backend/uv.lock으로 관리합니다.
+의존성 버전은 frontend/package-lock.json과 backend/requirements.txt으로 관리합니다.
 
 현재 기본 화면과 API 연결 확인만 구현되어 있습니다.
+
+## 패키지 목록 저장
+
+백엔드 가상환경 활성화 후 python -m pip freeze > requirements.txt 명령으로 갱신합니다.
+명령 프롬프트(cmd)에서는 .venv\Scripts\activate.bat 로 활성화합니다.
+
+
+
+## PostgreSQL
+
+프로젝트 DB는 docuflow입니다. 테이블 구성·마이그레이션·pgvector 설치 상태는 [DB 설계](docs/database.md)를 참고하세요.
