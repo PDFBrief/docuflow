@@ -11,6 +11,12 @@ export type Notice = {
   id: string
   title: string
   agency: string
+  executingAgency: string
+  applicationMethod: string
+  contact: string
+  applicationUrl: string
+  overview: string
+  updatedAt: string
   category: string
   regions: string[]
   target: string

@@ -45,6 +45,17 @@ class NormalizationTests(unittest.TestCase):
         self.assertEqual(n.title,"공고 & 안내")
         self.assertEqual(n.url,"")
 
+    def test_detail_fields_and_paragraphs_are_preserved(self):
+        notice=service.normalize_notice(row(excInsttNm="수행기관",refrncNm="문의 041-123-4567",
+            reqstMthPapersCn="이메일 접수\r\n※ 서명 후 제출",rceptEngnHmpgUrl="https://example.org/apply",
+            bsnsSumryCn="<p>사업 목적</p><p>지원 내용<br>두 번째 줄</p><script>unsafe()</script>"),TODAY)
+        self.assertEqual(notice.executingAgency,"수행기관")
+        self.assertEqual(notice.contact,"문의 041-123-4567")
+        self.assertEqual(notice.applicationMethod,"이메일 접수\n※ 서명 후 제출")
+        self.assertEqual(notice.applicationUrl,"https://example.org/apply")
+        self.assertEqual(notice.overview,"사업 목적\n지원 내용\n두 번째 줄")
+        self.assertNotIn("<",notice.overview)
+
     def test_status_or_and_default_closed_exclusion(self):
         items=[service.normalize_notice(row(str(i),p),TODAY) for i,p in enumerate([
             "20261001 ~ 20261030","20261001 ~ 20261130","20261001 ~ 20261020","상시 접수"

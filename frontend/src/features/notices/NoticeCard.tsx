@@ -23,6 +23,9 @@ export function NoticeCard({
       id={'notice-' + n.id}
       className={'explorer-card' + (selected ? ' selected' : '')}
       aria-label={n.title}
+      onClick={(event) => {
+        if (!(event.target as HTMLElement).closest('a, button, input, select, textarea')) onOpen(n)
+      }}
     >
       <div className="explorer-card-tags">
         <span className="notice-tag">{n.category}</span>
@@ -34,14 +37,9 @@ export function NoticeCard({
         {selected && <span className="selected-label">탐색기에서 선택됨</span>}
       </div>
       <h3>
-        {n.url ? (
-          <a href={n.url} target="_blank" rel="noreferrer">
-            {n.title}
-            <Icon name="arrow" size={15} />
-          </a>
-        ) : (
-          n.title
-        )}
+        <Button className="notice-card-title" onClick={() => onOpen(n)}>
+          {n.title}<Icon name="arrow" size={15} />
+        </Button>
       </h3>
       <div className="explorer-meta">
         <span>{n.agency || '기관 미정'}</span>
@@ -81,13 +79,8 @@ export function NoticeCard({
         </div>
       )}
       <div className="explorer-card-actions">
-        {/* TODO: Connect draft agent once the workflow is implemented. */}
-        <Button
-          className="explorer-button filled"
-          disabled
-          title="초안 작성 에이전트 연결 예정"
-        >
-          초안 작성
+        <Button className="explorer-button filled" onClick={() => onOpen(n)}>
+          상세 보기
         </Button>
         <Button
           className={'explorer-button' + (isSaved ? ' saved' : '')}

@@ -27,7 +27,8 @@ class PreparationStorageTests(unittest.TestCase):
         self.env.start();self.client=TestClient(app)
     def tearDown(self):
         self.client.close();app.dependency_overrides.clear();self.tx.rollback();self.conn.close();self.env.stop();self.temp.cleanup()
-    def upload(self,body=b'%PDF-test',name='test.pdf',relative=None,index=0):
+    def upload(self,body=b'%PDF-test',name='test.pdf',relative=None,index=0,save=True):
+        if save:self.client.put('/api/preparations/'+self.notices[index])
         return self.client.post('/api/preparations/'+self.notices[index]+'/documents',files={'file':(name,body,'application/pdf')},data={'relative_path':relative or name})
     def test_save_is_idempotent_and_user_scoped(self):
         path='/api/preparations/'+self.notices[0]
@@ -80,13 +81,38 @@ class PreparationStorageTests(unittest.TestCase):
         self.assertEqual(list(Path(self.temp.name).rglob('*.part')),[])
         self.assertEqual(self.conn.scalar(select(func.count()).select_from(Document).where(Document.owner_id==self.owner)),0)
     def test_failed_commit_removes_new_original(self):
+        self.client.put('/api/preparations/'+self.notices[0])
         with patch.object(Session,'commit',side_effect=SQLAlchemyError('test failure')):
-            self.assertEqual(self.upload().status_code,503)
+            self.assertEqual(self.upload(save=False).status_code,503)
         self.assertEqual([p for p in Path(self.temp.name).rglob('*') if p.is_file()],[])
-        self.assertEqual(self.client.get('/api/preparations').json()['items'],[])
+        self.assertEqual(self.client.get('/api/preparations').json()['items'][0]['documents'],[])
     def test_authentication_and_origin(self):
         self.assertEqual(self.client.put('/api/preparations/'+self.notices[0],headers={'Origin':'https://untrusted.example'}).status_code,403)
         self.assertEqual(self.client.put('/api/preparations/DOES_NOT_EXIST').status_code,404)
         del app.dependency_overrides[get_current_user]
         self.assertEqual(self.client.get('/api/preparations').status_code,401)
         self.assertEqual(self.upload().status_code,401)
+
+    def test_remove_from_preparation_list_and_restore(self):
+        doc=self.upload().json()
+        path='/api/preparations/'+self.notices[0]
+        preparation_id=self.client.get('/api/preparations').json()['items'][0]['id']
+        self.assertEqual(self.client.delete(path).status_code,204)
+        self.assertEqual(self.client.get('/api/preparations').json()['items'],[])
+        self.assertEqual(self.client.get(doc['downloadUrl']).status_code,404)
+        self.assertEqual(self.upload(save=False).status_code,409)
+        self.assertEqual(self.client.get('/api/preparations').json()['items'],[])
+        self.assertEqual(self.client.delete(path).status_code,204)
+        restored=self.client.put(path).json()
+        self.assertEqual(restored['id'],preparation_id)
+        self.assertEqual(restored['documents'][0]['id'],doc['id'])
+        self.assertEqual(self.client.get(doc['downloadUrl']).content,b'%PDF-test')
+    def test_remove_preparation_is_owner_scoped(self):
+        self.client.put('/api/preparations/'+self.notices[0])
+        self.owner=self.users[1]
+        self.assertEqual(self.client.delete('/api/preparations/'+self.notices[0]).status_code,404)
+        self.owner=self.users[0]
+        self.assertEqual(len(self.client.get('/api/preparations').json()['items']),1)
+    def test_upload_requires_saved_preparation(self):
+        self.assertEqual(self.upload(save=False).status_code,409)
+        self.assertEqual(self.client.get('/api/preparations').json()['items'],[])

@@ -40,3 +40,16 @@ export function decorateNotice(item: Notice): Notice {
   return { ...item, field: item.category, area: item.regions.join(' · '),
     period: periodLabel(item), days: deadlineLabel(item) }
 }
+
+export async function refreshNotices(signal: AbortSignal): Promise<void> {
+  let response: Response
+  try {
+    response = await fetch('/api/notices/refresh', { method: 'POST', credentials: 'include', signal })
+  } catch (error) {
+    if (signal.aborted) throw error
+    throw new Error('공고 갱신 서버에 연결할 수 없습니다. 백엔드 실행 상태를 확인해 주세요.')
+  }
+  const body = await response.json().catch(() => null)
+  if (!response.ok) throw new Error(typeof body?.detail === 'string'
+    ? body.detail : '기업마당에서 최신 공고를 가져오지 못했습니다.')
+}

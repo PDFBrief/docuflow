@@ -82,10 +82,25 @@ export function NoticeListPage({
         onReset={onReset}
       />
       <div className="explorer-results-heading">
-        <h2>
-          {tab === 'browse' ? '지원사업 공고' : '내 준비 목록'}{' '}
-          <span>{loading ? '…' : total.toLocaleString() + '건'}</span>
-        </h2>
+        <div className="notice-results-title">
+          <h2>
+            {tab === 'browse' ? '지원사업 공고' : '내 준비 목록'}{' '}
+            <span>{loading ? '…' : total.toLocaleString() + '건'}</span>
+          </h2>
+          {tab === 'browse' && (
+            <Button
+              className="explorer-button notice-refresh-button"
+              aria-label="공고 목록 새로고침"
+              aria-busy={loading}
+              disabled={loading}
+              onClick={onRetry}
+              title="기업마당에서 최신 공고를 가져옵니다"
+            >
+              <Icon name="refresh" size={14} />
+              {loading ? '불러오는 중' : '새로고침'}
+            </Button>
+          )}
+        </div>
         <span>
           {tab === 'browse' && data
             ? '저장된 ' +
