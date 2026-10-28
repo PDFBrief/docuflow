@@ -13,6 +13,8 @@ from app.routers.notices import router as notices_router
 from app.routers.auth import router as auth_router
 from app.routers.chat import router as chat_router
 from app.routers.preparations import router as preparations_router
+from app.routers.ocr import router as ocr_router
+
 
 @asynccontextmanager
 async def lifespan(app):
@@ -20,6 +22,7 @@ async def lifespan(app):
     task = None
     if os.getenv("NOTICE_SYNC_ENABLED", "true").lower() in ("1", "true", "yes"):
         from app.services.notice_collection import scheduler
+
         task = asyncio.create_task(scheduler(stop))
     try:
         yield
@@ -28,11 +31,13 @@ async def lifespan(app):
         if task:
             await task
 
+
 app = FastAPI(title="AutoDocument API", version="0.1.0", lifespan=lifespan)
 app.include_router(notices_router)
 app.include_router(auth_router)
 app.include_router(chat_router)
 app.include_router(preparations_router)
+app.include_router(ocr_router)
 
 
 class HealthResponse(BaseModel):
