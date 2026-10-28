@@ -19,10 +19,18 @@ from app.models import (
     DocumentVersion,
     DocumentCategory,
     ProcessingJob,
+    Chunk,
 )
 from app.schemas.workspace import SavedPreparation, StoredDocument
 from app.services.notices import normalize_notice
 from app.services.notice_store import storage_root, storage_path
+from app.services.paddle_ocr_service import PaddleOCRService
+from app.services.text_extractor import (
+    ImageBlock,
+    TableBlock,
+    TextBlock,
+    extract_document_content,
+)
 
 SUPPORTED = {
     ".zip",
@@ -270,7 +278,16 @@ def upload_document(db, owner_id, announcement_id, upload, relative_path):
         db.flush()
         if version is None:
             version_id = uuid.uuid4()
-            key = "users/" + str(owner_id) + "/" + str(doc.id) + "/" + str(version_id)
+            suffix = Path(name).suffix.lower()
+            key = (
+                "users/"
+                + str(owner_id)
+                + "/"
+                + str(doc.id)
+                + "/"
+                + str(version_id)
+                + suffix
+            )
             target = storage_path(key)
             target.parent.mkdir(parents=True, exist_ok=True)
             os.replace(temporary, target)
@@ -308,6 +325,16 @@ def upload_document(db, owner_id, announcement_id, upload, relative_path):
                 index_elements=["version_id", "stage", "pipeline_version"]
             )
         )
+        if version.full_text is None or not version.full_text.strip():
+            process_uploaded_version(
+                db,
+                version.id,
+                (
+                    published
+                    if published is not None
+                    else storage_path(version.storage_key)
+                ),
+            )
         category = (
             db.scalar(
                 select(DocumentCategory.name).where(
@@ -329,6 +356,226 @@ def upload_document(db, owner_id, announcement_id, upload, relative_path):
     finally:
         if temporary:
             temporary.unlink(missing_ok=True)
+
+
+def resolve_source_path(db, version_id, source_path):
+    """Resolve a version to an actual filesystem path for extraction."""
+    if source_path is not None:
+        path = Path(source_path)
+        if path.exists():
+            return path
+        candidate = str(source_path).strip()
+        if candidate and candidate != str(version_id):
+            try:
+                uuid.UUID(candidate)
+            except ValueError:
+                raise FileNotFoundError(
+                    f"Document source path does not exist: {source_path}"
+                )
+
+    version = db.get(DocumentVersion, version_id)
+    if version is None:
+        raise HTTPException(404, "문서 버전을 찾을 수 없습니다.")
+
+    resolved = storage_path(version.storage_key)
+    if resolved.is_file():
+        return resolved
+
+    doc = db.get(Document, version.document_id)
+    suffix = Path(doc.name).suffix.lower() if doc and doc.name else ""
+    alternative = resolved.with_name(resolved.name + suffix)
+    if alternative.is_file():
+        return alternative
+
+    raise FileNotFoundError(
+        f"Document source file not found for version {version_id}: {version.storage_key}"
+    )
+
+
+def process_uploaded_version(
+    db,
+    version_id,
+    source_path,
+    *,
+    run_ocr: bool = False,
+    ocr_language: str = "korean",
+    ocr_service: PaddleOCRService | None = None,
+):
+    """Run extraction for a stored version and update the document version status."""
+    version = db.get(DocumentVersion, version_id)
+    if version is None:
+        raise HTTPException(404, "문서 버전을 찾을 수 없습니다.")
+
+    resolved_path = resolve_source_path(db, version_id, source_path)
+
+    version.extraction_status = "running"
+    version.error_message = None
+    db.flush()
+    try:
+        save_document_blocks(
+            db,
+            version_id,
+            resolved_path,
+            run_ocr=run_ocr,
+            ocr_language=ocr_language,
+            ocr_service=ocr_service,
+        )
+        version.extraction_status = "completed"
+        version.error_message = None
+        db.flush()
+        return True
+    except Exception as exc:  # pragma: no cover - defensive pipeline handling
+        version.extraction_status = "failed"
+        version.error_message = str(exc)
+        db.flush()
+        raise
+
+
+def _block_type_for(block) -> str:
+    if isinstance(block, TextBlock):
+        return "paragraph"
+    if isinstance(block, TableBlock):
+        return "table"
+    if isinstance(block, ImageBlock):
+        return "image"
+    return "other"
+
+
+def _block_source_locator(block) -> dict:
+    if isinstance(block, TextBlock):
+        return {
+            "section_index": block.section_index,
+            "paragraph_index": block.paragraph_index,
+            "paragraph_path": block.paragraph_path,
+            "bbox": list(block.bbox) if block.bbox else None,
+            "page_number": (
+                block.page_index + 1 if block.page_index is not None else None
+            ),
+        }
+    if isinstance(block, TableBlock):
+        return {
+            "table_index": block.table_index,
+            "section_index": block.section_index,
+            "paragraph_index": block.paragraph_index,
+            "paragraph_path": block.paragraph_path,
+            "bbox": list(block.bbox) if block.bbox else None,
+            "page_number": (
+                block.page_index + 1 if block.page_index is not None else None
+            ),
+        }
+    if isinstance(block, ImageBlock):
+        return {
+            "image_index": block.image_index,
+            "image_id": block.image_id,
+            "asset_path": block.asset_path,
+            "image_path": str(block.image_path),
+            "bbox": list(block.bbox) if block.bbox else None,
+            "page_number": (
+                block.page_index + 1 if block.page_index is not None else None
+            ),
+        }
+    return {}
+
+
+def _table_rows_to_list(block: TableBlock):
+    return [
+        [cell.strip() if cell is not None else "" for cell in row] for row in block.rows
+    ]
+
+
+def save_document_blocks(
+    db,
+    version_id,
+    source_path,
+    *,
+    run_ocr: bool = False,
+    ocr_language: str = "korean",
+    ocr_service: PaddleOCRService | None = None,
+):
+    """Extract document blocks and persist them in document order to document_blocks."""
+    version = db.get(DocumentVersion, version_id)
+    if version is None:
+        raise HTTPException(404, "문서 버전을 찾을 수 없습니다.")
+    blocks = extract_document_content(source_path)
+    if run_ocr and PaddleOCRService is None:
+        raise RuntimeError(
+            "PaddleOCR is not installed. Install paddleocr and the matching paddlepaddle package before OCR-enabled extraction."
+        )
+    service = (
+        ocr_service
+        if ocr_service is not None
+        else (PaddleOCRService(language=ocr_language) if run_ocr else None)
+    )
+    rows: list[DocumentBlock] = []
+    for block_index, block in enumerate(blocks):
+        if isinstance(block, TextBlock):
+            content = block.text.strip()
+            extraction_method = "direct"
+            table_data = None
+        elif isinstance(block, TableBlock):
+            rows_value = _table_rows_to_list(block)
+            content = "\n".join(" | ".join(row) for row in rows_value)
+            extraction_method = "direct"
+            table_data = {"rows": rows_value}
+        elif isinstance(block, ImageBlock):
+            content = ""
+            extraction_method = "ocr" if service is not None else "direct"
+            if service is not None:
+                try:
+                    content = service.ocr_file(block.image_path).text.strip()
+                except Exception:
+                    content = ""
+            table_data = None
+        else:
+            content = str(block)
+            extraction_method = "direct"
+            table_data = None
+
+        row = DocumentBlock(
+            version_id=version_id,
+            block_index=block_index,
+            block_type=_block_type_for(block),
+            page_number=(
+                (block.page_index + 1)
+                if getattr(block, "page_index", None) is not None
+                else None
+            ),
+            source_locator=_block_source_locator(block),
+            content=content,
+            table_data=table_data,
+            extraction_method=extraction_method,
+            confidence=None,
+        )
+        rows.append(row)
+        db.add(row)
+
+    db.flush()
+    version.full_text = "\n\n".join(
+        row.content.strip() for row in rows if row.content and row.content.strip()
+    )
+    version.extraction_status = "completed"
+    db.flush()
+
+    chunk_rows: list[Chunk] = []
+    for chunk_index, row in enumerate(rows):
+        if not row.content or not row.content.strip():
+            continue
+        chunk_rows.append(
+            Chunk(
+                version_id=version_id,
+                chunk_index=chunk_index,
+                content=row.content.strip(),
+                token_count=0,
+                chunk_metadata={
+                    "block_id": str(row.id),
+                    "block_type": row.block_type,
+                },
+            )
+        )
+    if chunk_rows:
+        db.add_all(chunk_rows)
+    db.flush()
+    return rows
 
 
 def owned_original(db, owner_id, preparation_id, document_id):
