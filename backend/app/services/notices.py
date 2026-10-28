@@ -20,6 +20,14 @@ _lock = asyncio.Lock()
 def plain(value):
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", str(value or "")))).strip()
 
+def multiline_plain(value):
+    # Keep paragraph/line boundaries without rendering provider HTML in the browser.
+    source = re.sub(r"<(script|style)\b[^>]*>.*?</\1\s*>", "", str(value or ""), flags=re.I | re.S)
+    source = re.sub(r"<\s*br\s*/?\s*>|</\s*(?:p|div|li|tr|h[1-6])\s*>", "\n", source, flags=re.I)
+    lines = [plain(line) for line in source.splitlines()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
 def safe_url(value):
     if not value:
         return ""
@@ -90,6 +98,12 @@ def normalize_notice(raw, today=None):
     notice = Notice(
         id=plain(raw.get("pblancId") or raw.get("seq")), title=plain(raw.get("pblancNm") or raw.get("title")),
         agency=plain(raw.get("jrsdInsttNm") or raw.get("author")),
+        executingAgency=plain(raw.get("excInsttNm")),
+        applicationMethod=multiline_plain(raw.get("reqstMthPapersCn")),
+        contact=multiline_plain(raw.get("refrncNm")),
+        applicationUrl=safe_url(raw.get("rceptEngnHmpgUrl")),
+        overview=multiline_plain(raw.get("bsnsSumryCn") or raw.get("description")),
+        updatedAt=plain(raw.get("updtPnttm")),
         category=plain(raw.get("pldirSportRealmLclasCodeNm") or raw.get("lcategory")) or "기타",
         regions=regions or ["지역 미정"], target=plain(raw.get("trgetNm")),
         applyStart=start.isoformat() if start else None, applyEnd=end.isoformat() if end else None,

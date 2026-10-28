@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Doc, Notice, WorkspaceTab } from '../types/workspace'
-import { deleteDocument, fetchPreparations, savePreparation, uploadDocument } from '../services/preparations'
+import { deleteDocument, deletePreparation, fetchPreparations, savePreparation, uploadDocument } from '../services/preparations'
 
-export function useWorkspace(userId: string | null) {
+export function useWorkspace(userId: string | null, initialNotice: Notice | null = null) {
   const [tab, setTab] = useState<WorkspaceTab>('browse')
   const [savedNotices, setSavedNotices] = useState<Notice[]>([])
-  const [activeNotice, setActiveNotice] = useState<Notice | null>(null)
+  const [activeNotice, setActiveNotice] = useState<Notice | null>(initialNotice)
   const [documents, setDocuments] = useState<Record<string, Doc[]>>({})
   const [loading, setLoading] = useState(Boolean(userId))
   const [error, setError] = useState('')
   const [refreshKey, setRefreshKey] = useState(0)
   const [uploadCounts, setUploadCounts] = useState<Record<string, number>>({})
   const [toast, setToast] = useState('')
+  const [savingNoticeIds, setSavingNoticeIds] = useState<string[]>([])
+  const [removingNoticeIds, setRemovingNoticeIds] = useState<string[]>([])
   const toastTimer = useRef<ReturnType<typeof window.setTimeout> | null>(null)
   const generation = useRef(0)
   const alive = useRef(true)
@@ -65,7 +67,9 @@ export function useWorkspace(userId: string | null) {
     previous.some((saved) => saved.id === notice.id) ? previous : [...previous, notice])
   const saveNotice = async (notice: Notice) => {
     if (!userId) return
+    if (savingNoticeIds.includes(notice.id) || removingNoticeIds.includes(notice.id)) return
     const controller = requestController()
+    setSavingNoticeIds((previous) => [...previous, notice.id])
     try {
       const saved = await savePreparation(notice.id, controller.signal)
       if (!alive.current || controller.signal.aborted) return
@@ -75,10 +79,39 @@ export function useWorkspace(userId: string | null) {
       notify('내 준비 목록에 저장했어요.')
     } catch (reason) {
       if (!controller.signal.aborted) notify(reason instanceof Error ? reason.message : '준비 목록에 저장하지 못했습니다.')
-    } finally { requests.current.delete(controller) }
+    } finally {
+      requests.current.delete(controller)
+      if (alive.current) setSavingNoticeIds((previous) => previous.filter((id) => id !== notice.id))
+    }
+  }
+  const removeNotice = async (notice: Notice) => {
+    if (!userId || removingNoticeIds.includes(notice.id) || savingNoticeIds.includes(notice.id) || uploadCounts[notice.id]) return
+    const controller = requestController()
+    setRemovingNoticeIds((previous) => [...previous, notice.id])
+    try {
+      await deletePreparation(notice.id, controller.signal)
+      if (!alive.current || controller.signal.aborted) return
+      generation.current += 1
+      setSavedNotices((previous) => previous.filter((saved) => saved.id !== notice.id))
+      setDocuments((previous) => {
+        const remaining = { ...previous }
+        delete remaining[notice.id]
+        return remaining
+      })
+      notify('준비 목록에서 삭제했어요. 파일과 대화는 다시 담으면 복원돼요.')
+    } catch (reason) {
+      if (!controller.signal.aborted) notify(reason instanceof Error ? reason.message : '준비 목록에서 삭제하지 못했습니다.')
+    } finally {
+      requests.current.delete(controller)
+      if (alive.current) setRemovingNoticeIds((previous) => previous.filter((id) => id !== notice.id))
+    }
   }
   const receiveFiles = async (files: FileList | null, notice = activeNotice) => {
-    if (!files?.length || !notice || !userId) return
+    if (!files?.length || !notice || !userId || removingNoticeIds.includes(notice.id)) return
+    if (!savedNotices.some((saved) => saved.id === notice.id)) {
+      notify('먼저 공고를 준비 목록에 담아 주세요.')
+      return
+    }
     // Copy immediately: the input is reset as soon as this handler returns.
     const selected = Array.from(files)
     const accepted = selected.filter((file) => /\.(zip|pdf|png|jpg|jpeg|hwp|hwpx|docx|xlsx|pptx)$/i.test(file.name))
@@ -130,13 +163,13 @@ export function useWorkspace(userId: string | null) {
     } finally { requests.current.delete(controller) }
   }
   return {
-    tab, savedNotices, activeNotice, documents, toast, loading, error, notify,
+    tab, savedNotices, activeNotice, documents, toast, loading, error, notify, savingNoticeIds, removingNoticeIds,
     uploadingNoticeIds: Object.keys(uploadCounts).filter((id) => uploadCounts[id] > 0),
     activeDocuments: activeNotice ? documents[activeNotice.id] || [] : [],
     reload: () => { setLoading(true); setError(''); setRefreshKey((value) => value + 1) },
     navigate: (nextTab: WorkspaceTab) => { setTab(nextTab); setActiveNotice(null) },
-    openNotice: (notice: Notice) => { setActiveNotice(notice); setTab('saved') },
+    openNotice: (notice: Notice) => setActiveNotice(notice),
     closeNotice: () => setActiveNotice(null),
-    saveNotice, receiveFiles, removeDocument,
+    saveNotice, removeNotice, receiveFiles, removeDocument,
   }
 }

@@ -54,17 +54,17 @@ def lock_preparation(db, owner_id, announcement_id):
     )
 
 
-def ensure_preparation(db, owner_id, announcement_id):
+def ensure_preparation(db, owner_id, announcement_id, *, allow_create=True):
     announcement = db.get(Announcement, announcement_id)
     if announcement is None:
         raise HTTPException(404, "공고를 찾을 수 없습니다.")
     lock_preparation(db, owner_id, announcement_id)
-    preparation = db.scalar(
-        select(Preparation).where(
-            Preparation.owner_id == owner_id,
-            Preparation.announcement_id == announcement_id,
-        )
-    )
+    preparation = db.scalar(select(Preparation).where(Preparation.owner_id == owner_id, Preparation.announcement_id == announcement_id))
+    if not allow_create and (preparation is None or preparation.status == 'archived'):
+        raise HTTPException(409, '먼저 공고를 준비 목록에 담아 주세요.')
+    if preparation is not None and preparation.status == 'archived':
+        preparation.status = 'preparing'
+        db.flush()
     if preparation is None:
         root = db.scalar(
             select(Folder).where(
@@ -232,8 +232,8 @@ def upload_document(db, owner_id, announcement_id, upload, relative_path):
                 digest.update(chunk)
                 out.write(chunk)
         if not size:
-            raise HTTPException(422, "빈 파일은 업로드할 수 없습니다.")
-        preparation, _ = ensure_preparation(db, owner_id, announcement_id)
+            raise HTTPException(422, '빈 파일은 업로드할 수 없습니다.')
+        preparation, _ = ensure_preparation(db, owner_id, announcement_id, allow_create=False)
         parent = preparation.folder_id
         for segment in folders:
             folder = db.scalar(
@@ -579,21 +579,11 @@ def save_document_blocks(
 
 
 def owned_original(db, owner_id, preparation_id, document_id):
-    row = db.execute(
-        select(Document, DocumentVersion)
-        .join(
-            DocumentVersion,
-            (DocumentVersion.document_id == Document.id)
-            & DocumentVersion.is_current.is_(True),
-        )
-        .where(
-            Document.id == document_id,
-            Document.owner_id == owner_id,
-            Document.preparation_id == preparation_id,
-            Document.source_type == "user_upload",
-            Document.deleted_at.is_(None),
-        )
-    ).first()
+    row = db.execute(select(Document,DocumentVersion).join(DocumentVersion,
+        (DocumentVersion.document_id==Document.id) & DocumentVersion.is_current.is_(True))
+        .join(Preparation,Document.preparation_id==Preparation.id).where(
+            Preparation.status!='archived',Document.id==document_id, Document.owner_id==owner_id, Document.preparation_id==preparation_id,
+            Document.source_type=='user_upload',Document.deleted_at.is_(None))).first()
     if row is None:
         raise HTTPException(404, "파일을 찾을 수 없습니다.")
     doc, version = row

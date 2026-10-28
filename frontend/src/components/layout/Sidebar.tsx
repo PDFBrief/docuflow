@@ -9,6 +9,8 @@ export type SidebarProps = {
   workspaceError: string
   onWorkspaceRetry: () => void
   uploadingNoticeIds: string[]
+  removingNoticeIds: string[]
+  onRemoveNotice: (notice: Notice) => void
   user: AuthUser | null
   checkingAuth: boolean
   notices: Notice[]

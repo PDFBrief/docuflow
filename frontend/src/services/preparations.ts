@@ -27,3 +27,7 @@ export function uploadDocument(noticeId: string, file: File, signal: AbortSignal
 export function deleteDocument(downloadUrl: string, signal: AbortSignal) {
   return request<void>(downloadUrl, { method: 'DELETE', signal })
 }
+
+export function deletePreparation(noticeId: string, signal: AbortSignal) {
+  return request<void>('/api/preparations/' + encodeURIComponent(noticeId), { method: 'DELETE', signal })
+}

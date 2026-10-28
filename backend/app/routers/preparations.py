@@ -39,14 +39,9 @@ def list_preparations(
     db: Session = Depends(get_db),
 ):
     private(response)
-    pairs = db.execute(
-        select(Preparation, Announcement)
-        .join(Announcement, Preparation.announcement_id == Announcement.id)
-        .where(Preparation.owner_id == user.id)
-        .order_by(Preparation.created_at, Preparation.id)
-    ).all()
-    return PreparationList(items=preparation_views(db, user.id, pairs))
-
+    pairs=db.execute(select(Preparation,Announcement).join(Announcement,Preparation.announcement_id==Announcement.id)
+        .where(Preparation.owner_id==user.id,Preparation.status!='archived').order_by(Preparation.created_at,Preparation.id)).all()
+    return PreparationList(items=preparation_views(db,user.id,pairs))
 
 @router.put(
     "/{announcement_id}",
@@ -129,11 +124,7 @@ def remove(
     db: Session = Depends(get_db),
 ):
     private(response)
-    preparation = db.scalar(
-        select(Preparation).where(
-            Preparation.id == preparation_id, Preparation.owner_id == user.id
-        )
-    )
+    preparation=db.scalar(select(Preparation).where(Preparation.id==preparation_id,Preparation.owner_id==user.id,Preparation.status!='archived'))
     if preparation is None:
         raise HTTPException(404, "파일을 찾을 수 없습니다.")
     lock_preparation(db, user.id, preparation.announcement_id)
@@ -170,4 +161,15 @@ def remove(
         )
         .values(cancel_requested=True)
     )
+    db.commit()
+
+
+@router.delete('/{announcement_id}',status_code=204,dependencies=[Depends(validate_auth_origin)])
+def remove_preparation(announcement_id:str,response:Response,user:User=Depends(get_current_user),db:Session=Depends(get_db)):
+    private(response)
+    lock_preparation(db,user.id,announcement_id)
+    preparation=db.scalar(select(Preparation).where(Preparation.owner_id==user.id,Preparation.announcement_id==announcement_id))
+    if preparation is None:
+        raise HTTPException(404,'준비 목록의 공고를 찾을 수 없습니다.')
+    preparation.status='archived'
     db.commit()

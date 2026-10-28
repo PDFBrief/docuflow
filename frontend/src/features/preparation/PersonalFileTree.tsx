@@ -9,6 +9,8 @@ import type { FileTreeNode } from './fileTree'
 
 type Props = {
   uploadingNoticeIds: string[]
+  removingNoticeIds: string[]
+  onRemoveNotice: (notice: Notice) => void
   notices: Notice[]
   documents: Record<string, Doc[]>
   selectedNoticeId: string | null
@@ -21,6 +23,8 @@ type Props = {
 }
 export function PersonalFileTree({
   uploadingNoticeIds,
+  removingNoticeIds,
+  onRemoveNotice,
   notices,
   documents,
   selectedNoticeId,
@@ -148,7 +152,7 @@ export function PersonalFileTree({
               <span className="tree-count">{countTreeFiles(node)}</span>
               <Button
                 className="tree-upload-button"
-                disabled={uploadingNoticeIds.includes(node.notice.id)}
+                disabled={uploadingNoticeIds.includes(node.notice.id) || removingNoticeIds.includes(node.notice.id)}
                 aria-label={node.name + ' 서류 업로드'}
                 title="서류 업로드"
                 onClick={(event) => {
@@ -159,6 +163,11 @@ export function PersonalFileTree({
               >
                 <Icon name="upload" size={13} />
                 <span>{uploadingNoticeIds.includes(node.notice.id) ? '저장 중' : '업로드'}</span>
+              </Button>
+              <Button className="tree-remove-button" aria-label={node.name + ' 준비 목록에서 삭제'} title="준비 목록에서 삭제 (파일·대화 보관)"
+                disabled={uploadingNoticeIds.includes(node.notice.id) || removingNoticeIds.includes(node.notice.id)}
+                onClick={(event) => { event.stopPropagation(); onRemoveNotice(node.notice) }}>
+                <Icon name="close" size={12} />
               </Button>
             </>
           )}
