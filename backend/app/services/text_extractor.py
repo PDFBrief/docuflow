@@ -1,0 +1,541 @@
+"""Extract ordered text, table, and image blocks from HWP, HWPX, and PDF documents."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass, replace
+from io import BytesIO
+import mimetypes
+import os
+import posixpath
+from pathlib import Path
+import re
+import tempfile
+from typing import Any, Literal, TypeAlias
+from urllib.parse import unquote
+from xml.etree import ElementTree as ET
+from zipfile import ZipFile
+
+from hwpx import ParagraphInfo, TextExtractor
+from hwpx.hwp5.package import convert as convert_hwp5
+from hwpx.hwp5.package import to_hwpx_bytes
+import pdfplumber
+from pypdf import PdfReader
+from app.services.notice_store import storage_root
+
+
+@dataclass(frozen=True)
+class TextBlock:
+    section_index: int | None
+    paragraph_index: int | None
+    paragraph_path: str | None
+    order: int
+    text: str
+    page_index: int | None = None
+    bbox: tuple[float, float, float, float] | None = None
+    kind: Literal["text"] = "text"
+
+
+@dataclass(frozen=True)
+class ImageBlock:
+    section_index: int | None
+    paragraph_index: int | None
+    paragraph_path: str | None
+    order: int
+    image_index: int
+    image_id: str
+    asset_path: str
+    image_path: Path
+    mime_type: str | None
+    page_index: int | None = None
+    bbox: tuple[float, float, float, float] | None = None
+    kind: Literal["image"] = "image"
+
+
+@dataclass(frozen=True)
+class TableBlock:
+    order: int
+    table_index: int
+    rows: tuple[tuple[str | None, ...], ...]
+    page_index: int | None = None
+    bbox: tuple[float, float, float, float] | None = None
+    section_index: int | None = None
+    paragraph_index: int | None = None
+    paragraph_path: str | None = None
+    kind: Literal["table"] = "table"
+
+
+DocumentBlock: TypeAlias = TextBlock | ImageBlock | TableBlock
+
+
+def _local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _image_assets(archive: ZipFile) -> dict[str, str]:
+    container = ET.fromstring(archive.read("META-INF/container.xml"))
+    manifest_path = next(
+        (
+            element.get("full-path")
+            for element in container.iter()
+            if _local_name(element.tag) == "rootfile"
+            and element.get("media-type") == "application/hwpml-package+xml"
+            and element.get("full-path")
+        ),
+        None,
+    )
+    if manifest_path is None:
+        raise ValueError("HWPX package does not declare its main content manifest.")
+
+    manifest = ET.fromstring(archive.read(manifest_path))
+    archive_paths = set(archive.namelist())
+    assets: dict[str, str] = {}
+    for element in manifest.iter():
+        if _local_name(element.tag) != "item":
+            continue
+        item_id, href = element.get("id"), element.get("href")
+        if not item_id or not href:
+            continue
+        decoded_href = unquote(href)
+        root_path = posixpath.normpath(decoded_href.lstrip("/"))
+        candidates = [root_path]
+        if not decoded_href.startswith("/"):
+            manifest_relative_path = posixpath.normpath(
+                posixpath.join(posixpath.dirname(manifest_path), decoded_href)
+            )
+            if manifest_relative_path not in candidates:
+                candidates.append(manifest_relative_path)
+        asset_path = next(
+            (candidate for candidate in candidates if candidate in archive_paths),
+            root_path,
+        )
+        assets[item_id] = asset_path
+    return assets
+
+
+def _child_text(extractor: TextExtractor, child: ET.Element) -> str:
+    paragraph = ET.Element("p")
+    run = ET.SubElement(paragraph, "run")
+    run.append(deepcopy(child))
+    return extractor.paragraph_text(paragraph)
+
+
+def _contains_point(
+    bbox: tuple[float, float, float, float],
+    x: float,
+    y: float,
+) -> bool:
+    x0, top, x1, bottom = bbox
+    return x0 <= x <= x1 and top <= y <= bottom
+
+
+def _new_image_directory() -> Path:
+    root = storage_root() / "extracted-images"
+    root.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix="extract-", dir=root))
+
+
+def _store_image(
+    image_directory: Path,
+    image_index: int,
+    asset_path: str,
+    mime_type: str | None,
+    data: bytes,
+) -> Path:
+    suffix = Path(asset_path).suffix.lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,10}", suffix):
+        suffix = mimetypes.guess_extension(mime_type or "") or ".bin"
+
+    image_path = image_directory / f"image-{image_index:06d}{suffix}"
+    temporary_path = image_path.with_suffix(image_path.suffix + ".part")
+    try:
+        with temporary_path.open("xb") as image_file:
+            image_file.write(data)
+        os.replace(temporary_path, image_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+    return image_path
+
+
+def cleanup_extracted_images(blocks: list[DocumentBlock]) -> None:
+    """Delete extracted image files and their empty extraction directories."""
+    root = (storage_root() / "extracted-images").resolve()
+    image_directories: set[Path] = set()
+    for block in blocks:
+        if not isinstance(block, ImageBlock):
+            continue
+        image_path = block.image_path.resolve()
+        if not image_path.is_relative_to(root):
+            raise ValueError(
+                f"Image path is outside extracted-image storage: {image_path}"
+            )
+        image_path.unlink(missing_ok=True)
+        image_directories.add(image_path.parent)
+
+    for directory in image_directories:
+        if (
+            directory.is_relative_to(root)
+            and directory.is_dir()
+            and not any(directory.iterdir())
+        ):
+            directory.rmdir()
+
+
+def _extract_pdf(source: Path) -> list[DocumentBlock]:
+    blocks: list[DocumentBlock] = []
+    image_index = 0
+    image_directory: Path | None = None
+
+    with PdfReader(source) as reader, pdfplumber.open(source) as pdf:
+        for page_index, page in enumerate(pdf.pages):
+            page_items: list[
+                tuple[tuple[float, float, float, float], int, DocumentBlock]
+            ] = []
+            table_regions: list[tuple[float, float, float, float]] = []
+
+            for table_index, table in enumerate(page.find_tables()):
+                bbox = tuple(float(value) for value in table.bbox)
+                table_regions.append(bbox)
+                rows = tuple(tuple(cell for cell in row) for row in table.extract())
+                page_items.append(
+                    (
+                        bbox,
+                        table_index,
+                        TableBlock(
+                            order=-1,
+                            table_index=table_index,
+                            rows=rows,
+                            page_index=page_index,
+                            bbox=bbox,
+                        ),
+                    )
+                )
+
+            lines: list[list[dict[str, Any]]] = []
+            for word in sorted(
+                page.extract_words(),
+                key=lambda item: (float(item["top"]), float(item["x0"])),
+            ):
+                center_x = (float(word["x0"]) + float(word["x1"])) / 2
+                center_y = (float(word["top"]) + float(word["bottom"])) / 2
+                if any(
+                    _contains_point(bbox, center_x, center_y) for bbox in table_regions
+                ):
+                    continue
+                word_top = float(word["top"])
+                if not lines or abs(word_top - float(lines[-1][0]["top"])) > 3:
+                    lines.append([word])
+                else:
+                    lines[-1].append(word)
+
+            for line_index, line in enumerate(lines):
+                line.sort(key=lambda word: float(word["x0"]))
+                bbox = (
+                    min(float(word["x0"]) for word in line),
+                    min(float(word["top"]) for word in line),
+                    max(float(word["x1"]) for word in line),
+                    max(float(word["bottom"]) for word in line),
+                )
+                page_items.append(
+                    (
+                        bbox,
+                        len(table_regions) + line_index,
+                        TextBlock(
+                            section_index=None,
+                            paragraph_index=line_index,
+                            paragraph_path=f"page/{page_index + 1}/line/{line_index + 1}",
+                            order=-1,
+                            text=" ".join(str(word["text"]) for word in line),
+                            page_index=page_index,
+                            bbox=bbox,
+                        ),
+                    )
+                )
+
+            image_data_by_objid = {
+                image.indirect_reference.idnum: image
+                for image in reader.pages[page_index].images
+                if image.indirect_reference is not None
+            }
+            for image_position, image in enumerate(page.images):
+                stream = image.get("stream")
+                object_id = getattr(stream, "objid", None)
+                source_image = image_data_by_objid.get(object_id)
+                if source_image is None:
+                    raise ValueError(
+                        f"Cannot match PDF image {image.get('name')!r} "
+                        f"to its image data on page {page_index + 1}."
+                    )
+                bbox = (
+                    float(image["x0"]),
+                    float(image["top"]),
+                    float(image["x1"]),
+                    float(image["bottom"]),
+                )
+                image_name = source_image.name
+                if image_directory is None:
+                    image_directory = _new_image_directory()
+                mime_type = mimetypes.guess_type(image_name)[0]
+                image_path = _store_image(
+                    image_directory,
+                    image_index,
+                    image_name,
+                    mime_type,
+                    source_image.data,
+                )
+                page_items.append(
+                    (
+                        bbox,
+                        len(table_regions) + len(lines) + image_position,
+                        ImageBlock(
+                            section_index=None,
+                            paragraph_index=None,
+                            paragraph_path=None,
+                            order=-1,
+                            image_index=image_index,
+                            image_id=f"pdf-object-{object_id}",
+                            asset_path=image_name,
+                            image_path=image_path,
+                            mime_type=mime_type,
+                            page_index=page_index,
+                            bbox=bbox,
+                        ),
+                    )
+                )
+                image_index += 1
+
+            page_items.sort(key=lambda item: (item[0][1], item[0][0], item[1]))
+            for page_block_index, (_, _, block) in enumerate(page_items):
+                if isinstance(block, TableBlock):
+                    block = replace(block, paragraph_index=page_block_index)
+                elif isinstance(block, TextBlock):
+                    block = replace(block, paragraph_index=page_block_index)
+                else:
+                    block = replace(block, paragraph_index=page_block_index)
+                blocks.append(replace(block, order=len(blocks)))
+
+    return blocks
+
+
+def extract_document_content(source: str | Path) -> list[DocumentBlock]:
+    """Return text, tables, and images in document order.
+
+    HWP/HWPX blocks use section and paragraph positions. PDF blocks use a
+    zero-based page index and page-relative bounding box. Image files are
+    written under ``backend/storage/extracted-images`` and referenced by
+    ``ImageBlock.image_path``. Call :func:`cleanup_extracted_images` after OCR.
+    """
+    path = Path(source)
+    suffix = path.suffix.lower()
+    if suffix == ".pdf":
+        return _extract_pdf(path)
+    if suffix == ".hwp":
+        converted = convert_hwp5(path.read_bytes())
+        archive_source: str | Path | BytesIO = BytesIO(to_hwpx_bytes(converted.files))
+    elif suffix == ".hwpx":
+        archive_source = path
+    else:
+        raise ValueError(
+            f"Unsupported document format: {path.suffix or '(no extension)'}"
+        )
+
+    blocks: list[DocumentBlock] = []
+    image_index = 0
+    table_index = 0
+    image_directory: Path | None = None
+    with ZipFile(archive_source) as archive, TextExtractor(archive) as extractor:
+        image_assets = _image_assets(archive)
+
+        def append_text(
+            text: str,
+            section_index: int,
+            paragraph_index: int,
+            paragraph_path: str,
+        ) -> None:
+            if not text:
+                return
+            if (
+                blocks
+                and isinstance(blocks[-1], TextBlock)
+                and blocks[-1].section_index == section_index
+                and blocks[-1].paragraph_index == paragraph_index
+            ):
+                previous = blocks[-1]
+                blocks[-1] = TextBlock(
+                    section_index=section_index,
+                    paragraph_index=paragraph_index,
+                    paragraph_path=paragraph_path,
+                    order=previous.order,
+                    text=previous.text + text,
+                )
+                return
+            blocks.append(
+                TextBlock(
+                    section_index=section_index,
+                    paragraph_index=paragraph_index,
+                    paragraph_path=paragraph_path,
+                    order=len(blocks),
+                    text=text,
+                )
+            )
+
+        def append_image(
+            picture: ET.Element,
+            section_index: int,
+            paragraph_index: int,
+            paragraph_path: str,
+        ) -> None:
+            nonlocal image_index, image_directory
+            image_ref = next(
+                (
+                    element.get("binaryItemIDRef")
+                    for element in picture.iter()
+                    if _local_name(element.tag) == "img"
+                    and element.get("binaryItemIDRef")
+                ),
+                None,
+            )
+            if image_ref is None:
+                raise ValueError(
+                    f"Image in section {section_index}, paragraph {paragraph_index} "
+                    "has no binary image reference."
+                )
+            asset_path = image_assets.get(image_ref)
+            if asset_path is None:
+                raise ValueError(
+                    f"Image asset {image_ref!r} is missing from the manifest."
+                )
+            if asset_path not in archive.namelist():
+                raise ValueError(
+                    f"Image asset {image_ref!r} points to a file not embedded "
+                    "in the document."
+                )
+            if image_directory is None:
+                image_directory = _new_image_directory()
+            mime_type = mimetypes.guess_type(asset_path)[0]
+            image_path = _store_image(
+                image_directory,
+                image_index,
+                asset_path,
+                mime_type,
+                archive.read(asset_path),
+            )
+            blocks.append(
+                ImageBlock(
+                    section_index=section_index,
+                    paragraph_index=paragraph_index,
+                    paragraph_path=paragraph_path,
+                    order=len(blocks),
+                    image_index=image_index,
+                    image_id=image_ref,
+                    asset_path=asset_path,
+                    image_path=image_path,
+                    mime_type=mime_type,
+                )
+            )
+            image_index += 1
+
+        def append_table(
+            table: ET.Element,
+            section_index: int,
+            paragraph_index: int,
+            paragraph_path: str,
+        ) -> None:
+            nonlocal table_index
+            rows: list[tuple[str, ...]] = []
+            cell_images: list[ET.Element] = []
+            for row in table.iter():
+                if _local_name(row.tag) != "tr":
+                    continue
+                cells = [cell for cell in row if _local_name(cell.tag) == "tc"]
+                if not cells:
+                    continue
+
+                cell_texts: list[str] = []
+                for cell in cells:
+                    paragraphs: list[str] = []
+
+                    def collect_paragraphs(node: ET.Element) -> None:
+                        for child in node:
+                            tag = _local_name(child.tag)
+                            if tag == "tbl":
+                                continue
+                            if tag == "p":
+                                text = extractor.paragraph_text(child)
+                                if text:
+                                    paragraphs.append(text)
+                            else:
+                                collect_paragraphs(child)
+
+                    collect_paragraphs(cell)
+                    cell_texts.append("\n".join(paragraphs))
+                    for picture in cell.iter():
+                        if _local_name(picture.tag) == "pic":
+                            cell_images.append(picture)
+                rows.append(tuple(cell_texts))
+
+            blocks.append(
+                TableBlock(
+                    order=len(blocks),
+                    table_index=table_index,
+                    rows=tuple(rows),
+                    section_index=section_index,
+                    paragraph_index=paragraph_index,
+                    paragraph_path=paragraph_path,
+                )
+            )
+            table_index += 1
+            for picture in cell_images:
+                append_image(picture, section_index, paragraph_index, paragraph_path)
+
+        def walk(
+            node: ET.Element,
+            paragraphs: dict[int, ParagraphInfo],
+            section_index: int,
+        ) -> None:
+            for child in node:
+                if _local_name(child.tag) != "p":
+                    walk(child, paragraphs, section_index)
+                    continue
+
+                info = paragraphs.get(id(child))
+                if info is None:
+                    raise RuntimeError(
+                        "Paragraph metadata is missing during document traversal."
+                    )
+                paragraph_index = info.index
+                paragraph_path = info.path
+                for run in child:
+                    if _local_name(run.tag) == "run":
+                        items = run
+                    else:
+                        items = (run,)
+                    for item in items:
+                        tag = _local_name(item.tag)
+                        if tag == "pic":
+                            append_image(
+                                item, section_index, paragraph_index, paragraph_path
+                            )
+                        elif tag == "tbl":
+                            append_table(
+                                item, section_index, paragraph_index, paragraph_path
+                            )
+                        elif any(
+                            _local_name(nested.tag) == "p" for nested in item.iter()
+                        ):
+                            walk(item, paragraphs, section_index)
+                        else:
+                            append_text(
+                                _child_text(extractor, item),
+                                section_index,
+                                paragraph_index,
+                                paragraph_path,
+                            )
+
+        for section in extractor.iter_sections():
+            paragraph_infos = {
+                id(info.element): info for info in extractor.iter_paragraphs(section)
+            }
+            walk(section.element, paragraph_infos, section.index)
+
+    return blocks

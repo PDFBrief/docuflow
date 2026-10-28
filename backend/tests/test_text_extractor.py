@@ -1,0 +1,237 @@
+import tempfile
+import unittest
+from io import BytesIO
+import os
+from pathlib import Path
+from unittest.mock import patch
+from zipfile import ZIP_DEFLATED, ZipFile
+
+from PIL import Image
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
+
+from app.services.text_extractor import (
+    ImageBlock,
+    TextBlock,
+    _image_assets,
+    extract_document_content,
+)
+from app.services.text_extractor import TableBlock, cleanup_extracted_images
+
+
+class TextExtractorTests(unittest.TestCase):
+    def test_resolves_image_paths_from_root_and_manifest_relative_hrefs(self):
+        container = b"""<ocf:container xmlns:ocf="urn:oasis:names:tc:opendocument:xmlns:container">
+  <ocf:rootfiles>
+    <ocf:rootfile full-path="Contents/content.hpf" media-type="application/hwpml-package+xml"/>
+  </ocf:rootfiles>
+</ocf:container>"""
+        manifest = b"""<opf:package xmlns:opf="http://www.idpf.org/2007/opf">
+  <opf:manifest>
+    <opf:item id="root" href="BinData/root.png" media-type="image/png"/>
+    <opf:item id="parent" href="../BinData/parent.png" media-type="image/png"/>
+    <opf:item id="relative" href="Images/relative.png" media-type="image/png"/>
+    <opf:item id="absolute" href="/BinData/absolute.png" media-type="image/png"/>
+  </opf:manifest>
+</opf:package>"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "manifest.zip"
+            with ZipFile(path, "w", ZIP_DEFLATED) as archive:
+                archive.writestr("META-INF/container.xml", container)
+                archive.writestr("Contents/content.hpf", manifest)
+                archive.writestr("BinData/root.png", b"root")
+                archive.writestr("BinData/parent.png", b"parent")
+                archive.writestr("Contents/Images/relative.png", b"relative")
+                archive.writestr("BinData/absolute.png", b"absolute")
+
+            with ZipFile(path) as archive:
+                assets = _image_assets(archive)
+
+        self.assertEqual(
+            assets,
+            {
+                "root": "BinData/root.png",
+                "parent": "BinData/parent.png",
+                "relative": "Contents/Images/relative.png",
+                "absolute": "BinData/absolute.png",
+            },
+        )
+
+    @staticmethod
+    def create_pdf(path: Path) -> bytes:
+        image_buffer = BytesIO()
+        Image.new("RGB", (3, 2), "red").save(image_buffer, format="JPEG")
+
+        writer = PdfWriter()
+        page = writer.add_blank_page(width=300, height=400)
+        font = DictionaryObject(
+            {
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            }
+        )
+        font_ref = writer._add_object(font)
+        image_stream = DecodedStreamObject()
+        image_stream.set_data(image_buffer.getvalue())
+        image_stream.update(
+            {
+                NameObject("/Type"): NameObject("/XObject"),
+                NameObject("/Subtype"): NameObject("/Image"),
+                NameObject("/Width"): NumberObject(3),
+                NameObject("/Height"): NumberObject(2),
+                NameObject("/ColorSpace"): NameObject("/DeviceRGB"),
+                NameObject("/BitsPerComponent"): NumberObject(8),
+                NameObject("/Filter"): NameObject("/DCTDecode"),
+            }
+        )
+        image_ref = writer._add_object(image_stream)
+        page[NameObject("/Resources")] = DictionaryObject(
+            {
+                NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+                NameObject("/XObject"): DictionaryObject({NameObject("/Im0"): image_ref}),
+            }
+        )
+        content = DecodedStreamObject()
+        content.set_data(
+            b"""BT /F1 12 Tf 20 370 Td (Leading text) Tj ET
+20 250 m 220 250 l S
+20 285 m 220 285 l S
+20 320 m 220 320 l S
+20 250 m 20 320 l S
+120 250 m 120 320 l S
+220 250 m 220 320 l S
+BT /F1 10 Tf 30 300 Td (A1) Tj ET
+BT /F1 10 Tf 130 300 Td (B1) Tj ET
+BT /F1 10 Tf 30 265 Td (A2) Tj ET
+BT /F1 10 Tf 130 265 Td (B2) Tj ET
+q 50 0 0 40 30 160 cm /Im0 Do Q
+BT /F1 12 Tf 20 145 Td (Trailing text) Tj ET"""
+        )
+        page[NameObject("/Contents")] = writer._add_object(content)
+        next_page = writer.add_blank_page(width=300, height=400)
+        next_page[NameObject("/Resources")] = DictionaryObject(
+            {
+                NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+            }
+        )
+        next_page_content = DecodedStreamObject()
+        next_page_content.set_data(b"BT /F1 12 Tf 20 370 Td (Second page) Tj ET")
+        next_page[NameObject("/Contents")] = writer._add_object(next_page_content)
+        with path.open("wb") as file:
+            writer.write(file)
+        return image_buffer.getvalue()
+
+    def test_extracts_text_and_images_in_inline_order(self):
+        image_bytes = b"test-image-bytes"
+        container = b"""<?xml version="1.0" encoding="UTF-8"?>
+<ocf:container xmlns:ocf="urn:oasis:names:tc:opendocument:xmlns:container">
+  <ocf:rootfiles>
+    <ocf:rootfile full-path="Contents/content.hpf" media-type="application/hwpml-package+xml"/>
+  </ocf:rootfiles>
+</ocf:container>"""
+        manifest = b"""<?xml version="1.0" encoding="UTF-8"?>
+<opf:package xmlns:opf="http://www.idpf.org/2007/opf">
+  <opf:manifest>
+    <opf:item id="section0" href="section0.xml" media-type="application/xml"/>
+    <opf:item id="image1" href="../BinData/image1.png" media-type="image/png"/>
+  </opf:manifest>
+  <opf:spine><opf:itemref idref="section0"/></opf:spine>
+</opf:package>"""
+        section = b"""<?xml version="1.0" encoding="UTF-8"?>
+<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section"
+        xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph"
+        xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core">
+  <hp:p><hp:run><hp:t>Before</hp:t><hp:pic><hc:img binaryItemIDRef="image1"/></hp:pic>
+    <hp:tbl>
+      <hp:tr>
+        <hp:tc><hp:subList>
+          <hp:p><hp:run><hp:t>Cell </hp:t><hp:t>first text</hp:t></hp:run></hp:p>
+          <hp:p><hp:run><hp:t>Cell second paragraph</hp:t></hp:run></hp:p>
+        </hp:subList></hp:tc>
+        <hp:tc><hp:subList><hp:p><hp:run><hp:t>Right cell</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      </hp:tr>
+      <hp:tr>
+        <hp:tc><hp:subList><hp:p><hp:run><hp:t>Bottom left</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+        <hp:tc><hp:subList><hp:p><hp:run><hp:t>Bottom right</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      </hp:tr>
+    </hp:tbl>
+    <hp:t>after</hp:t></hp:run></hp:p>
+  <hp:p><hp:run><hp:t>Next paragraph</hp:t></hp:run></hp:p>
+</hs:sec>"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "document.hwpx"
+            with ZipFile(path, "w", ZIP_DEFLATED) as archive:
+                archive.writestr("META-INF/container.xml", container)
+                archive.writestr("Contents/content.hpf", manifest)
+                archive.writestr("Contents/section0.xml", section)
+                archive.writestr("BinData/image1.png", image_bytes)
+
+            with patch.dict(
+                os.environ,
+                {"DOCUMENT_STORAGE_PATH": str(Path(directory) / "storage")},
+            ):
+                blocks = extract_document_content(path)
+                self.assertEqual(blocks[1].image_path.read_bytes(), image_bytes)
+                cleanup_extracted_images(blocks)
+                self.assertFalse(blocks[1].image_path.exists())
+
+        self.assertEqual(
+            [block.kind for block in blocks],
+            ["text", "image", "table", "text", "text"],
+        )
+        self.assertIsInstance(blocks[0], TextBlock)
+        self.assertEqual(blocks[0].text, "Before")
+        self.assertIsInstance(blocks[1], ImageBlock)
+        self.assertEqual(blocks[1].image_index, 0)
+        self.assertNotIn("data", blocks[1].__dataclass_fields__)
+        self.assertEqual(blocks[1].asset_path, "BinData/image1.png")
+        self.assertIsInstance(blocks[2], TableBlock)
+        self.assertEqual(
+            blocks[2].rows,
+            (
+                ("Cell first text\nCell second paragraph", "Right cell"),
+                ("Bottom left", "Bottom right"),
+            ),
+        )
+        self.assertEqual(blocks[2].section_index, 0)
+        self.assertEqual(blocks[2].paragraph_index, 0)
+        self.assertEqual(blocks[3].text, "after")
+        self.assertEqual(blocks[4].text, "Next paragraph")
+        self.assertEqual([block.order for block in blocks], [0, 1, 2, 3, 4])
+
+    def test_extracts_pdf_text_tables_and_images_in_page_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "document.pdf"
+            image_bytes = self.create_pdf(path)
+
+            with patch.dict(
+                os.environ,
+                {"DOCUMENT_STORAGE_PATH": str(Path(directory) / "storage")},
+            ):
+                blocks = extract_document_content(path)
+                self.assertEqual(blocks[2].image_path.read_bytes(), image_bytes)
+                cleanup_extracted_images(blocks)
+                self.assertFalse(blocks[2].image_path.exists())
+
+        self.assertEqual(
+            [block.kind for block in blocks],
+            ["text", "table", "image", "text", "text"],
+        )
+        self.assertEqual([block.order for block in blocks], [0, 1, 2, 3, 4])
+        self.assertEqual(blocks[0].text, "Leading text")
+        self.assertIsInstance(blocks[1], TableBlock)
+        self.assertEqual(
+            blocks[1].rows,
+            (("A1", "B1"), ("A2", "B2")),
+        )
+        self.assertEqual(blocks[1].page_index, 0)
+        self.assertIsInstance(blocks[2], ImageBlock)
+        self.assertEqual(blocks[2].page_index, 0)
+        self.assertEqual(blocks[2].image_index, 0)
+        self.assertNotIn("data", blocks[2].__dataclass_fields__)
+        self.assertEqual(blocks[3].text, "Trailing text")
+        self.assertEqual(blocks[4].text, "Second page")
+        self.assertEqual(blocks[4].page_index, 1)
