@@ -168,7 +168,7 @@ def persist_download(db, document, downloaded, now):
     document.last_downloaded_at = now
 
 
-def collect_notices(*, scheduled=False, limit=None, stop=None, retry=False):
+def collect_notices(*, scheduled=False, limit=None, stop=None, retry=False, download_files=True):
     stop = stop or threading.Event()
     with get_engine().connect() as connection:
         acquired = connection.scalar(text('SELECT pg_try_advisory_lock(:id)'), {'id': LOCK_ID})
@@ -202,7 +202,7 @@ def collect_notices(*, scheduled=False, limit=None, stop=None, retry=False):
                     db.commit()
                     # Files are committed independently so a broken attachment cannot roll back all notices.
                     with httpx.Client(timeout=httpx.Timeout(40, connect=10), headers={'User-Agent':'Docuflow/0.1'}) as client:
-                        for doc in documents:
+                        for doc in documents if download_files else []:
                             if stop.is_set():
                                 raise DownloadError('서버 종료로 수집을 중단했습니다.')
                             if retry and doc.last_downloaded_at and doc.last_downloaded_at >= datetime.combine(slot,time(14),KST):

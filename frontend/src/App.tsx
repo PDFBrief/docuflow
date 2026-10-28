@@ -11,8 +11,12 @@ import { useAuth } from './hooks/useAuth'
 import type { AuthState } from './types/auth'
 import type { Notice } from './types/workspace'
 
-function WorkspaceApp({ auth }: { auth: AuthState }) {
-  const workspace = useWorkspace(auth.user?.id || null)
+function WorkspaceApp({ auth, initialNotice, onNoticeChange }: {
+  auth: AuthState
+  initialNotice: Notice | null
+  onNoticeChange: (notice: Notice | null) => void
+}) {
+  const workspace = useWorkspace(auth.user?.id || null, initialNotice)
   const explorer = useNoticeExplorer()
   const [treeSearch, setTreeSearch] = useState('')
   const [loginOpen, setLoginOpen] = useState(false)
@@ -32,17 +36,20 @@ function WorkspaceApp({ auth }: { auth: AuthState }) {
     if (auth.user) action()
     else setLoginOpen(true)
   }
-  const openNotice = (notice: Notice) =>
-    withLogin(() => {
-      setSelectedFileId(null)
-      workspace.openNotice(notice)
-    })
+  const openNotice = (notice: Notice) => {
+    setSelectedFileId(null)
+    workspace.openNotice(notice)
+    onNoticeChange(notice)
+  }
+  const activeSaved = Boolean(auth.user && workspace.savedNotices.some((notice) => notice.id === workspace.activeNotice?.id))
   return (
     <>
       <AppLayout
         workspaceLoading={workspace.loading}
         workspaceError={workspace.error}
         onWorkspaceRetry={workspace.reload}
+        removingNoticeIds={workspace.removingNoticeIds}
+        onRemoveNotice={workspace.removeNotice}
         uploadingNoticeIds={workspace.uploadingNoticeIds}
         user={auth.user}
         checkingAuth={auth.checking}
@@ -61,13 +68,14 @@ function WorkspaceApp({ auth }: { auth: AuthState }) {
         onSearch={setTreeSearch}
         onNavigate={(tab) => {
           workspace.navigate(tab)
+          onNoticeChange(null)
           setSelectedFileId(null)
           explorer.updateFilters({ page: 1 })
         }}
         onNoticeSelect={openNotice}
         onFileSelect={(notice, doc) =>
           withLogin(() => {
-            workspace.openNotice(notice)
+            openNotice(notice)
             setSelectedFileId(doc.id)
           })
         }
@@ -87,13 +95,19 @@ function WorkspaceApp({ auth }: { auth: AuthState }) {
             )
         }}
       >
-        {workspace.activeNotice && auth.user ? (
+        {workspace.activeNotice ? (
           <PreparationPage
+            isSaved={activeSaved}
+            membershipLoading={Boolean(auth.user && workspace.loading)}
+            saving={workspace.savingNoticeIds.includes(workspace.activeNotice.id)}
+            removing={workspace.removingNoticeIds.includes(workspace.activeNotice.id)}
+            onSave={() => withLogin(() => workspace.saveNotice(workspace.activeNotice!))}
+            onRemoveNotice={() => workspace.removeNotice(workspace.activeNotice!)}
             uploading={workspace.uploadingNoticeIds.includes(workspace.activeNotice.id)}
             notice={workspace.activeNotice}
             documents={workspace.activeDocuments}
             selectedFileId={selectedFileId}
-            onBack={workspace.closeNotice}
+            onBack={() => { workspace.closeNotice(); onNoticeChange(null) }}
             onFilesSelected={(files) =>
               withLogin(() => workspace.receiveFiles(files))
             }
@@ -135,7 +149,8 @@ function WorkspaceApp({ auth }: { auth: AuthState }) {
 }
 function App() {
   const auth = useAuth()
+  const [openedNotice, setOpenedNotice] = useState<Notice | null>(null)
   // Remount workspace on account changes so another user's personal files cannot remain visible.
-  return <WorkspaceApp key={auth.user?.id || 'guest'} auth={auth} />
+  return <WorkspaceApp key={auth.user?.id || 'guest'} auth={auth} initialNotice={openedNotice} onNoticeChange={setOpenedNotice} />
 }
 export default App

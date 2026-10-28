@@ -11,6 +11,12 @@ class Notice(BaseModel):
     id: str
     title: str
     agency: str
+    executingAgency: str = ""
+    applicationMethod: str = ""
+    contact: str = ""
+    applicationUrl: str = ""
+    overview: str = ""
+    updatedAt: str = ""
     category: str
     regions: list[str]
     target: str = ""

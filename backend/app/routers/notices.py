@@ -1,6 +1,7 @@
 from typing import Literal
 from uuid import UUID
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Depends, HTTPException, Response
+from app.core.auth import validate_auth_origin
 from app.schemas.notices import NoticeResponse
 from app.services.notices import filter_notices, load_notices, normalize_notice
 
@@ -48,3 +49,21 @@ def download_notice_file(document_id: UUID):
     path, name, mime = get_original(document_id)
     return FileResponse(path, filename=name, media_type=mime, content_disposition_type="attachment",
                         headers={"X-Content-Type-Options": "nosniff"})
+
+
+@router.post("/refresh", dependencies=[Depends(validate_auth_origin)])
+def refresh_notices(response: Response):
+    from sqlalchemy.exc import SQLAlchemyError
+    from app.services.notice_collection import collect_notices
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        # Always bypass the upstream cache. Refresh announcement content and attachment
+        # metadata now; the scheduled collector handles downloading original binaries.
+        result = collect_notices(download_files=False)
+    except SQLAlchemyError:
+        raise HTTPException(503, "공고 갱신에 실패했습니다. 잠시 후 다시 시도해 주세요.") from None
+    if result["status"] == "skipped":
+        raise HTTPException(409, "공고를 수집하고 있습니다. 잠시 후 다시 새로고침해 주세요.")
+    if result["status"] == "failed":
+        raise HTTPException(502, result.get("error") or "기업마당에서 최신 공고를 가져오지 못했습니다.")
+    return result

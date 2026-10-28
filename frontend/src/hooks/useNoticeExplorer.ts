@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { NoticeFilters, NoticeResponse } from '../types/workspace'
-import { fetchNotices } from '../services/notices'
+import { fetchNotices, refreshNotices } from '../services/notices'
 import {
   DEFAULT_FILTERS,
   readFilters,
@@ -13,6 +13,9 @@ export function useNoticeExplorer() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [revision, setRevision] = useState(0)
+  const [refreshing, setRefreshing] = useState(false)
+  const refreshRequest = useRef<AbortController | null>(null)
+  useEffect(() => () => refreshRequest.current?.abort(), [])
   const [highlighted, setHighlighted] = useState<string | null>(null)
 
   useEffect(() => {
@@ -96,13 +99,35 @@ export function useNoticeExplorer() {
   return {
     filters,
     data,
-    loading,
+    loading: loading || refreshing,
     error,
     highlighted,
     updateFilters,
     toggle,
     resetFilters,
     selectNotice,
-    retry: () => setRevision((n) => n + 1),
+    retry: async () => {
+      if (refreshRequest.current) return
+      const controller = new AbortController()
+      refreshRequest.current = controller
+      setRefreshing(true)
+      setLoading(true)
+      setError('')
+      try {
+        await refreshNotices(controller.signal)
+        if (!controller.signal.aborted) {
+          setLoading(true)
+          setRevision((n) => n + 1)
+        }
+      } catch (reason) {
+        if (!controller.signal.aborted) {
+          setError(reason instanceof Error ? reason.message : '최신 공고 갱신에 실패했습니다.')
+          setLoading(false)
+        }
+      } finally {
+        refreshRequest.current = null
+        if (!controller.signal.aborted) setRefreshing(false)
+      }
+    },
   }
 }
