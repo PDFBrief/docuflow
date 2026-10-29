@@ -20,6 +20,10 @@ from app.routers.ocr import router as ocr_router
 async def lifespan(app):
     stop = threading.Event()
     task = None
+    embedding_task = None
+    if os.getenv("ANNOUNCEMENT_EMBEDDING_ENABLED", "true").lower() in ("1", "true", "yes"):
+        from app.services.announcement_worker_process import supervise
+        embedding_task = asyncio.create_task(supervise(stop))
     if os.getenv("NOTICE_SYNC_ENABLED", "true").lower() in ("1", "true", "yes"):
         from app.services.notice_collection import scheduler
 
@@ -30,6 +34,8 @@ async def lifespan(app):
         stop.set()
         if task:
             await task
+        if embedding_task:
+            await embedding_task
 
 
 app = FastAPI(title="AutoDocument API", version="0.1.0", lifespan=lifespan)
