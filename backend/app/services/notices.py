@@ -267,29 +267,17 @@ async def fetch_notice_snapshot(*, force=False, limit=None):
         )
         return _cache
 
+def matches_notice_text(notice, query):
+    return query.casefold() in " ".join([
+        notice.title, notice.agency, notice.executingAgency, notice.keywords,
+        notice.description, notice.target, *notice.regions,
+    ]).casefold()
 
-def filter_notices(
-    items,
-    *,
-    q="",
-    explorer="",
-    region="",
-    categories=(),
-    statuses=(),
-    targets=(),
-    file_types=(),
-    ocr_done=False,
-    sort="deadline"
-):
+
+def filter_notices(items, *, q="", explorer="", region="", categories=(), statuses=(), targets=(), file_types=(), ocr_done=False, sort="deadline"):
     result = []
     for n in items:
-        if (
-            q
-            and q.casefold()
-            not in " ".join(
-                [n.title, n.agency, n.keywords, n.description, n.target]
-            ).casefold()
-        ):
+        if q and not matches_notice_text(n, q):
             continue
         if (
             explorer

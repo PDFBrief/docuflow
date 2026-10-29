@@ -37,6 +37,7 @@ export type Notice = {
   days: string
 }
 export type NoticeResponse = {
+  searchMode: 'browse' | 'hybrid' | 'text_only'
   total: number
   items: Notice[]
   page: number

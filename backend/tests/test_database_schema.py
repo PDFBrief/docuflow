@@ -57,9 +57,13 @@ class DatabaseSchemaTests(unittest.TestCase):
     def test_all_tables_and_metadata_match(self):
         actual = set(self.connection.execute(text("SELECT tablename FROM pg_tables WHERE schemaname='public'")).scalars())
         self.assertTrue(set(Base.metadata.tables).issubset(actual))
+        metadata = [Base.metadata]
+        if self.connection.scalar(text("SELECT 1 FROM pg_extension WHERE extname='vector'")):
+            from app.models.vectors import vector_metadata
+            metadata.append(vector_metadata)
         ctx = MigrationContext.configure(self.connection, opts={"compare_type": True, "compare_server_default": True,
             "include_object": lambda obj, name, kind, reflected, compare_to: name not in ("alembic_version", "embedding_vectors")})
-        self.assertEqual(compare_metadata(ctx, Base.metadata), [])
+        self.assertEqual(compare_metadata(ctx, metadata), [])
 
     def test_signup_creates_private_root_and_username_is_case_insensitive(self):
         username = "CaseTest-" + uuid.uuid4().hex[:10]

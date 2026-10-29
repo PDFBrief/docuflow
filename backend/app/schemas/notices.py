@@ -33,6 +33,7 @@ class Notice(BaseModel):
     files: list[NoticeFile] = Field(default_factory=list)
 
 class NoticeResponse(BaseModel):
+    searchMode: Literal["browse", "hybrid", "text_only"] = "browse"
     total: int
     items: list[Notice]
     page: int

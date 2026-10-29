@@ -56,7 +56,7 @@ export function useNoticeExplorer() {
             setLoading(false)
           }
         })
-    }, 250)
+    }, 0)
     return () => {
       controller.abort()
       window.clearTimeout(timer)
