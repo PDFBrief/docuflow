@@ -269,7 +269,7 @@ def _archive_child_document(
 ):
     name = _safe_archive_name(archive_name)
     suffix = "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
-    if suffix and suffix.lower() not in {
+    supported = {
         ".zip",
         ".pdf",
         ".hwp",
@@ -280,7 +280,8 @@ def _archive_child_document(
         ".png",
         ".jpg",
         ".jpeg",
-    }:
+    }
+    if not suffix or suffix.lower() not in supported:
         return None
 
     child_id = uuid.uuid4()
@@ -295,6 +296,7 @@ def _archive_child_document(
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(entry_bytes)
 
+    unique_source_url = f"{zip_document.source_url}#{archive_name}" if zip_document.source_url else f"zip-child://{child_id}/{archive_name}"
     child = Document(
         id=child_id,
         announcement_id=zip_document.announcement_id,
@@ -302,7 +304,7 @@ def _archive_child_document(
         source_type="announcement",
         name=name,
         relative_path=f"{zip_document.id}/{child_id}/{name}",
-        source_url=zip_document.source_url,
+        source_url=unique_source_url,
         download_status="completed",
         download_error=None,
     )
