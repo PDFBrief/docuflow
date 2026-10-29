@@ -16,11 +16,13 @@ from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
+from docx import Document as DocxDocument
 from hwpx import ParagraphInfo, TextExtractor
 from hwpx.hwp5.package import convert as convert_hwp5
 from hwpx.hwp5.package import to_hwpx_bytes
 import pdfplumber
 from pypdf import PdfReader
+from openpyxl import load_workbook
 from app.services.notice_store import storage_root
 
 
@@ -317,6 +319,97 @@ def _extract_pdf(source: Path) -> list[DocumentBlock]:
     return blocks
 
 
+def _extract_docx(path: Path) -> list[DocumentBlock]:
+    """Extract ordered text, table, and image blocks from a DOCX file."""
+    document = DocxDocument(str(path))
+    blocks: list[DocumentBlock] = []
+    image_directory = _new_image_directory()
+    image_index = 0
+
+    def append_image_block(image_bytes: bytes, image_name: str, *, paragraph_index: int | None = None, paragraph_path: str | None = None) -> None:
+        nonlocal image_index
+        mime_type = mimetypes.guess_type(image_name)[0]
+        image_path = _store_image(image_directory, image_index, image_name, mime_type, image_bytes)
+        blocks.append(
+            ImageBlock(
+                section_index=None,
+                paragraph_index=paragraph_index,
+                paragraph_path=paragraph_path,
+                order=len(blocks),
+                image_index=image_index,
+                image_id=f"docx-image-{image_index}",
+                asset_path=image_name,
+                image_path=image_path,
+                mime_type=mime_type,
+            )
+        )
+        image_index += 1
+
+    for paragraph_index, paragraph in enumerate(document.paragraphs):
+        text = paragraph.text.strip()
+        if text:
+            blocks.append(
+                TextBlock(
+                    section_index=None,
+                    paragraph_index=paragraph_index,
+                    paragraph_path=f"docx/paragraph/{paragraph_index + 1}",
+                    order=len(blocks),
+                    text=text,
+                )
+            )
+        for inline in paragraph._p.iter():
+            if _local_name(inline.tag) != "blip":
+                continue
+            rel_id = inline.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed")
+            if not rel_id:
+                continue
+            rel = paragraph.part.rels.get(rel_id)
+            if rel is None or not hasattr(rel, "target_part"):
+                continue
+            image_name = Path(rel.target_part.partname).name or "embedded-image.png"
+            append_image_block(rel.target_part.blob, image_name, paragraph_index=paragraph_index, paragraph_path=f"docx/paragraph/{paragraph_index + 1}")
+
+    for table_index, table in enumerate(document.tables):
+        rows = []
+        for row in table.rows:
+            rows.append(tuple(cell.text.strip() for cell in row.cells))
+        blocks.append(
+            TableBlock(
+                order=len(blocks),
+                table_index=table_index,
+                rows=tuple(rows),
+                section_index=None,
+                paragraph_index=table_index,
+                paragraph_path=f"docx/table/{table_index + 1}",
+            )
+        )
+
+    return blocks
+
+
+def _extract_xlsx(path: Path) -> list[DocumentBlock]:
+    """Extract ordered text and table blocks from an XLSX workbook."""
+    workbook = load_workbook(path, read_only=True, data_only=True)
+    blocks: list[DocumentBlock] = []
+    for sheet_index, sheet in enumerate(workbook.worksheets):
+        rows = []
+        for row in sheet.iter_rows():
+            rows.append(tuple("" if cell.value is None else str(cell.value).strip() for cell in row))
+        if rows:
+            blocks.append(
+                TableBlock(
+                    order=len(blocks),
+                    table_index=sheet_index,
+                    rows=tuple(rows),
+                    section_index=None,
+                    paragraph_index=sheet_index,
+                    paragraph_path=f"xlsx/sheet/{sheet.title}",
+                )
+            )
+    workbook.close()
+    return blocks
+
+
 def extract_document_content(source: str | Path) -> list[DocumentBlock]:
     """Return text, tables, and images in document order.
 
@@ -329,6 +422,10 @@ def extract_document_content(source: str | Path) -> list[DocumentBlock]:
     suffix = path.suffix.lower()
     if suffix == ".pdf":
         return _extract_pdf(path)
+    if suffix == ".docx":
+        return _extract_docx(path)
+    if suffix == ".xlsx":
+        return _extract_xlsx(path)
     if suffix == ".hwp":
         converted = convert_hwp5(path.read_bytes())
         archive_source: str | Path | BytesIO = BytesIO(to_hwpx_bytes(converted.files))

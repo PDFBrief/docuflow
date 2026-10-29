@@ -8,7 +8,7 @@ import re
 import tempfile
 import uuid
 from fastapi import HTTPException
-from sqlalchemy import select, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert
 from app.models import (
     Announcement,
@@ -20,6 +20,7 @@ from app.models import (
     DocumentCategory,
     ProcessingJob,
     Chunk,
+    ChunkBlock,
 )
 from app.schemas.workspace import SavedPreparation, StoredDocument
 from app.services.notices import normalize_notice
@@ -59,11 +60,16 @@ def ensure_preparation(db, owner_id, announcement_id, *, allow_create=True):
     if announcement is None:
         raise HTTPException(404, "공고를 찾을 수 없습니다.")
     lock_preparation(db, owner_id, announcement_id)
-    preparation = db.scalar(select(Preparation).where(Preparation.owner_id == owner_id, Preparation.announcement_id == announcement_id))
-    if not allow_create and (preparation is None or preparation.status == 'archived'):
-        raise HTTPException(409, '먼저 공고를 준비 목록에 담아 주세요.')
-    if preparation is not None and preparation.status == 'archived':
-        preparation.status = 'preparing'
+    preparation = db.scalar(
+        select(Preparation).where(
+            Preparation.owner_id == owner_id,
+            Preparation.announcement_id == announcement_id,
+        )
+    )
+    if not allow_create and (preparation is None or preparation.status == "archived"):
+        raise HTTPException(409, "먼저 공고를 준비 목록에 담아 주세요.")
+    if preparation is not None and preparation.status == "archived":
+        preparation.status = "preparing"
         db.flush()
     if preparation is None:
         root = db.scalar(
@@ -232,8 +238,10 @@ def upload_document(db, owner_id, announcement_id, upload, relative_path):
                 digest.update(chunk)
                 out.write(chunk)
         if not size:
-            raise HTTPException(422, '빈 파일은 업로드할 수 없습니다.')
-        preparation, _ = ensure_preparation(db, owner_id, announcement_id, allow_create=False)
+            raise HTTPException(422, "빈 파일은 업로드할 수 없습니다.")
+        preparation, _ = ensure_preparation(
+            db, owner_id, announcement_id, allow_create=False
+        )
         parent = preparation.folder_id
         for segment in folders:
             folder = db.scalar(
@@ -506,6 +514,11 @@ def save_document_blocks(
         if ocr_service is not None
         else (PaddleOCRService(language=ocr_language) if run_ocr else None)
     )
+    db.execute(delete(ChunkBlock).where(ChunkBlock.version_id == version_id))
+    db.execute(delete(Chunk).where(Chunk.version_id == version_id))
+    db.execute(delete(DocumentBlock).where(DocumentBlock.version_id == version_id))
+    db.flush()
+
     rows: list[DocumentBlock] = []
     for block_index, block in enumerate(blocks):
         if isinstance(block, TextBlock):
@@ -556,34 +569,56 @@ def save_document_blocks(
     version.extraction_status = "completed"
     db.flush()
 
-    chunk_rows: list[Chunk] = []
+    chunk_rows: list[tuple[DocumentBlock, Chunk]] = []
     for chunk_index, row in enumerate(rows):
         if not row.content or not row.content.strip():
             continue
-        chunk_rows.append(
-            Chunk(
+        chunk = Chunk(
+            version_id=version_id,
+            chunk_index=chunk_index,
+            content=row.content.strip(),
+            token_count=0,
+            chunk_metadata={
+                "block_id": str(row.id),
+                "block_type": row.block_type,
+            },
+        )
+        db.add(chunk)
+        chunk_rows.append((row, chunk))
+    db.flush()
+
+    for source_row, chunk in chunk_rows:
+        if source_row.id is None or chunk.id is None:
+            continue
+        db.add(
+            ChunkBlock(
+                chunk_id=chunk.id,
+                block_id=source_row.id,
                 version_id=version_id,
-                chunk_index=chunk_index,
-                content=row.content.strip(),
-                token_count=0,
-                chunk_metadata={
-                    "block_id": str(row.id),
-                    "block_type": row.block_type,
-                },
             )
         )
-    if chunk_rows:
-        db.add_all(chunk_rows)
     db.flush()
     return rows
 
 
 def owned_original(db, owner_id, preparation_id, document_id):
-    row = db.execute(select(Document,DocumentVersion).join(DocumentVersion,
-        (DocumentVersion.document_id==Document.id) & DocumentVersion.is_current.is_(True))
-        .join(Preparation,Document.preparation_id==Preparation.id).where(
-            Preparation.status!='archived',Document.id==document_id, Document.owner_id==owner_id, Document.preparation_id==preparation_id,
-            Document.source_type=='user_upload',Document.deleted_at.is_(None))).first()
+    row = db.execute(
+        select(Document, DocumentVersion)
+        .join(
+            DocumentVersion,
+            (DocumentVersion.document_id == Document.id)
+            & DocumentVersion.is_current.is_(True),
+        )
+        .join(Preparation, Document.preparation_id == Preparation.id)
+        .where(
+            Preparation.status != "archived",
+            Document.id == document_id,
+            Document.owner_id == owner_id,
+            Document.preparation_id == preparation_id,
+            Document.source_type == "user_upload",
+            Document.deleted_at.is_(None),
+        )
+    ).first()
     if row is None:
         raise HTTPException(404, "파일을 찾을 수 없습니다.")
     doc, version = row
