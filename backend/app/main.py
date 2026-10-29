@@ -18,6 +18,10 @@ from app.routers.preparations import router as preparations_router
 async def lifespan(app):
     stop = threading.Event()
     task = None
+    embedding_task = None
+    if os.getenv("ANNOUNCEMENT_EMBEDDING_ENABLED", "true").lower() in ("1", "true", "yes"):
+        from app.services.announcement_worker_process import supervise
+        embedding_task = asyncio.create_task(supervise(stop))
     if os.getenv("NOTICE_SYNC_ENABLED", "true").lower() in ("1", "true", "yes"):
         from app.services.notice_collection import scheduler
         task = asyncio.create_task(scheduler(stop))
@@ -27,6 +31,8 @@ async def lifespan(app):
         stop.set()
         if task:
             await task
+        if embedding_task:
+            await embedding_task
 
 app = FastAPI(title="AutoDocument API", version="0.1.0", lifespan=lifespan)
 app.include_router(notices_router)

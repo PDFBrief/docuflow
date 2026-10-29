@@ -313,6 +313,15 @@ body {
   display: flex;
   gap: 10px;
 }
+.notice-search-form {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  gap: 8px;
+}
+.notice-search-form > button {
+  flex-shrink: 0;
+}
 .explorer-input {
   min-width: 0;
   flex: 1;
@@ -775,7 +784,7 @@ a.notice-file-chip:hover {
   .filter-inputs {
     flex-wrap: wrap;
   }
-  .explorer-input {
+  .notice-search-form {
     flex-basis: 100%;
   }
   .filter-inputs select {

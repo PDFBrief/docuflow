@@ -124,6 +124,12 @@ def upsert_notice(db, raw, fetched_at):
         payload_hash=hashlib.sha256(json.dumps(raw, sort_keys=True, ensure_ascii=False).encode()).hexdigest())
     statement = insert(Announcement).values(**values)
     db.execute(statement.on_conflict_do_update(index_elements=[Announcement.id], set_={k:v for k,v in values.items() if k != 'id'}))
+    # Persist the public search job atomically with announcement metadata.
+    # Keep collection usable on installations without the optional vector extension.
+    if db.scalar(text("SELECT to_regclass('announcement_embedding_jobs')")) is not None:
+        from app.services.announcement_embeddings import register_model, enqueue_announcement
+        register_model(db)
+        enqueue_announcement(db, values)
     docs = []
     active_urls = []
     for file in notice.files:

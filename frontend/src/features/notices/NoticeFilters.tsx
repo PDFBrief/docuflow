@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import type { NoticeFilters as Filters } from '../../types/workspace'
 import { Button } from '../../components/common/Button'
 import { Icon } from '../../components/common/Icon'
@@ -18,6 +19,15 @@ export function NoticeFilters({
   onToggle,
   onReset,
 }: Props) {
+  const [search, setSearch] = useState({ applied: f.q, draft: f.q })
+  // Keep draft input aligned with URL navigation and applied-filter changes.
+  if (search.applied !== f.q) {
+    setSearch({ applied: f.q, draft: f.q })
+  }
+  const reset = () => {
+    setSearch({ applied: '', draft: '' })
+    onReset()
+  }
   const groups = [
     {
       key: 'category',
@@ -83,16 +93,29 @@ export function NoticeFilters({
   return (
     <section className="explorer-filter-panel" aria-label="공고 필터">
       <div className="filter-inputs">
+        <form className="notice-search-form" role="search" onSubmit={(event) => {
+          event.preventDefault()
+          const query = search.draft.trim()
+          setSearch({ applied: query, draft: query })
+          onChange({ q: query })
+        }}>
         <label className="explorer-input">
           <Icon name="search" size={17} />
           <input
             aria-label="공고 검색"
             placeholder="공고명, 기관, 키워드로 검색"
             maxLength={200}
-            value={f.q}
-            onChange={(e) => onChange({ q: e.target.value })}
+            value={search.draft}
+            onChange={(e) => setSearch({ applied: f.q, draft: e.target.value })}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) {
+                event.preventDefault()
+              }
+            }}
           />
         </label>
+        <Button type="submit" className="explorer-button filled">검색</Button>
+        </form>
         <select
           aria-label="지역 필터"
           value={f.region}
@@ -106,13 +129,16 @@ export function NoticeFilters({
         <select
           aria-label="정렬"
           value={f.sort}
+          disabled={Boolean(f.q)}
           onChange={(e) =>
             onChange({ sort: e.target.value as Filters['sort'] })
           }
         >
+          {f.q ? <option value={f.sort}>관련도순</option> : <>
           <option value="deadline">마감 임박순</option>
           <option value="latest">최신 등록순</option>
           <option value="views">조회수순</option>
+          </>}
         </select>
       </div>
       {groups.map((group) => (
@@ -182,7 +208,7 @@ export function NoticeFilters({
               </Button>
             ))}
           </div>
-          <Button className="filter-reset" onClick={onReset}>
+          <Button className="filter-reset" onClick={reset}>
             필터 초기화
           </Button>
         </div>

@@ -112,6 +112,9 @@ export function NoticeListPage({
       <div aria-live="polite" className="sr-only">
         {loading ? '공고를 불러오는 중' : error || '검색 결과 ' + total + '건'}
       </div>
+      {tab === 'browse' && !loading && data?.searchMode === 'text_only' && (
+        <p role="status">의미 검색을 준비 중이거나 잠시 사용할 수 없어 텍스트 검색 결과를 표시합니다.</p>
+      )}
       {error ? (
         <div className="explorer-state" role="alert">
           <Icon name="file" size={30} />
