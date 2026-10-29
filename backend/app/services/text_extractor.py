@@ -331,10 +331,18 @@ def _extract_docx(path: Path) -> list[DocumentBlock]:
     image_directory = _new_image_directory()
     image_index = 0
 
-    def append_image_block(image_bytes: bytes, image_name: str, *, paragraph_index: int | None = None, paragraph_path: str | None = None) -> None:
+    def append_image_block(
+        image_bytes: bytes,
+        image_name: str,
+        *,
+        paragraph_index: int | None = None,
+        paragraph_path: str | None = None,
+    ) -> None:
         nonlocal image_index
         mime_type = mimetypes.guess_type(image_name)[0]
-        image_path = _store_image(image_directory, image_index, image_name, mime_type, image_bytes)
+        image_path = _store_image(
+            image_directory, image_index, image_name, mime_type, image_bytes
+        )
         blocks.append(
             ImageBlock(
                 section_index=None,
@@ -365,14 +373,21 @@ def _extract_docx(path: Path) -> list[DocumentBlock]:
         for inline in paragraph._p.iter():
             if _local_name(inline.tag) != "blip":
                 continue
-            rel_id = inline.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed")
+            rel_id = inline.get(
+                "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
+            )
             if not rel_id:
                 continue
             rel = paragraph.part.rels.get(rel_id)
             if rel is None or not hasattr(rel, "target_part"):
                 continue
             image_name = Path(rel.target_part.partname).name or "embedded-image.png"
-            append_image_block(rel.target_part.blob, image_name, paragraph_index=paragraph_index, paragraph_path=f"docx/paragraph/{paragraph_index + 1}")
+            append_image_block(
+                rel.target_part.blob,
+                image_name,
+                paragraph_index=paragraph_index,
+                paragraph_path=f"docx/paragraph/{paragraph_index + 1}",
+            )
 
     for table_index, table in enumerate(document.tables):
         rows = []
@@ -399,7 +414,12 @@ def _extract_xlsx(path: Path) -> list[DocumentBlock]:
     for sheet_index, sheet in enumerate(workbook.worksheets):
         rows = []
         for row in sheet.iter_rows():
-            rows.append(tuple("" if cell.value is None else str(cell.value).strip() for cell in row))
+            rows.append(
+                tuple(
+                    "" if cell.value is None else str(cell.value).strip()
+                    for cell in row
+                )
+            )
         if rows:
             blocks.append(
                 TableBlock(
@@ -444,7 +464,9 @@ def _extract_xls(path: Path) -> list[DocumentBlock]:
     return blocks
 
 
-def _extract_zip_archive(path: Path, *, seen: set[str] | None = None, depth: int = 0) -> list[DocumentBlock]:
+def _extract_zip_archive(
+    path: Path, *, seen: set[str] | None = None, depth: int = 0
+) -> list[DocumentBlock]:
     """Flatten supported files from a ZIP archive in natural archive order."""
     if depth > 16:
         return []
@@ -478,7 +500,9 @@ def _extract_zip_archive(path: Path, *, seen: set[str] | None = None, depth: int
                             depth=depth + 1,
                         )
                     except ValueError as exc:
-                        log.warning("Skipping invalid nested archive member '%s': %s", name, exc)
+                        log.warning(
+                            "Skipping invalid nested archive member '%s': %s", name, exc
+                        )
                         continue
                 finally:
                     nested_path.unlink(missing_ok=True)
@@ -486,7 +510,17 @@ def _extract_zip_archive(path: Path, *, seen: set[str] | None = None, depth: int
                 continue
 
             suffix = Path(name).suffix.lower()
-            if suffix not in {".pdf", ".docx", ".xls", ".xlsx", ".hwp", ".hwpx", ".png", ".jpg", ".jpeg"}:
+            if suffix not in {
+                ".pdf",
+                ".docx",
+                ".xls",
+                ".xlsx",
+                ".hwp",
+                ".hwpx",
+                ".png",
+                ".jpg",
+                ".jpeg",
+            }:
                 continue
             entry_bytes = archive.read(info.filename)
             if not entry_bytes:
@@ -506,8 +540,12 @@ def _extract_zip_archive(path: Path, *, seen: set[str] | None = None, depth: int
     return blocks
 
 
-def _reindex_blocks(blocks: list[DocumentBlock], *, start_order: int = 0) -> list[DocumentBlock]:
-    return [replace(block, order=start_order + index) for index, block in enumerate(blocks)]
+def _reindex_blocks(
+    blocks: list[DocumentBlock], *, start_order: int = 0
+) -> list[DocumentBlock]:
+    return [
+        replace(block, order=start_order + index) for index, block in enumerate(blocks)
+    ]
 
 
 def extract_document_content(source: str | Path) -> list[DocumentBlock]:
@@ -537,9 +575,7 @@ def extract_document_content(source: str | Path) -> list[DocumentBlock]:
                 raise ValueError("Empty HWP file")
             converted = convert_hwp5(raw_bytes)
         except (Hwp5Error, ValueError, OSError, EOFError, TypeError) as exc:
-            raise ValueError(
-                f"Invalid or corrupted HWP file: {path.name}"
-            ) from exc
+            raise ValueError(f"Invalid or corrupted HWP file: {path.name}") from exc
         archive_source: str | Path | BytesIO = BytesIO(to_hwpx_bytes(converted.files))
     elif suffix == ".hwpx":
         if not path.exists() or path.stat().st_size == 0:
