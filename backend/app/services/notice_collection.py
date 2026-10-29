@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import mimetypes
 import os
 import re
 import tempfile
@@ -11,6 +12,7 @@ import threading
 import uuid
 from datetime import datetime, time, timedelta, timezone
 from urllib.parse import urljoin, urlsplit
+from zipfile import BadZipFile, ZipFile
 import httpx
 from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
@@ -25,6 +27,8 @@ from app.services.notices import (
     safe_url,
 )
 from app.services.notice_store import storage_path, storage_root
+from app.services.paddle_ocr_service import PaddleOCRService
+from app.services.preparations import process_uploaded_version
 
 log = logging.getLogger(__name__)
 LOCK_ID = 728104140
@@ -237,18 +241,196 @@ def persist_download(db, document, downloaded, now):
     if existing:
         existing.is_current = True
         existing.storage_key = downloaded["storage_key"]
+        current = existing
     else:
-        db.add(
-            DocumentVersion(
-                document_id=document.id,
-                version_number=max((v.version_number for v in versions), default=0) + 1,
-                **downloaded,
-                is_current=True
-            )
+        current = DocumentVersion(
+            document_id=document.id,
+            version_number=max((v.version_number for v in versions), default=0) + 1,
+            **downloaded,
+            is_current=True,
         )
+        db.add(current)
     document.download_status = "completed"
     document.download_error = None
     document.last_downloaded_at = now
+    db.flush()
+    return current
+
+
+def _safe_archive_name(name: str) -> str:
+    candidate = str(name or "").replace("\\", "/")
+    base = candidate.rsplit("/", 1)[-1].strip() or "attachment"
+    cleaned = re.sub(r"[\\/\x00-\x1f]", "_", base).strip()
+    return cleaned or "attachment"
+
+
+def _archive_child_document(
+    db, zip_document, archive_name: str, entry_bytes: bytes, *, run_ocr: bool = True
+):
+    name = _safe_archive_name(archive_name)
+    suffix = "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    if suffix and suffix.lower() not in {
+        ".zip",
+        ".pdf",
+        ".hwp",
+        ".hwpx",
+        ".docx",
+        ".xlsx",
+        ".pptx",
+        ".png",
+        ".jpg",
+        ".jpeg",
+    }:
+        return None
+
+    child_id = uuid.uuid4()
+    storage_key = (
+        "announcements/"
+        + str(zip_document.announcement_id)
+        + "/zip-children/"
+        + str(child_id)
+        + suffix
+    )
+    target = storage_path(storage_key)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(entry_bytes)
+
+    child = Document(
+        id=child_id,
+        announcement_id=zip_document.announcement_id,
+        parent_document_id=zip_document.id,
+        source_type="announcement",
+        name=name,
+        relative_path=f"{zip_document.id}/{child_id}/{name}",
+        source_url=zip_document.source_url,
+        download_status="completed",
+        download_error=None,
+    )
+    db.add(child)
+    db.flush()
+
+    version = DocumentVersion(
+        document_id=child.id,
+        version_number=1,
+        sha256=hashlib.sha256(entry_bytes).hexdigest(),
+        storage_key=storage_key,
+        mime_type=mimetypes.guess_type(name)[0] or "application/octet-stream",
+        byte_size=len(entry_bytes),
+        is_current=True,
+    )
+    db.add(version)
+    db.flush()
+
+    if suffix.lower() == ".zip":
+        return child
+
+    process_uploaded_version(
+        db,
+        version.id,
+        target,
+        run_ocr=run_ocr,
+        ocr_service=PaddleOCRService(language="korean") if run_ocr else None,
+    )
+    return child
+
+
+def extract_zip_children(
+    db,
+    document,
+    *,
+    run_ocr: bool = True,
+    _depth: int = 0,
+    _seen: set[str] | None = None,
+):
+    """Unpack a ZIP attachment and process nested supported child documents beneath the original zip."""
+    if _depth > 16:
+        return []
+    version = db.scalar(
+        select(DocumentVersion).where(
+            DocumentVersion.document_id == document.id,
+            DocumentVersion.is_current.is_(True),
+        )
+    )
+    if version is None:
+        return []
+
+    archive_path = storage_path(version.storage_key)
+    if not archive_path.is_file():
+        return []
+
+    seen = _seen if _seen is not None else set()
+    archive_key = str(archive_path.resolve())
+    if archive_key in seen:
+        return []
+    seen.add(archive_key)
+
+    children = []
+    try:
+        with ZipFile(archive_path) as archive:
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                name = info.filename.replace("\\", "/")
+                if not name or name.startswith("/"):
+                    continue
+                if name.endswith("/"):
+                    continue
+                entry_bytes = archive.read(info.filename)
+                if not entry_bytes:
+                    continue
+                child = _archive_child_document(
+                    db,
+                    document,
+                    name,
+                    entry_bytes,
+                    run_ocr=run_ocr,
+                )
+                if child is None:
+                    continue
+                children.append(child)
+                if child.name.lower().endswith(".zip"):
+                    extract_zip_children(
+                        db,
+                        child,
+                        run_ocr=run_ocr,
+                        _depth=_depth + 1,
+                        _seen=seen,
+                    )
+    except (BadZipFile, OSError, ValueError):
+        return []
+    return children
+
+
+def extract_notice_document(db, document, *, run_ocr: bool = True):
+    """Extract content, blocks and chunks for one downloaded notice attachment."""
+    if document.name.lower().endswith(".zip"):
+        extract_zip_children(db, document, run_ocr=run_ocr)
+        return True
+
+    version = db.scalar(
+        select(DocumentVersion).where(
+            DocumentVersion.document_id == document.id,
+            DocumentVersion.is_current.is_(True),
+        )
+    )
+    if version is None:
+        return False
+    resolved_path = storage_path(version.storage_key)
+    if not resolved_path.is_file():
+        return False
+
+    ocr_service = None
+    if run_ocr:
+        ocr_service = PaddleOCRService(language="korean")
+
+    process_uploaded_version(
+        db,
+        version.id,
+        resolved_path,
+        run_ocr=run_ocr,
+        ocr_service=ocr_service,
+    )
+    return True
 
 
 def collect_notices(
@@ -329,6 +511,19 @@ def collect_notices(
                                 persist_download(
                                     db, doc, downloaded, datetime.now(timezone.utc)
                                 )
+                                try:
+                                    extract_notice_document(db, doc, run_ocr=True)
+                                except Exception as extraction_error:
+                                    log.warning(
+                                        "Notice attachment extraction failed for document %s: %s",
+                                        doc.id,
+                                        extraction_error,
+                                    )
+                                    doc.download_error = (
+                                        str(extraction_error)
+                                        if isinstance(extraction_error, DownloadError)
+                                        else "첨부파일 텍스트/ OCR 추출에 실패했습니다."
+                                    )
                                 state.downloaded_count += 1
                             except (
                                 httpx.HTTPError,

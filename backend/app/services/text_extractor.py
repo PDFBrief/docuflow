@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from io import BytesIO
+import logging
 import mimetypes
 import os
 import posixpath
@@ -18,6 +19,7 @@ from zipfile import ZipFile
 
 from docx import Document as DocxDocument
 from hwpx import ParagraphInfo, TextExtractor
+from hwpx.errors import Hwp5Error
 from hwpx.hwp5.package import convert as convert_hwp5
 from hwpx.hwp5.package import to_hwpx_bytes
 import pdfplumber
@@ -68,6 +70,8 @@ class TableBlock:
 
 
 DocumentBlock: TypeAlias = TextBlock | ImageBlock | TableBlock
+
+log = logging.getLogger(__name__)
 
 
 def _local_name(tag: str) -> str:
@@ -410,6 +414,72 @@ def _extract_xlsx(path: Path) -> list[DocumentBlock]:
     return blocks
 
 
+def _extract_zip_archive(path: Path, *, seen: set[str] | None = None, depth: int = 0) -> list[DocumentBlock]:
+    """Flatten supported files from a ZIP archive in natural archive order."""
+    if depth > 16:
+        return []
+    archive_key = str(path.resolve())
+    seen = seen if seen is not None else set()
+    if archive_key in seen:
+        return []
+    seen.add(archive_key)
+
+    blocks: list[DocumentBlock] = []
+    with ZipFile(path) as archive:
+        for info in archive.infolist():
+            if info.is_dir():
+                continue
+            name = info.filename.replace("\\", "/")
+            if not name or name.startswith("/"):
+                continue
+            lowered = name.lower()
+            if lowered.endswith(".zip"):
+                entry_bytes = archive.read(info.filename)
+                if not entry_bytes:
+                    continue
+                with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as temp:
+                    temp.write(entry_bytes)
+                    nested_path = Path(temp.name)
+                try:
+                    try:
+                        nested_blocks = _extract_zip_archive(
+                            nested_path,
+                            seen=seen,
+                            depth=depth + 1,
+                        )
+                    except ValueError as exc:
+                        log.warning("Skipping invalid nested archive member '%s': %s", name, exc)
+                        continue
+                finally:
+                    nested_path.unlink(missing_ok=True)
+                blocks.extend(_reindex_blocks(nested_blocks, start_order=len(blocks)))
+                continue
+
+            suffix = Path(name).suffix.lower()
+            if suffix not in {".pdf", ".docx", ".xlsx", ".hwp", ".hwpx", ".png", ".jpg", ".jpeg"}:
+                continue
+            entry_bytes = archive.read(info.filename)
+            if not entry_bytes:
+                continue
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp:
+                temp.write(entry_bytes)
+                extracted_path = Path(temp.name)
+            try:
+                try:
+                    extracted_blocks = extract_document_content(extracted_path)
+                except ValueError as exc:
+                    log.warning("Skipping invalid archive member '%s': %s", name, exc)
+                    continue
+            finally:
+                extracted_path.unlink(missing_ok=True)
+            blocks.extend(_reindex_blocks(extracted_blocks, start_order=len(blocks)))
+    return blocks
+
+
+def _reindex_blocks(blocks: list[DocumentBlock], *, start_order: int = 0) -> list[DocumentBlock]:
+    return [replace(block, order=start_order + index) for index, block in enumerate(blocks)]
+
+
 def extract_document_content(source: str | Path) -> list[DocumentBlock]:
     """Return text, tables, and images in document order.
 
@@ -420,6 +490,8 @@ def extract_document_content(source: str | Path) -> list[DocumentBlock]:
     """
     path = Path(source)
     suffix = path.suffix.lower()
+    if suffix == ".zip":
+        return _extract_zip_archive(path)
     if suffix == ".pdf":
         return _extract_pdf(path)
     if suffix == ".docx":
@@ -427,9 +499,19 @@ def extract_document_content(source: str | Path) -> list[DocumentBlock]:
     if suffix == ".xlsx":
         return _extract_xlsx(path)
     if suffix == ".hwp":
-        converted = convert_hwp5(path.read_bytes())
+        try:
+            raw_bytes = path.read_bytes()
+            if not raw_bytes:
+                raise ValueError("Empty HWP file")
+            converted = convert_hwp5(raw_bytes)
+        except (Hwp5Error, ValueError, OSError, EOFError, TypeError) as exc:
+            raise ValueError(
+                f"Invalid or corrupted HWP file: {path.name}"
+            ) from exc
         archive_source: str | Path | BytesIO = BytesIO(to_hwpx_bytes(converted.files))
     elif suffix == ".hwpx":
+        if not path.exists() or path.stat().st_size == 0:
+            raise ValueError(f"Invalid or corrupted HWPX file: {path.name}")
         archive_source = path
     else:
         raise ValueError(
