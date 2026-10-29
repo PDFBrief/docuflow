@@ -6,9 +6,16 @@ from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from docx import Document as DocxDocument
+from openpyxl import Workbook
 from PIL import Image
 from pypdf import PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
+from pypdf.generic import (
+    DecodedStreamObject,
+    DictionaryObject,
+    NameObject,
+    NumberObject,
+)
 
 from app.services.text_extractor import (
     ImageBlock,
@@ -90,12 +97,13 @@ class TextExtractorTests(unittest.TestCase):
         page[NameObject("/Resources")] = DictionaryObject(
             {
                 NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
-                NameObject("/XObject"): DictionaryObject({NameObject("/Im0"): image_ref}),
+                NameObject("/XObject"): DictionaryObject(
+                    {NameObject("/Im0"): image_ref}
+                ),
             }
         )
         content = DecodedStreamObject()
-        content.set_data(
-            b"""BT /F1 12 Tf 20 370 Td (Leading text) Tj ET
+        content.set_data(b"""BT /F1 12 Tf 20 370 Td (Leading text) Tj ET
 20 250 m 220 250 l S
 20 285 m 220 285 l S
 20 320 m 220 320 l S
@@ -107,8 +115,7 @@ BT /F1 10 Tf 130 300 Td (B1) Tj ET
 BT /F1 10 Tf 30 265 Td (A2) Tj ET
 BT /F1 10 Tf 130 265 Td (B2) Tj ET
 q 50 0 0 40 30 160 cm /Im0 Do Q
-BT /F1 12 Tf 20 145 Td (Trailing text) Tj ET"""
-        )
+BT /F1 12 Tf 20 145 Td (Trailing text) Tj ET""")
         page[NameObject("/Contents")] = writer._add_object(content)
         next_page = writer.add_blank_page(width=300, height=400)
         next_page[NameObject("/Resources")] = DictionaryObject(
@@ -202,6 +209,55 @@ BT /F1 12 Tf 20 145 Td (Trailing text) Tj ET"""
         self.assertEqual(blocks[4].text, "Next paragraph")
         self.assertEqual([block.order for block in blocks], [0, 1, 2, 3, 4])
 
+    def test_rejects_corrupted_hwp_files_with_clear_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "corrupted.hwp"
+            path.write_bytes(b"not-a-real-hwp-file")
+            with self.assertRaisesRegex(ValueError, "Invalid or corrupted HWP file"):
+                extract_document_content(path)
+
+    def test_skips_corrupted_zip_members_without_crashing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pdf_path = Path(directory) / "valid.pdf"
+            self.create_pdf(pdf_path)
+            outer_zip = Path(directory) / "outer.zip"
+            with ZipFile(outer_zip, "w", ZIP_DEFLATED) as archive:
+                archive.writestr("bad.hwp", b"not-a-real-hwp-file")
+                archive.writestr("valid.pdf", pdf_path.read_bytes())
+
+            blocks = extract_document_content(outer_zip)
+            self.assertTrue(any(isinstance(block, TextBlock) for block in blocks))
+            self.assertTrue(
+                any(
+                    block.text == "Leading text"
+                    for block in blocks
+                    if isinstance(block, TextBlock)
+                )
+            )
+
+    def test_extracts_nested_supported_files_inside_zip_archives(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pdf_path = Path(directory) / "inner.pdf"
+            self.create_pdf(pdf_path)
+            pdf_bytes = pdf_path.read_bytes()
+            inner_zip = BytesIO()
+            with ZipFile(inner_zip, "w", ZIP_DEFLATED) as nested:
+                nested.writestr("inner.pdf", pdf_bytes)
+
+            outer_zip = Path(directory) / "outer.zip"
+            with ZipFile(outer_zip, "w", ZIP_DEFLATED) as archive:
+                archive.writestr("nested.zip", inner_zip.getvalue())
+
+            blocks = extract_document_content(outer_zip)
+            self.assertTrue(any(isinstance(block, TextBlock) for block in blocks))
+            self.assertTrue(
+                any(
+                    block.text == "Leading text"
+                    for block in blocks
+                    if isinstance(block, TextBlock)
+                )
+            )
+
     def test_extracts_pdf_text_tables_and_images_in_page_order(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "document.pdf"
@@ -235,3 +291,62 @@ BT /F1 12 Tf 20 145 Td (Trailing text) Tj ET"""
         self.assertEqual(blocks[3].text, "Trailing text")
         self.assertEqual(blocks[4].text, "Second page")
         self.assertEqual(blocks[4].page_index, 1)
+
+    def test_extracts_xls_blocks(self):
+        with patch("app.services.text_extractor.pd.read_excel") as read_excel:
+            import pandas as pd
+
+            read_excel.return_value = {
+                "Sheet1": pd.DataFrame(
+                    [["Header1", "Header2"], ["Row2A", "Row2B"]],
+                    columns=[0, 1],
+                )
+            }
+            blocks = extract_document_content(Path("sheet.xls"))
+
+        self.assertEqual(len(blocks), 1)
+        self.assertIsInstance(blocks[0], TableBlock)
+        self.assertEqual(
+            blocks[0].rows,
+            (("Header1", "Header2"), ("Row2A", "Row2B")),
+        )
+
+    def test_extracts_docx_and_xlsx_blocks_in_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image_bytes = BytesIO()
+            Image.new("RGB", (10, 10), "blue").save(image_bytes, format="PNG")
+
+            docx_path = Path(directory) / "document.docx"
+            doc = DocxDocument()
+            paragraph = doc.add_paragraph("Intro")
+            paragraph.add_run().add_picture(BytesIO(image_bytes.getvalue()), width=100)
+            table = doc.add_table(rows=2, cols=2)
+            table.cell(0, 0).text = "A1"
+            table.cell(0, 1).text = "B1"
+            table.cell(1, 0).text = "A2"
+            table.cell(1, 1).text = "B2"
+            doc.save(docx_path)
+
+            docx_blocks = extract_document_content(docx_path)
+            self.assertEqual(docx_blocks[0].text, "Intro")
+            self.assertIsInstance(docx_blocks[1], ImageBlock)
+            self.assertEqual(docx_blocks[2].rows, (("A1", "B1"), ("A2", "B2")))
+
+            workbook_path = Path(directory) / "sheet.xlsx"
+            workbook = Workbook()
+            sheet = workbook.active
+            sheet.title = "Sheet1"
+            sheet["A1"] = "Header1"
+            sheet["B1"] = "Header2"
+            sheet["A2"] = "Row2A"
+            sheet["B2"] = "Row2B"
+            workbook.save(workbook_path)
+            workbook.close()
+
+            sheet_blocks = extract_document_content(workbook_path)
+            self.assertEqual(len(sheet_blocks), 1)
+            self.assertIsInstance(sheet_blocks[0], TableBlock)
+            self.assertEqual(
+                sheet_blocks[0].rows,
+                (("Header1", "Header2"), ("Row2A", "Row2B")),
+            )

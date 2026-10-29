@@ -4,11 +4,20 @@ import unittest
 import uuid
 from pathlib import Path
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from app.services.notice_collection import due_date, next_collection, download_original, DownloadError, upsert_notice, persist_download
+from app.services.notice_collection import (
+    _archive_child_document,
+    due_date,
+    next_collection,
+    download_original,
+    DownloadError,
+    upsert_notice,
+    persist_download,
+)
 from app.services.notices import normalize_files
 from app.database import get_engine
 from app.models import Announcement, Document, DocumentVersion
@@ -56,6 +65,51 @@ class DownloadTests(unittest.TestCase):
             with self.subTest(headers=headers), self.client(lambda r:httpx.Response(200,content=body,headers=headers)) as c, self.assertRaises(DownloadError):
                 download_original(c,'https://www.bizinfo.go.kr/file')
         self.assertFalse(list(Path(self.temp.name).rglob('*.part')))
+
+    def test_zip_child_documents_have_unique_source_urls(self):
+        parent = SimpleNamespace(
+            id=uuid.uuid4(),
+            announcement_id='NOTICE_TEST',
+            source_url='https://www.bizinfo.go.kr/zip-download',
+        )
+
+        class FakeDB:
+            def __init__(self):
+                self.objects = []
+            def add(self, obj):
+                self.objects.append(obj)
+            def flush(self):
+                return None
+
+        with patch('app.services.notice_collection.process_uploaded_version'):
+            first_db = FakeDB()
+            second_db = FakeDB()
+            first = _archive_child_document(first_db, parent, 'a.pdf', b'%PDF-data', run_ocr=False)
+            second = _archive_child_document(second_db, parent, 'b.pdf', b'%PDF-data', run_ocr=False)
+
+        self.assertNotEqual(first.source_url, second.source_url)
+        self.assertTrue(first.source_url.endswith('#a.pdf'))
+        self.assertTrue(second.source_url.endswith('#b.pdf'))
+
+    def test_zip_child_documents_ignore_extensionless_entries(self):
+        parent = SimpleNamespace(
+            id=uuid.uuid4(),
+            announcement_id='NOTICE_TEST',
+            source_url='https://www.bizinfo.go.kr/zip-download',
+        )
+
+        class FakeDB:
+            def __init__(self):
+                self.objects = []
+            def add(self, obj):
+                self.objects.append(obj)
+            def flush(self):
+                return None
+
+        db = FakeDB()
+        created = _archive_child_document(db, parent, 'README', b'plain text', run_ocr=False)
+        self.assertIsNone(created)
+        self.assertEqual(db.objects, [])
 
 @unittest.skipUnless(os.getenv('RUN_DB_TESTS')=='1','Requires local PostgreSQL')
 class NoticePersistenceTests(unittest.TestCase):
