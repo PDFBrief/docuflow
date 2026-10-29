@@ -22,6 +22,7 @@ from hwpx import ParagraphInfo, TextExtractor
 from hwpx.errors import Hwp5Error
 from hwpx.hwp5.package import convert as convert_hwp5
 from hwpx.hwp5.package import to_hwpx_bytes
+import pandas as pd
 import pdfplumber
 from pypdf import PdfReader
 from openpyxl import load_workbook
@@ -414,6 +415,35 @@ def _extract_xlsx(path: Path) -> list[DocumentBlock]:
     return blocks
 
 
+def _extract_xls(path: Path) -> list[DocumentBlock]:
+    """Extract ordered text and table blocks from an XLS workbook."""
+    try:
+        workbook = pd.read_excel(path, sheet_name=None, header=None, dtype=str)
+    except ImportError as exc:
+        raise ValueError(
+            "Legacy Excel .xls support requires xlrd to be installed. "
+            "Install xlrd==1.2.0 in the backend environment."
+        ) from exc
+    blocks: list[DocumentBlock] = []
+    for sheet_index, (sheet_name, frame) in enumerate(workbook.items()):
+        rows = [
+            tuple("" if pd.isna(value) else str(value).strip() for value in row)
+            for row in frame.fillna("").values.tolist()
+        ]
+        if rows:
+            blocks.append(
+                TableBlock(
+                    order=len(blocks),
+                    table_index=sheet_index,
+                    rows=tuple(rows),
+                    section_index=None,
+                    paragraph_index=sheet_index,
+                    paragraph_path=f"xls/sheet/{sheet_name}",
+                )
+            )
+    return blocks
+
+
 def _extract_zip_archive(path: Path, *, seen: set[str] | None = None, depth: int = 0) -> list[DocumentBlock]:
     """Flatten supported files from a ZIP archive in natural archive order."""
     if depth > 16:
@@ -456,7 +486,7 @@ def _extract_zip_archive(path: Path, *, seen: set[str] | None = None, depth: int
                 continue
 
             suffix = Path(name).suffix.lower()
-            if suffix not in {".pdf", ".docx", ".xlsx", ".hwp", ".hwpx", ".png", ".jpg", ".jpeg"}:
+            if suffix not in {".pdf", ".docx", ".xls", ".xlsx", ".hwp", ".hwpx", ".png", ".jpg", ".jpeg"}:
                 continue
             entry_bytes = archive.read(info.filename)
             if not entry_bytes:
@@ -496,6 +526,8 @@ def extract_document_content(source: str | Path) -> list[DocumentBlock]:
         return _extract_pdf(path)
     if suffix == ".docx":
         return _extract_docx(path)
+    if suffix == ".xls":
+        return _extract_xls(path)
     if suffix == ".xlsx":
         return _extract_xlsx(path)
     if suffix == ".hwp":

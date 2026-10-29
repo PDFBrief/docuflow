@@ -42,6 +42,7 @@ SUPPORTED = {
     ".hwp",
     ".hwpx",
     ".docx",
+    ".xls",
     ".xlsx",
     ".pptx",
 }

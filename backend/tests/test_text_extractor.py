@@ -292,6 +292,25 @@ BT /F1 12 Tf 20 145 Td (Trailing text) Tj ET""")
         self.assertEqual(blocks[4].text, "Second page")
         self.assertEqual(blocks[4].page_index, 1)
 
+    def test_extracts_xls_blocks(self):
+        with patch("app.services.text_extractor.pd.read_excel") as read_excel:
+            import pandas as pd
+
+            read_excel.return_value = {
+                "Sheet1": pd.DataFrame(
+                    [["Header1", "Header2"], ["Row2A", "Row2B"]],
+                    columns=[0, 1],
+                )
+            }
+            blocks = extract_document_content(Path("sheet.xls"))
+
+        self.assertEqual(len(blocks), 1)
+        self.assertIsInstance(blocks[0], TableBlock)
+        self.assertEqual(
+            blocks[0].rows,
+            (("Header1", "Header2"), ("Row2A", "Row2B")),
+        )
+
     def test_extracts_docx_and_xlsx_blocks_in_order(self):
         with tempfile.TemporaryDirectory() as directory:
             image_bytes = BytesIO()

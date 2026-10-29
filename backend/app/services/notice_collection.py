@@ -275,6 +275,7 @@ def _archive_child_document(
         ".hwp",
         ".hwpx",
         ".docx",
+        ".xls",
         ".xlsx",
         ".pptx",
         ".png",
