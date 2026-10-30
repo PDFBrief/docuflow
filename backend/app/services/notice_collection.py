@@ -28,6 +28,7 @@ from app.services.notices import (
 )
 from app.services.notice_store import storage_path, storage_root
 from app.services.paddle_ocr_service import PaddleOCRService
+from app.services.document_summary_embedding import process_version as process_summary_embedding
 from app.services.preparations import process_uploaded_version
 
 log = logging.getLogger(__name__)
@@ -434,6 +435,7 @@ def extract_notice_document(db, document, *, run_ocr: bool = True):
         run_ocr=run_ocr,
         ocr_service=ocr_service,
     )
+    process_summary_embedding(db, version.id)
     return True
 
 
