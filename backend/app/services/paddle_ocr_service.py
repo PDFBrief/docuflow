@@ -64,16 +64,53 @@ class PaddleOCRService:
         texts: list[str] = []
         confidences: list[float] = []
 
+        def _dict_get(node: Any, *keys: str) -> Any:
+            for key in keys:
+                if isinstance(node, dict) and key in node:
+                    return node[key]
+                if hasattr(node, key):
+                    return getattr(node, key)
+            return None
+
         def walk(node: Any) -> None:
+            if node is None:
+                return
+
             if isinstance(node, dict):
-                text = node.get("text")
-                if isinstance(text, str):
-                    cleaned = text.strip()
-                    if cleaned:
-                        texts.append(cleaned)
-                confidence = node.get("confidence")
-                if isinstance(confidence, (int, float)):
-                    confidences.append(float(confidence))
+                for key in ("text", "rec_texts", "transcription", "content"):
+                    value = _dict_get(node, key)
+                    if isinstance(value, str):
+                        cleaned = value.strip()
+                        if cleaned:
+                            texts.append(cleaned)
+                    elif isinstance(value, (list, tuple)):
+                        for item in value:
+                            if isinstance(item, str):
+                                cleaned = item.strip()
+                                if cleaned:
+                                    texts.append(cleaned)
+                            elif isinstance(item, dict):
+                                walk(item)
+                for key in ("confidence", "rec_scores", "score", "scores"):
+                    value = _dict_get(node, key)
+                    if isinstance(value, (int, float)):
+                        confidences.append(float(value))
+                    elif isinstance(value, (list, tuple)):
+                        for item in value:
+                            if isinstance(item, (int, float)):
+                                confidences.append(float(item))
+                for key, value in node.items():
+                    if key not in {
+                        "text",
+                        "rec_texts",
+                        "transcription",
+                        "content",
+                        "confidence",
+                        "rec_scores",
+                        "score",
+                        "scores",
+                    }:
+                        walk(value)
                 return
 
             if isinstance(node, tuple):
@@ -91,6 +128,12 @@ class PaddleOCRService:
             if isinstance(node, list):
                 for item in node:
                     walk(item)
+                return
+
+            if isinstance(node, str):
+                cleaned = node.strip()
+                if cleaned:
+                    texts.append(cleaned)
 
         walk(raw_result)
         return texts, confidences

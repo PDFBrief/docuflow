@@ -3,7 +3,7 @@ import unittest
 from io import BytesIO
 import os
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from docx import Document as DocxDocument
@@ -17,6 +17,8 @@ from pypdf.generic import (
     NumberObject,
 )
 
+from app.services.paddle_ocr_service import PaddleOCRService
+from app.services.preparations import process_uploaded_version
 from app.services.text_extractor import (
     ImageBlock,
     TextBlock,
@@ -27,6 +29,30 @@ from app.services.text_extractor import TableBlock, cleanup_extracted_images
 
 
 class TextExtractorTests(unittest.TestCase):
+    def test_extract_text_supports_paddleocr_rec_texts_format(self):
+        raw_result = [{"rec_texts": ["테스트", "문장"], "rec_scores": [0.91, 0.88]}]
+
+        texts, confidences = PaddleOCRService._extract_text(raw_result)
+
+        self.assertEqual(texts, ["테스트", "문장"])
+        self.assertEqual(confidences, [0.91, 0.88])
+
+    @patch("app.services.preparations.save_document_blocks")
+    @patch("app.services.preparations.resolve_source_path", return_value=Path("dummy.pdf"))
+    def test_process_uploaded_version_defaults_to_ocr_enabled(
+        self,
+        resolve_source_path,
+        save_document_blocks,
+    ):
+        db = MagicMock()
+        version = MagicMock()
+        db.get.return_value = version
+
+        process_uploaded_version(db, "version-1", Path("dummy.pdf"))
+
+        self.assertTrue(save_document_blocks.call_args.kwargs["run_ocr"])
+        self.assertEqual(save_document_blocks.call_args.args[1], "version-1")
+
     def test_resolves_image_paths_from_root_and_manifest_relative_hrefs(self):
         container = b"""<ocf:container xmlns:ocf="urn:oasis:names:tc:opendocument:xmlns:container">
   <ocf:rootfiles>
