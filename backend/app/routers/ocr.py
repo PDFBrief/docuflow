@@ -8,7 +8,7 @@ router = APIRouter(prefix="/api/ocr", tags=["ocr"])
 @router.get("")
 def document_ocr():
     blocks = extract_document_content(
-        "./storage/testfiles/붙임 1. 세종 지역혁신클러스터 KSIC코드 및  지번 자료.hwp"
+        "./storage/testfiles/[별첨] 에너지산업융복합단지 소재지 관련 문의처 및 현황(2026년).hwpx"
     )
 
     text = export_ordered_document_text(

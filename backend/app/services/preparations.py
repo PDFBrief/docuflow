@@ -406,7 +406,7 @@ def process_uploaded_version(
     version_id,
     source_path,
     *,
-    run_ocr: bool = False,
+    run_ocr: bool = True,
     ocr_language: str = "korean",
     ocr_service: PaddleOCRService | None = None,
 ):
@@ -497,7 +497,7 @@ def save_document_blocks(
     version_id,
     source_path,
     *,
-    run_ocr: bool = False,
+    run_ocr: bool = True,
     ocr_language: str = "korean",
     ocr_service: PaddleOCRService | None = None,
 ):
