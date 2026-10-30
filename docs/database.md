@@ -29,7 +29,7 @@ Schemas → public → Tables를 새로고침하면 테이블을 확인할 수 �
 | 검색 청크 | chunks | 문서 버전별 검색 텍스트 |
 | 청크 출처 | chunk_blocks | 청크와 원문 블록 연결 |
 | 임베딩 모델 | embedding_models | 모델 이름·리비전·벡터 차원·거리 방식 |
-| 임베딩 정보 | embeddings | 청크·모델 연결·중복 방지 (벡터 값 자체는 별도) |
+| 임베딩 정보 | embeddings | 문서 버전·모델 연결·중복 방지 (벡터 값 자체는 별도) |
 | 분류 이력 | document_classifications | 모델 결과·근거·신뢰도·사용자 검토 |
 | 문서 작업 | processing_jobs | 처리 단계·재시도·우선순위·임대·취소 |
 | 문서 작업 로그 | processing_events | 상태·오류·이벤트 |
@@ -58,7 +58,7 @@ erDiagram
     documents ||--o{ document_versions : versions
     document_versions ||--o{ document_blocks : extracts
     document_versions ||--o{ chunks : chunks
-    chunks ||--o{ embeddings : embeds
+    document_versions ||--o{ embeddings : embeds
     embedding_models ||--o{ embeddings : produces
     document_versions ||--o{ processing_jobs : processes
     preparations ||--o{ agent_runs : starts
@@ -109,6 +109,8 @@ Python pgvector 패키지 설치만으로 서버 확장이 생기지는 않습�
 
 이 명령은 CREATE EXTENSION vector와 embedding_vectors 테이블 생성을 적용합니다.
 해당 테이블은 embedding_id·dimensions를 embeddings와 연결하고 실제 벡터 차원을 검사합니다.
+
+문서 요약 임베딩은 `embeddings.version_id`로 `document_versions`에 연결합니다. 버전·모델 조합마다 하나의 임베딩만 허용하며, 실제 벡터는 `embedding_vectors`에 저장합니다. 기존 청크 단위 임베딩을 버전 단위로 전환할 때는 `alembic/sql/0006_version_embeddings.up.sql`을 실행합니다. 이 SQL은 기존 `embeddings`와 `embedding_vectors`를 삭제하므로 재임베딩이 필요합니다.
 모델이 미확정이라 차원을 고정하지 않았으며 HNSW는 모델별 차원 확정 후 추가해야 합니다.
 
 ## 파일 구성
