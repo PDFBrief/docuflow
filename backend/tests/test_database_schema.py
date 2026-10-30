@@ -113,9 +113,9 @@ class DatabaseSchemaTests(unittest.TestCase):
         chunk = self.add(m.Chunk, version_id=version, chunk_index=0, content="test")
         model = "test-" + uuid.uuid4().hex
         self.connection.execute(insert(m.EmbeddingModel).values(id=model, model_name=model, revision="v1", dimensions=3))
-        self.rejects(lambda: self.add(m.Embedding, chunk_id=chunk, model_id=model, dimensions=4))
-        self.add(m.Embedding, chunk_id=chunk, model_id=model, dimensions=3)
-        self.rejects(lambda: self.add(m.Embedding, chunk_id=chunk, model_id=model, dimensions=3))
+        self.rejects(lambda: self.add(m.Embedding, version_id=v1, model_id=model, dimensions=4))
+        self.add(m.Embedding, version_id=v1, model_id=model, dimensions=3)
+        self.rejects(lambda: self.add(m.Embedding, version_id=v1, model_id=model, dimensions=3))
 
     def test_agent_idempotency_and_cross_owner_draft_rejected(self):
         owner, other = self.user(), self.user()

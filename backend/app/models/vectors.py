@@ -19,7 +19,7 @@ embedding_vectors = sa.Table(
         ondelete="CASCADE", name="fk_embedding_vectors_embedding_dimensions",
     ),
     sa.CheckConstraint("vector_dims(embedding) = dimensions", name="vector_dimensions"),
-    comment="실제 pgvector 값. 모델 확정 후 해당 차원의 HNSW 인덱스를 추가.",
+    comment="문서 버전 요약의 실제 pgvector 값. 모델 확정 후 해당 차원의 HNSW 인덱스를 추가.",
 )
 
 announcement_embeddings = sa.Table(
