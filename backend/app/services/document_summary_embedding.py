@@ -1,0 +1,43 @@
+import hashlib, json, time
+import logging
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
+from app.models import Document, DocumentBlock, DocumentVersion, Embedding, EmbeddingModel
+from app.models.vectors import embedding_vectors
+from app.services.llm.loader import get_llm
+from app.services.summary_embedding import embed_summary
+
+MODEL_ID='document-summary-bge-m3'
+log = logging.getLogger(__name__)
+
+def process_version(db, version_id):
+    blocks=db.scalars(select(DocumentBlock).where(DocumentBlock.version_id==version_id).order_by(DocumentBlock.block_index)).all()
+    text='\n\n'.join(b.content.strip() for b in blocks if b.content and b.content.strip())
+    if not text: return {'status':'skipped','reason':'no_text'}
+    llm=get_llm(); started=time.perf_counter()
+    try: summary=llm.summarize(text)
+    finally: llm.unload()
+    summary_seconds=time.perf_counter()-started; started=time.perf_counter(); result=embed_summary(summary); embedding_seconds=time.perf_counter()-started
+    revision='ollama:'+hashlib.sha256(result['model'].encode()).hexdigest()[:32]
+    db.execute(insert(EmbeddingModel).values(id=MODEL_ID,model_name=result['model'],revision=revision,dimensions=result['dimensions'],distance_metric='cosine').on_conflict_do_nothing())
+    model=db.scalar(select(EmbeddingModel).where(EmbeddingModel.id==MODEL_ID))
+    if model.dimensions != result['dimensions']: raise RuntimeError('Embedding dimension conflict.')
+    embedding_id=db.scalar(insert(Embedding).values(version_id=version_id,model_id=MODEL_ID,dimensions=result['dimensions']).on_conflict_do_update(index_elements=['version_id','model_id'],set_={'dimensions':result['dimensions']}).returning(Embedding.id))
+    db.execute(insert(embedding_vectors).values(embedding_id=embedding_id,dimensions=result['dimensions'],embedding=result['embedding']).on_conflict_do_update(index_elements=[embedding_vectors.c.embedding_id],set_={'dimensions':result['dimensions'],'embedding':result['embedding']}))
+    version=db.get(DocumentVersion,version_id); version.artifacts={**(version.artifacts or {}),'summary_embedding':{'status':'completed','summary':summary,'summary_seconds':summary_seconds,'embedding_seconds':embedding_seconds,'model_id':MODEL_ID}}
+    db.flush()
+    document = db.get(Document, version.document_id)
+    log.info(
+        "문서 파일 처리 완료 | 파일=%s | version_id=%s | 블록=%d | LLM 요약=%.3f초 | 임베딩=%.3f초",
+        document.name if document else "unknown",
+        version_id,
+        len(blocks),
+        summary_seconds,
+        embedding_seconds,
+    )
+    print(
+        f"[문서 처리] {document.name if document else 'unknown'} | "
+        f"LLM 요약: {summary_seconds:.3f}초 | 임베딩: {embedding_seconds:.3f}초",
+        flush=True,
+    )
+    return {'status':'completed','blocks':len(blocks),'summary_seconds':summary_seconds,'embedding_seconds':embedding_seconds}

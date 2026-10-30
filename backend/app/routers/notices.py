@@ -98,7 +98,7 @@ def refresh_notices(response: Response):
     try:
         # Always bypass the upstream cache. Refresh announcement content and attachment
         # metadata now; the scheduled collector handles downloading original binaries.
-        result = collect_notices(download_files=False)
+        result = collect_notices(download_files=True)
     except SQLAlchemyError:
         raise HTTPException(503, "공고 갱신에 실패했습니다. 잠시 후 다시 시도해 주세요.") from None
     if result["status"] == "skipped":

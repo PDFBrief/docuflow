@@ -148,15 +148,15 @@ class EmbeddingModel(Base):
 class Embedding(Base):
     __tablename__ = "embeddings"
     id = uuid_pk()
-    chunk_id = sa.Column(UUID(as_uuid=True), sa.ForeignKey("chunks.id", ondelete="CASCADE"), nullable=False)
+    version_id = sa.Column(UUID(as_uuid=True), sa.ForeignKey("document_versions.id", ondelete="CASCADE"), nullable=False)
     model_id = sa.Column(sa.String(100), nullable=False)
     dimensions = sa.Column(sa.Integer, nullable=False)
     created_at = sa.Column(sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now())
     __table_args__ = (
-        sa.UniqueConstraint("chunk_id","model_id", name="uq_embeddings_chunk_model"),
+        sa.UniqueConstraint("version_id","model_id", name="uq_embeddings_version_model"),
         sa.UniqueConstraint("id","dimensions", name="uq_embeddings_id_dimensions"),
         sa.ForeignKeyConstraint(["model_id","dimensions"], ["embedding_models.id","embedding_models.dimensions"], ondelete="RESTRICT", name="fk_embeddings_model_dimensions"),
-        {"comment": "청크별 임베딩 메타데이터. 실제 벡터 값은 pgvector 설치 후 embedding_vectors에 저장."},
+        {"comment": "문서 버전별 요약 임베딩 메타데이터. 실제 벡터 값은 embedding_vectors에 저장."},
     )
 
 class DocumentClassification(Base):
