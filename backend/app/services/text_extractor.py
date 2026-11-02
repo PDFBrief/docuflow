@@ -25,9 +25,9 @@ from hwpx.hwp5.package import to_hwpx_bytes
 import pandas as pd
 import pdfplumber
 from pypdf import PdfReader
+from pypdf.errors import LimitReachedError
 from openpyxl import load_workbook
 from app.services.notice_store import storage_root
-
 
 @dataclass(frozen=True)
 class TextBlock:
@@ -195,131 +195,134 @@ def _extract_pdf(source: Path) -> list[DocumentBlock]:
 
     with PdfReader(source) as reader, pdfplumber.open(source) as pdf:
         for page_index, page in enumerate(pdf.pages):
-            page_items: list[
-                tuple[tuple[float, float, float, float], int, DocumentBlock]
-            ] = []
-            table_regions: list[tuple[float, float, float, float]] = []
+            try:
+                page_items: list[
+                    tuple[tuple[float, float, float, float], int, DocumentBlock]
+                ] = []
+                table_regions: list[tuple[float, float, float, float]] = []
 
-            for table_index, table in enumerate(page.find_tables()):
-                bbox = tuple(float(value) for value in table.bbox)
-                table_regions.append(bbox)
-                rows = tuple(tuple(cell for cell in row) for row in table.extract())
-                page_items.append(
-                    (
-                        bbox,
-                        table_index,
-                        TableBlock(
-                            order=-1,
-                            table_index=table_index,
-                            rows=rows,
-                            page_index=page_index,
-                            bbox=bbox,
-                        ),
+                for table_index, table in enumerate(page.find_tables()):
+                    bbox = tuple(float(value) for value in table.bbox)
+                    table_regions.append(bbox)
+                    rows = tuple(tuple(cell for cell in row) for row in table.extract())
+                    page_items.append(
+                        (
+                            bbox,
+                            table_index,
+                            TableBlock(
+                                order=-1,
+                                table_index=table_index,
+                                rows=rows,
+                                page_index=page_index,
+                                bbox=bbox,
+                            ),
+                        )
                     )
-                )
 
-            lines: list[list[dict[str, Any]]] = []
-            for word in sorted(
-                page.extract_words(),
-                key=lambda item: (float(item["top"]), float(item["x0"])),
-            ):
-                center_x = (float(word["x0"]) + float(word["x1"])) / 2
-                center_y = (float(word["top"]) + float(word["bottom"])) / 2
-                if any(
-                    _contains_point(bbox, center_x, center_y) for bbox in table_regions
+                lines: list[list[dict[str, Any]]] = []
+                for word in sorted(
+                    page.extract_words(),
+                    key=lambda item: (float(item["top"]), float(item["x0"])),
                 ):
-                    continue
-                word_top = float(word["top"])
-                if not lines or abs(word_top - float(lines[-1][0]["top"])) > 3:
-                    lines.append([word])
-                else:
-                    lines[-1].append(word)
+                    center_x = (float(word["x0"]) + float(word["x1"])) / 2
+                    center_y = (float(word["top"]) + float(word["bottom"])) / 2
+                    if any(
+                        _contains_point(bbox, center_x, center_y) for bbox in table_regions
+                    ):
+                        continue
+                    word_top = float(word["top"])
+                    if not lines or abs(word_top - float(lines[-1][0]["top"])) > 3:
+                        lines.append([word])
+                    else:
+                        lines[-1].append(word)
 
-            for line_index, line in enumerate(lines):
-                line.sort(key=lambda word: float(word["x0"]))
-                bbox = (
-                    min(float(word["x0"]) for word in line),
-                    min(float(word["top"]) for word in line),
-                    max(float(word["x1"]) for word in line),
-                    max(float(word["bottom"]) for word in line),
-                )
-                page_items.append(
-                    (
-                        bbox,
-                        len(table_regions) + line_index,
-                        TextBlock(
-                            section_index=None,
-                            paragraph_index=line_index,
-                            paragraph_path=f"page/{page_index + 1}/line/{line_index + 1}",
-                            order=-1,
-                            text=" ".join(str(word["text"]) for word in line),
-                            page_index=page_index,
-                            bbox=bbox,
-                        ),
+                for line_index, line in enumerate(lines):
+                    line.sort(key=lambda word: float(word["x0"]))
+                    bbox = (
+                        min(float(word["x0"]) for word in line),
+                        min(float(word["top"]) for word in line),
+                        max(float(word["x1"]) for word in line),
+                        max(float(word["bottom"]) for word in line),
                     )
-                )
+                    page_items.append(
+                        (
+                            bbox,
+                            len(table_regions) + line_index,
+                            TextBlock(
+                                section_index=None,
+                                paragraph_index=line_index,
+                                paragraph_path=f"page/{page_index + 1}/line/{line_index + 1}",
+                                order=-1,
+                                text=" ".join(str(word["text"]) for word in line),
+                                page_index=page_index,
+                                bbox=bbox,
+                            ),
+                        )
+                    )
 
-            image_data_by_objid = {
-                image.indirect_reference.idnum: image
-                for image in reader.pages[page_index].images
-                if image.indirect_reference is not None
-            }
-            for image_position, image in enumerate(page.images):
-                stream = image.get("stream")
-                object_id = getattr(stream, "objid", None)
-                source_image = image_data_by_objid.get(object_id)
-                if source_image is None:
-                    raise ValueError(
-                        f"Cannot match PDF image {image.get('name')!r} "
-                        f"to its image data on page {page_index + 1}."
+                try:
+                    image_data_by_objid = {
+                        image.indirect_reference.idnum: image
+                        for image in reader.pages[page_index].images
+                        if image.indirect_reference is not None
+                    }
+                except LimitReachedError:
+                    image_data_by_objid = {}
+                for image_position, image in enumerate(page.images):
+                    stream = image.get("stream")
+                    object_id = getattr(stream, "objid", None)
+                    source_image = image_data_by_objid.get(object_id)
+                    if source_image is None:
+                        continue
+                    bbox = (
+                        float(image["x0"]),
+                        float(image["top"]),
+                        float(image["x1"]),
+                        float(image["bottom"]),
                     )
-                bbox = (
-                    float(image["x0"]),
-                    float(image["top"]),
-                    float(image["x1"]),
-                    float(image["bottom"]),
-                )
-                image_name = source_image.name
-                if image_directory is None:
-                    image_directory = _new_image_directory()
-                mime_type = mimetypes.guess_type(image_name)[0]
-                image_path = _store_image(
-                    image_directory,
-                    image_index,
-                    image_name,
-                    mime_type,
-                    source_image.data,
-                )
-                page_items.append(
-                    (
-                        bbox,
-                        len(table_regions) + len(lines) + image_position,
-                        ImageBlock(
-                            section_index=None,
-                            paragraph_index=None,
-                            paragraph_path=None,
-                            order=-1,
-                            image_index=image_index,
-                            image_id=f"pdf-object-{object_id}",
-                            asset_path=image_name,
-                            image_path=image_path,
-                            mime_type=mime_type,
-                            page_index=page_index,
-                            bbox=bbox,
-                        ),
+                    image_name = source_image.name
+                    if image_directory is None:
+                        image_directory = _new_image_directory()
+                    mime_type = mimetypes.guess_type(image_name)[0]
+                    image_path = _store_image(
+                        image_directory,
+                        image_index,
+                        image_name,
+                        mime_type,
+                        source_image.data,
                     )
-                )
-                image_index += 1
+                    page_items.append(
+                        (
+                            bbox,
+                            len(table_regions) + len(lines) + image_position,
+                            ImageBlock(
+                                section_index=None,
+                                paragraph_index=None,
+                                paragraph_path=None,
+                                order=-1,
+                                image_index=image_index,
+                                image_id=f"pdf-object-{object_id}",
+                                asset_path=image_name,
+                                image_path=image_path,
+                                mime_type=mime_type,
+                                page_index=page_index,
+                                bbox=bbox,
+                            ),
+                        )
+                    )
+                    image_index += 1
 
-            page_items.sort(key=lambda item: (item[0][1], item[0][0], item[1]))
-            for page_block_index, (_, _, block) in enumerate(page_items):
-                if isinstance(block, TableBlock):
-                    block = replace(block, paragraph_index=page_block_index)
-                elif isinstance(block, TextBlock):
-                    block = replace(block, paragraph_index=page_block_index)
-                else:
-                    block = replace(block, paragraph_index=page_block_index)
-                blocks.append(replace(block, order=len(blocks)))
+                page_items.sort(key=lambda item: (item[0][1], item[0][0], item[1]))
+                for page_block_index, (_, _, block) in enumerate(page_items):
+                    if isinstance(block, TableBlock):
+                        block = replace(block, paragraph_index=page_block_index)
+                    elif isinstance(block, TextBlock):
+                        block = replace(block, paragraph_index=page_block_index)
+                    else:
+                        block = replace(block, paragraph_index=page_block_index)
+                    blocks.append(replace(block, order=len(blocks)))
+            except LimitReachedError:
+                continue
 
     return blocks
 
