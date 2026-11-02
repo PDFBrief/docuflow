@@ -11,12 +11,21 @@ NAMING = {
     "pk": "pk_%(table_name)s",
 }
 
+
 class Base(DeclarativeBase):
     metadata = MetaData(naming_convention=NAMING)
 
+
 @lru_cache
 def get_engine():
-    return create_engine(get_database_url(), pool_pre_ping=True, pool_size=5, max_overflow=5, hide_parameters=True)
+    return create_engine(
+        get_database_url(),
+        pool_pre_ping=True,
+        pool_size=5,
+        max_overflow=5,
+        hide_parameters=True,
+    )
+
 
 @lru_cache
 def get_session_factory():

@@ -320,10 +320,12 @@ def persist_download(db, document, downloaded, now):
 
 
 def current_notice_version(db, document):
-    return db.scalar(select(DocumentVersion).where(
-        DocumentVersion.document_id == document.id,
-        DocumentVersion.is_current.is_(True),
-    ))
+    return db.scalar(
+        select(DocumentVersion).where(
+            DocumentVersion.document_id == document.id,
+            DocumentVersion.is_current.is_(True),
+        )
+    )
 
 
 def stored_original_exists(version):
@@ -334,17 +336,28 @@ def summary_embedding_completed(db, version):
     from app.models import Embedding
     from app.models.vectors import embedding_vectors
     from app.services.document_summary_embedding import MODEL_ID
+
     marker = (version.artifacts or {}).get("summary_embedding", {})
     if marker.get("status") != "completed" or marker.get("model_id") != MODEL_ID:
         return False
-    return db.scalar(select(Embedding.id).join(
-        embedding_vectors, embedding_vectors.c.embedding_id == Embedding.id
-    ).where(Embedding.version_id == version.id, Embedding.model_id == MODEL_ID).limit(1)) is not None
+    return (
+        db.scalar(
+            select(Embedding.id)
+            .join(embedding_vectors, embedding_vectors.c.embedding_id == Embedding.id)
+            .where(Embedding.version_id == version.id, Embedding.model_id == MODEL_ID)
+            .limit(1)
+        )
+        is not None
+    )
 
 
 def notice_document_completed(db, document, *, seen=None):
     seen = set() if seen is None else seen
-    if document.id in seen or document.download_status != "completed" or document.download_error:
+    if (
+        document.id in seen
+        or document.download_status != "completed"
+        or document.download_error
+    ):
         return False
     version = current_notice_version(db, document)
     if not stored_original_exists(version) or version.extraction_status != "completed":
@@ -352,11 +365,19 @@ def notice_document_completed(db, document, *, seen=None):
     if document.name.lower().endswith(".zip"):
         if (version.artifacts or {}).get("archive_processing") != "completed":
             return False
-        children = db.scalars(select(Document).where(
-            Document.parent_document_id == document.id, Document.deleted_at.is_(None)
-        )).all()
-        return bool(children) and all(notice_document_completed(db, child, seen=seen | {document.id}) for child in children)
-    return (version.artifacts or {}).get("ocr_processing") == "completed" and summary_embedding_completed(db, version)
+        children = db.scalars(
+            select(Document).where(
+                Document.parent_document_id == document.id,
+                Document.deleted_at.is_(None),
+            )
+        ).all()
+        return bool(children) and all(
+            notice_document_completed(db, child, seen=seen | {document.id})
+            for child in children
+        )
+    return (version.artifacts or {}).get(
+        "ocr_processing"
+    ) == "completed" and summary_embedding_completed(db, version)
 
 
 def _safe_archive_name(name: str) -> str:
@@ -443,7 +464,6 @@ def _archive_child_document(
     return child
 
 
-
 def extract_zip_children(
     db,
     document,
@@ -496,9 +516,13 @@ def extract_zip_children(
                     run_ocr=run_ocr,
                 )
                 if child is None:
-                    raise DownloadError("ZIP에 처리할 수 없는 형식의 첨부파일이 있습니다.")
+                    raise DownloadError(
+                        "ZIP에 처리할 수 없는 형식의 첨부파일이 있습니다."
+                    )
                 children.append(child)
-                if child.name.lower().endswith(".zip") and not notice_document_completed(db, child):
+                if child.name.lower().endswith(
+                    ".zip"
+                ) and not notice_document_completed(db, child):
                     extract_zip_children(
                         db,
                         child,
@@ -511,9 +535,11 @@ def extract_zip_children(
     if not children:
         raise DownloadError("ZIP에 처리할 첨부파일이 없습니다.")
     active_ids = {child.id for child in children}
-    for old in db.scalars(select(Document).where(
-        Document.parent_document_id == document.id, Document.deleted_at.is_(None)
-    )).all():
+    for old in db.scalars(
+        select(Document).where(
+            Document.parent_document_id == document.id, Document.deleted_at.is_(None)
+        )
+    ).all():
         if old.id not in active_ids:
             old.deleted_at = datetime.now(timezone.utc)
     version.extraction_status = "completed"
@@ -544,13 +570,23 @@ def extract_notice_document(db, document, *, run_ocr: bool = True):
         raise DownloadError("첨부파일 원본이 없습니다.")
 
     artifacts = version.artifacts or {}
-    if version.extraction_status != "completed" or artifacts.get("ocr_processing") != "completed":
+    if (
+        version.extraction_status != "completed"
+        or artifacts.get("ocr_processing") != "completed"
+    ):
         with db.begin_nested():
             process_uploaded_version(
-                db, version.id, resolved_path, run_ocr=run_ocr, strict_ocr=True,
+                db,
+                version.id,
+                resolved_path,
+                run_ocr=run_ocr,
+                strict_ocr=True,
                 ocr_service=PaddleOCRService(language="korean") if run_ocr else None,
             )
-            version.artifacts = {**(version.artifacts or {}), "summary_embedding": {"status": "pending"}}
+            version.artifacts = {
+                **(version.artifacts or {}),
+                "summary_embedding": {"status": "pending"},
+            }
             db.flush()
         # Preserve successful OCR even if the subsequent LLM/vector step fails.
         db.commit()
@@ -558,10 +594,11 @@ def extract_notice_document(db, document, *, run_ocr: bool = True):
         with db.begin_nested():
             result = process_summary_embedding(db, version.id)
             if result.get("status") != "completed":
-                raise DownloadError("첨부파일에서 임베딩할 텍스트를 추출하지 못했습니다.")
+                raise DownloadError(
+                    "첨부파일에서 임베딩할 텍스트를 추출하지 못했습니다."
+                )
         db.commit()
     return True
-
 
 
 def process_notice_attachment(db, client, doc, state, stop):
@@ -569,7 +606,9 @@ def process_notice_attachment(db, client, doc, state, stop):
     try:
         version = current_notice_version(db, doc)
         if not stored_original_exists(version):
-            downloaded = download_original(client, doc.source_url, stop, filename=doc.name)
+            downloaded = download_original(
+                client, doc.source_url, stop, filename=doc.name
+            )
             with db.begin_nested():
                 persist_download(db, doc, downloaded, datetime.now(timezone.utc))
             state.downloaded_count += 1
@@ -602,7 +641,10 @@ def log_collection_report(total, downloaded, failed_downloads, failures):
         log.error("공고 처리 실패 | 공고=%s | 사유=%s", notice_id, "; ".join(reasons))
     log.warning(
         "공고 수집 최종 집계 | 총 공고개수=%d | 총 다운로드 파일=%d | 실패한 공고개수=%d | 실패한 다운로드 파일 수=%d",
-        total, downloaded, len(failures), failed_downloads,
+        total,
+        downloaded,
+        len(failures),
+        failed_downloads,
     )
 
 
@@ -642,10 +684,14 @@ def collect_notices(
                 failures = {}
                 pending_notices = set()
                 try:
-                    snapshot = asyncio.run(fetch_notice_snapshot(force=True, limit=limit))
+                    snapshot = asyncio.run(
+                        fetch_notice_snapshot(force=True, limit=limit)
+                    )
                     state.upstream_total = snapshot["total"]
                     # Deduplicate upstream rows so all counters refer to distinct notices.
-                    raw_notices = {normalize_notice(raw).id: raw for raw in snapshot["rows"]}
+                    raw_notices = {
+                        normalize_notice(raw).id: raw for raw in snapshot["rows"]
+                    }
                     state.notice_count = len(raw_notices)
                     pending_notices = set(raw_notices)
                     now = datetime.now(timezone.utc)
@@ -658,17 +704,28 @@ def collect_notices(
                                 documents[notice_id] = upsert_notice(db, raw, now)
                             declared = normalize_notice(raw).files
                             if download_files:
-                                state.failed_count += sum(not f.downloadUrl for f in declared)
+                                state.failed_count += sum(
+                                    not f.downloadUrl for f in declared
+                                )
                             if not declared or any(not f.downloadUrl for f in declared):
-                                failures.setdefault(notice_id, []).append("처리 가능한 첨부파일 또는 다운로드 URL 없음")
+                                failures.setdefault(notice_id, []).append(
+                                    "처리 가능한 첨부파일 또는 다운로드 URL 없음"
+                                )
                         except Exception as error:
                             documents.pop(notice_id, None)
-                            failures.setdefault(notice_id, []).append("metadata:" + type(error).__name__)
-                            for old in db.scalars(select(Document).where(
-                                Document.announcement_id == notice_id,
-                                Document.source_type == "announcement", Document.deleted_at.is_(None)
-                            )).all():
-                                old.download_error = "공고 첨부파일 메타데이터 갱신 실패"
+                            failures.setdefault(notice_id, []).append(
+                                "metadata:" + type(error).__name__
+                            )
+                            for old in db.scalars(
+                                select(Document).where(
+                                    Document.announcement_id == notice_id,
+                                    Document.source_type == "announcement",
+                                    Document.deleted_at.is_(None),
+                                )
+                            ).all():
+                                old.download_error = (
+                                    "공고 첨부파일 메타데이터 갱신 실패"
+                                )
 
                     db.commit()
                     with httpx.Client(
@@ -678,23 +735,35 @@ def collect_notices(
                         for notice_id, docs in documents.items():
                             for doc in docs if download_files else []:
                                 if stop.is_set():
-                                    raise DownloadError("서버 종료로 수집을 중단했습니다.")
-                                failure = process_notice_attachment(db, client, doc, state, stop)
+                                    raise DownloadError(
+                                        "서버 종료로 수집을 중단했습니다."
+                                    )
+                                failure = process_notice_attachment(
+                                    db, client, doc, state, stop
+                                )
                                 if failure:
-                                    failures.setdefault(notice_id, []).append(f"file={doc.id} {failure}")
+                                    failures.setdefault(notice_id, []).append(
+                                        f"file={doc.id} {failure}"
+                                    )
                             pending_notices.discard(notice_id)
                     state.status = "partial" if failures else "completed"
                     if scheduled:
                         state.last_scheduled_date = slot
                     state.finished_at = datetime.now(timezone.utc)
                     db.commit()
-                    return dict(status=state.status, notices=state.notice_count,
-                                downloaded=state.downloaded_count, failed=state.failed_count,
-                                failedNotices=len(failures))
+                    return dict(
+                        status=state.status,
+                        notices=state.notice_count,
+                        downloaded=state.downloaded_count,
+                        failed=state.failed_count,
+                        failedNotices=len(failures),
+                    )
                 except Exception as error:
                     db.rollback()
                     state = db.get(NoticeSyncState, "bizinfo")
-                    state.status, state.finished_at = "failed", datetime.now(timezone.utc)
+                    state.status, state.finished_at = "failed", datetime.now(
+                        timezone.utc
+                    )
                     state.error_message = "공고 수집 중 오류가 발생했습니다. API 키·네트워크·DB 설정을 확인하세요."
                     db.commit()
                     log.error("공고 수집 중단 | 오류=%s", type(error).__name__)
@@ -702,9 +771,15 @@ def collect_notices(
                 finally:
                     if state.status == "failed":
                         for notice_id in pending_notices:
-                            failures.setdefault(notice_id, []).append("수집 중단으로 전체 처리 미완료")
-                    log_collection_report(state.notice_count, state.downloaded_count,
-                                          state.failed_count, failures)
+                            failures.setdefault(notice_id, []).append(
+                                "수집 중단으로 전체 처리 미완료"
+                            )
+                    log_collection_report(
+                        state.notice_count,
+                        state.downloaded_count,
+                        state.failed_count,
+                        failures,
+                    )
 
         finally:
             connection.rollback()

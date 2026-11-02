@@ -6,6 +6,7 @@ from sqlalchemy.engine import make_url
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(BACKEND_ROOT / ".env", override=False)
 
+
 def get_database_url():
     value = os.getenv("DATABASE_URL", "")
     if not value:

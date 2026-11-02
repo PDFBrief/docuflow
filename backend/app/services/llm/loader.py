@@ -4,9 +4,12 @@ import httpx
 from dotenv import load_dotenv
 from app.core.config import BACKEND_ROOT
 
-SYSTEM_PROMPT = ("당신은 한국어 문서 요약 도우미입니다. 제공된 문서에 있는 사실만 사용하여 한국어로 요약하세요. "
-                 "금액, 날짜, 지원 대상, 신청 조건을 정확히 유지하세요. 문서에 없는 정보는 추측하지 마세요. "
-                 "OCR 오류로 의미가 불명확한 부분은 확인 필요로 표시하세요.")
+SYSTEM_PROMPT = (
+    "당신은 한국어 문서 요약 도우미입니다. 제공된 문서에 있는 사실만 사용하여 한국어로 요약하세요. "
+    "금액, 날짜, 지원 대상, 신청 조건을 정확히 유지하세요. 문서에 없는 정보는 추측하지 마세요. "
+    "OCR 오류로 의미가 불명확한 부분은 확인 필요로 표시하세요."
+)
+
 
 @dataclass(frozen=True)
 class Ollama:
@@ -18,32 +21,65 @@ class Ollama:
     timeout: float
 
     def _post(self, payload):
-        with httpx.Client(base_url=self.base_url, timeout=self.timeout, trust_env=False) as client:
-            response = client.post('/api/generate', json=payload)
+        with httpx.Client(
+            base_url=self.base_url, timeout=self.timeout, trust_env=False
+        ) as client:
+            response = client.post("/api/generate", json=payload)
             response.raise_for_status()
             data = response.json()
-        if data.get('error'):
-            raise RuntimeError(str(data['error']))
+        if data.get("error"):
+            raise RuntimeError(str(data["error"]))
         return data
 
     def summarize(self, text: str) -> str:
-        data = self._post({'model': self.model, 'system': SYSTEM_PROMPT, 'prompt': text,
-                           'stream': False, 'think': False, 'keep_alive': self.keep_alive,
-                           'options': {'num_ctx': self.context, 'num_gpu': self.gpu_layers,
-                                       'num_predict': 512, 'temperature': 0.2}})
-        answer = data.get('response')
-        if data.get('done') is not True or not isinstance(answer, str) or not answer.strip():
-            raise RuntimeError('Ollama returned an empty summary.')
+        data = self._post(
+            {
+                "model": self.model,
+                "system": SYSTEM_PROMPT,
+                "prompt": text,
+                "stream": False,
+                "think": False,
+                "keep_alive": self.keep_alive,
+                "options": {
+                    "num_ctx": self.context,
+                    "num_gpu": self.gpu_layers,
+                    "num_predict": 512,
+                    "temperature": 0.2,
+                },
+            }
+        )
+        answer = data.get("response")
+        if (
+            data.get("done") is not True
+            or not isinstance(answer, str)
+            or not answer.strip()
+        ):
+            raise RuntimeError("Ollama returned an empty summary.")
         return answer.strip()
 
     def unload(self):
-        self._post({'model': self.model, 'prompt': '', 'stream': False, 'keep_alive': 0})
+        self._post(
+            {"model": self.model, "prompt": "", "stream": False, "keep_alive": 0}
+        )
+
 
 def get_llm():
-    load_dotenv(BACKEND_ROOT / '.env', override=False)
-    llm = Ollama(os.getenv('LLM_MODEL_NAME','qwen3:1.7b'), os.getenv('OLLAMA_BASE_URL','http://127.0.0.1:11434').rstrip('/'),
-                 int(os.getenv('LLM_CONTEXT_SIZE','2048')), int(os.getenv('LLM_GPU_LAYERS','0')),
-                 os.getenv('LLM_KEEP_ALIVE','5m'), float(os.getenv('LLM_TIMEOUT_SECONDS','180')))
-    llm._post({'model': llm.model, 'prompt': '', 'stream': False, 'keep_alive': llm.keep_alive,
-               'options': {'num_ctx': llm.context, 'num_gpu': llm.gpu_layers}})
+    load_dotenv(BACKEND_ROOT / ".env", override=False)
+    llm = Ollama(
+        os.getenv("LLM_MODEL_NAME", "qwen3:1.7b"),
+        os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/"),
+        int(os.getenv("LLM_CONTEXT_SIZE", "2048")),
+        int(os.getenv("LLM_GPU_LAYERS", "0")),
+        os.getenv("LLM_KEEP_ALIVE", "5m"),
+        float(os.getenv("LLM_TIMEOUT_SECONDS", "180")),
+    )
+    llm._post(
+        {
+            "model": llm.model,
+            "prompt": "",
+            "stream": False,
+            "keep_alive": llm.keep_alive,
+            "options": {"num_ctx": llm.context, "num_gpu": llm.gpu_layers},
+        }
+    )
     return llm

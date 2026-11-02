@@ -27,7 +27,9 @@ class PaddleOCRServiceTests(unittest.TestCase):
             image_path = Path(directory) / "sample.png"
             image_path.write_bytes(b"test")
 
-            with patch("app.services.paddle_ocr_service.PaddleOCR", return_value=mock_engine) as paddle_ocr:
+            with patch(
+                "app.services.paddle_ocr_service.PaddleOCR", return_value=mock_engine
+            ) as paddle_ocr:
                 result = ocr_image_file(image_path, language="korean")
 
         self.assertNotIn("show_log", paddle_ocr.call_args.kwargs)
@@ -47,7 +49,9 @@ class PaddleOCRServiceTests(unittest.TestCase):
             first.write_bytes(b"a")
             second.write_bytes(b"b")
 
-            with patch("app.services.paddle_ocr_service.PaddleOCR", return_value=mock_engine):
+            with patch(
+                "app.services.paddle_ocr_service.PaddleOCR", return_value=mock_engine
+            ):
                 results = PaddleOCRService(language="ko").ocr_files([first, second])
 
         self.assertEqual([result.text for result in results], ["한글", "한글"])
@@ -103,6 +107,10 @@ class PaddleOCRServiceTests(unittest.TestCase):
             self.assertIn("이미지 OCR 텍스트", rendered)
 
             output_path = Path(directory) / "ordered_export.txt"
-            exported = export_ordered_document_text(blocks, output_path, ocr_service=service)
+            exported = export_ordered_document_text(
+                blocks, output_path, ocr_service=service
+            )
             self.assertEqual(exported, output_path.read_text(encoding="utf-8"))
-            self.assertIn("[IMAGE_OCR] block_order=2", output_path.read_text(encoding="utf-8"))
+            self.assertIn(
+                "[IMAGE_OCR] block_order=2", output_path.read_text(encoding="utf-8")
+            )

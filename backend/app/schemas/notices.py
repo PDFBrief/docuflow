@@ -1,11 +1,13 @@
 from typing import Literal
 from pydantic import BaseModel, Field
 
+
 class NoticeFile(BaseModel):
     name: str
     ext: str
     downloadUrl: str = ""
     ocrStatus: Literal["done", "running", "pending"] = "pending"
+
 
 class Notice(BaseModel):
     id: str
@@ -31,6 +33,7 @@ class Notice(BaseModel):
     description: str = ""
     keywords: str = ""
     files: list[NoticeFile] = Field(default_factory=list)
+
 
 class NoticeResponse(BaseModel):
     searchMode: Literal["browse", "hybrid", "text_only"] = "browse"

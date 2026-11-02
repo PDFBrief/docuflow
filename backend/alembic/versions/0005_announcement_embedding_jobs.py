@@ -1,4 +1,5 @@
 """Durable, coalescing queue for announcement metadata embeddings."""
+
 from alembic import op
 from pathlib import Path
 
@@ -9,7 +10,11 @@ depends_on = None
 
 
 def upgrade():
-    op.execute((Path(__file__).parents[1] / "sql/0005_announcement_embedding_jobs.up.sql").read_text(encoding="utf-8"))
+    op.execute(
+        (
+            Path(__file__).parents[1] / "sql/0005_announcement_embedding_jobs.up.sql"
+        ).read_text(encoding="utf-8")
+    )
 
 
 def downgrade():
