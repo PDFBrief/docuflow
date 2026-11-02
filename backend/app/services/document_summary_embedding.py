@@ -4,13 +4,20 @@ import time
 import logging
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
-from app.models import Document, DocumentBlock, DocumentVersion, Embedding, EmbeddingModel
+from app.models import (
+    Document,
+    DocumentBlock,
+    DocumentVersion,
+    Embedding,
+    EmbeddingModel,
+)
 from app.models.vectors import embedding_vectors
 from app.services.llm.loader import get_llm
 from app.services.summary_embedding import embed_summary
 
-MODEL_ID = 'document-summary-bge-m3'
+MODEL_ID = "document-summary-bge-m3"
 log = logging.getLogger(__name__)
+
 
 def process_version(db, version_id):
     blocks = db.scalars(
@@ -18,12 +25,11 @@ def process_version(db, version_id):
         .where(DocumentBlock.version_id == version_id)
         .order_by(DocumentBlock.block_index)
     ).all()
-    text = '\n\n'.join(
+    text = "\n\n".join(
         b.content.strip() for b in blocks if b.content and b.content.strip()
     )
     if not text:
-        return {'status': 'skipped', 'reason': 'no_text'}
-
+        return {"status": "skipped", "reason": "no_text"}
     llm = get_llm()
     started = time.perf_counter()
     try:
@@ -31,12 +37,10 @@ def process_version(db, version_id):
     finally:
         llm.unload()
     summary_seconds = time.perf_counter() - started
-
     started = time.perf_counter()
     result = embed_summary(summary)
     embedding_seconds = time.perf_counter() - started
-    revision = 'ollama:' + hashlib.sha256(result['model'].encode()).hexdigest()[:32]
-    log.warning("벡터 저장 시작: version_id=%s", version_id)
+    revision = "ollama:" + hashlib.sha256(result["model"].encode()).hexdigest()[:32]
     db.execute(
         insert(EmbeddingModel)
         .values(
@@ -70,33 +74,29 @@ def process_version(db, version_id):
         insert(embedding_vectors)
         .values(
             embedding_id=embedding_id,
-            dimensions=result['dimensions'],
-            embedding=result['embedding'],
+            dimensions=result["dimensions"],
+            embedding=result["embedding"],
         )
         .on_conflict_do_update(
             index_elements=[embedding_vectors.c.embedding_id],
-            set_={
-                'dimensions': result['dimensions'],
-                'embedding': result['embedding'],
-            },
+            set_={"dimensions": result["dimensions"], "embedding": result["embedding"]},
         )
     )
-
     version = db.get(DocumentVersion, version_id)
     version.artifacts = {
         **(version.artifacts or {}),
-        'summary_embedding': {
-            'status': 'completed',
-            'summary': summary,
-            'summary_seconds': summary_seconds,
-            'embedding_seconds': embedding_seconds,
-            'model_id': MODEL_ID,
+        "summary_embedding": {
+            "status": "completed",
+            "summary": summary,
+            "summary_seconds": summary_seconds,
+            "embedding_seconds": embedding_seconds,
+            "model_id": MODEL_ID,
         },
     }
     db.flush()
     return {
-        'status': 'completed',
-        'blocks': len(blocks),
-        'summary_seconds': summary_seconds,
-        'embedding_seconds': embedding_seconds,
+        "status": "completed",
+        "blocks": len(blocks),
+        "summary_seconds": summary_seconds,
+        "embedding_seconds": embedding_seconds,
     }

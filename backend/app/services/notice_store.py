@@ -25,9 +25,12 @@ def storage_path(key: str) -> Path:
     return path
 
 
-def completed_notice_ids(announcements, attachments, embedded_versions, *, file_exists=None):
+def completed_notice_ids(
+    announcements, attachments, embedded_versions, *, file_exists=None
+):
     """Require every declared attachment and every ZIP descendant to be usable."""
     from app.services.notices import normalize_notice
+
     file_exists = file_exists or (lambda key: storage_path(key).is_file())
     roots, children = {}, {}
     for doc, version in attachments:
@@ -37,16 +40,30 @@ def completed_notice_ids(announcements, attachments, embedded_versions, *, file_
             roots.setdefault(doc.announcement_id, []).append((doc, version))
 
     def ready(doc, version, seen):
-        if doc.id in seen or not version or doc.download_status != 'completed' or doc.download_error:
+        if (
+            doc.id in seen
+            or not version
+            or doc.download_status != "completed"
+            or doc.download_error
+        ):
             return False
-        if version.extraction_status != 'completed' or not file_exists(version.storage_key):
+        if version.extraction_status != "completed" or not file_exists(
+            version.storage_key
+        ):
             return False
-        if doc.name.lower().endswith('.zip'):
+        if doc.name.lower().endswith(".zip"):
             nested = children.get(doc.id, [])
-            return bool(nested) and (version.artifacts or {}).get('archive_processing') == 'completed' and all(
-                ready(d, v, seen | {doc.id}) for d, v in nested)
-        marker = (version.artifacts or {}).get('summary_embedding', {})
-        return (version.artifacts or {}).get('ocr_processing') == 'completed' and marker.get('status') == 'completed' and version.id in embedded_versions
+            return (
+                bool(nested)
+                and (version.artifacts or {}).get("archive_processing") == "completed"
+                and all(ready(d, v, seen | {doc.id}) for d, v in nested)
+            )
+        marker = (version.artifacts or {}).get("summary_embedding", {})
+        return (
+            (version.artifacts or {}).get("ocr_processing") == "completed"
+            and marker.get("status") == "completed"
+            and version.id in embedded_versions
+        )
 
     completed = set()
     for announcement in announcements:
@@ -56,7 +73,9 @@ def completed_notice_ids(announcements, attachments, embedded_versions, *, file_
         # Missing URLs and empty/unsupported attachments cannot silently pass.
         if not declared or any(not f.downloadUrl for f in declared):
             continue
-        if expected == {d.source_url for d, _ in actual} and all(ready(d, v, set()) for d, v in actual):
+        if expected == {d.source_url for d, _ in actual} and all(
+            ready(d, v, set()) for d, v in actual
+        ):
             completed.add(announcement.id)
     return completed
 
@@ -82,19 +101,31 @@ def read_notice_snapshot():
         # Ignore descendants of obsolete ZIP roots, including deeper nested ZIPs.
         reachable = {doc.id for doc, _ in attachments if doc.parent_document_id is None}
         while True:
-            expanded = reachable | {doc.id for doc, _ in attachments if doc.parent_document_id in reachable}
+            expanded = reachable | {
+                doc.id for doc, _ in attachments if doc.parent_document_id in reachable
+            }
             if expanded == reachable:
                 break
             reachable = expanded
-        attachments = [(doc, version) for doc, version in attachments if doc.id in reachable]
+        attachments = [
+            (doc, version) for doc, version in attachments if doc.id in reachable
+        ]
         embedded = set()
         if db.scalar(text("SELECT to_regclass('embedding_vectors')")) is not None:
             from app.models import Embedding
             from app.models.vectors import embedding_vectors
             from app.services.document_summary_embedding import MODEL_ID
-            embedded = set(db.scalars(select(Embedding.version_id).join(
-                embedding_vectors, embedding_vectors.c.embedding_id == Embedding.id
-            ).where(Embedding.model_id == MODEL_ID)).all())
+
+            embedded = set(
+                db.scalars(
+                    select(Embedding.version_id)
+                    .join(
+                        embedding_vectors,
+                        embedding_vectors.c.embedding_id == Embedding.id,
+                    )
+                    .where(Embedding.model_id == MODEL_ID)
+                ).all()
+            )
         ready_ids = completed_notice_ids(announcements, attachments, embedded)
         files = {}
         for doc, version in attachments:
@@ -121,7 +152,8 @@ def read_notice_snapshot():
             )
         rows = [
             {**a.raw_payload, "_storedFiles": files.get(a.id, [])}
-            for a in announcements if a.id in ready_ids
+            for a in announcements
+            if a.id in ready_ids
         ]
         state = db.get(NoticeSyncState, "bizinfo")
         fetched = max(

@@ -432,7 +432,10 @@ def process_uploaded_version(
             ocr_service=ocr_service,
         )
         if strict_ocr and run_ocr:
-            version.artifacts = {**(version.artifacts or {}), "ocr_processing": "completed"}
+            version.artifacts = {
+                **(version.artifacts or {}),
+                "ocr_processing": "completed",
+            }
         version.extraction_status = "completed"
         version.error_message = None
         db.flush()
@@ -544,7 +547,9 @@ def save_document_blocks(
                     content = service.ocr_file(block.image_path).text.strip()
                 except Exception as error:
                     if strict_ocr:
-                        raise RuntimeError("첨부파일 이미지 OCR에 실패했습니다.") from error
+                        raise RuntimeError(
+                            "첨부파일 이미지 OCR에 실패했습니다."
+                        ) from error
                     content = ""
             table_data = None
         else:

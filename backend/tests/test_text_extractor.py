@@ -38,7 +38,9 @@ class TextExtractorTests(unittest.TestCase):
         self.assertEqual(confidences, [0.91, 0.88])
 
     @patch("app.services.preparations.save_document_blocks")
-    @patch("app.services.preparations.resolve_source_path", return_value=Path("dummy.pdf"))
+    @patch(
+        "app.services.preparations.resolve_source_path", return_value=Path("dummy.pdf")
+    )
     def test_process_uploaded_version_defaults_to_ocr_enabled(
         self,
         resolve_source_path,

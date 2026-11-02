@@ -1,4 +1,5 @@
 """Supervise the CPU worker in its own process; API event loop stays responsive."""
+
 import asyncio
 import logging
 import subprocess
@@ -15,9 +16,17 @@ async def supervise(stop):
             if process is None or process.poll() is not None:
                 try:
                     process = subprocess.Popen(
-                        [sys.executable, "-m", "app.services.announcement_embedding_worker"],
+                        [
+                            sys.executable,
+                            "-m",
+                            "app.services.announcement_embedding_worker",
+                        ],
                         cwd=BACKEND_ROOT,
-                        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                        creationflags=(
+                            subprocess.CREATE_NO_WINDOW
+                            if sys.platform == "win32"
+                            else 0
+                        ),
                     )
                 except OSError:
                     log.exception("공고 임베딩 워커 시작 실패")

@@ -37,9 +37,13 @@ SYSTEM_PROMPT = (
 def read_settings() -> dict:
     load_dotenv(BACKEND_ROOT / ".env", override=False)
     settings = {
-        "base_url": os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip().rstrip("/"),
+        "base_url": os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+        .strip()
+        .rstrip("/"),
         "summary_model": os.getenv("LLM_MODEL_NAME", "qwen3:1.7b").strip(),
-        "embedding_model": os.getenv("SUMMARY_EMBEDDING_MODEL", "bge-m3:latest").strip(),
+        "embedding_model": os.getenv(
+            "SUMMARY_EMBEDDING_MODEL", "bge-m3:latest"
+        ).strip(),
         "context_size": int(os.getenv("LLM_CONTEXT_SIZE", "2048")),
         "gpu_layers": int(os.getenv("LLM_GPU_LAYERS", "0")),
         "embedding_gpu_layers": int(os.getenv("SUMMARY_EMBEDDING_GPU_LAYERS", "0")),
@@ -49,9 +53,17 @@ def read_settings() -> dict:
     url = httpx.URL(settings["base_url"])
     if url.scheme not in ("http", "https") or not url.host:
         raise ValueError("OLLAMA_BASE_URL must be an HTTP(S) URL.")
-    if not settings["summary_model"] or not settings["embedding_model"] or not settings["keep_alive"]:
+    if (
+        not settings["summary_model"]
+        or not settings["embedding_model"]
+        or not settings["keep_alive"]
+    ):
         raise ValueError("Model names and LLM_KEEP_ALIVE must not be empty.")
-    if settings["context_size"] <= 0 or not math.isfinite(settings["timeout"]) or settings["timeout"] <= 0:
+    if (
+        settings["context_size"] <= 0
+        or not math.isfinite(settings["timeout"])
+        or settings["timeout"] <= 0
+    ):
         raise ValueError("Context size and timeout must be positive finite values.")
     if settings["gpu_layers"] < -1 or settings["embedding_gpu_layers"] < -1:
         raise ValueError("GPU layers must be -1, 0, or positive.")
@@ -72,29 +84,67 @@ def post(client: httpx.Client, endpoint: str, payload: dict) -> dict:
 def summarize_text(text: str, settings: dict) -> str:
     if not text.strip():
         raise ValueError("Document text must not be empty.")
-    with httpx.Client(base_url=settings["base_url"], timeout=settings["timeout"], trust_env=False) as client:
+    with httpx.Client(
+        base_url=settings["base_url"], timeout=settings["timeout"], trust_env=False
+    ) as client:
         try:
-            data = post(client, "/api/generate", {
-                "model": settings["summary_model"], "system": SYSTEM_PROMPT,
-                "prompt": text, "stream": False, "think": False,
-                "keep_alive": settings["keep_alive"],
-                "options": {"num_ctx": settings["context_size"], "num_gpu": settings["gpu_layers"],
-                            "num_predict": 512, "temperature": 0.2},
-            })
+            data = post(
+                client,
+                "/api/generate",
+                {
+                    "model": settings["summary_model"],
+                    "system": SYSTEM_PROMPT,
+                    "prompt": text,
+                    "stream": False,
+                    "think": False,
+                    "keep_alive": settings["keep_alive"],
+                    "options": {
+                        "num_ctx": settings["context_size"],
+                        "num_gpu": settings["gpu_layers"],
+                        "num_predict": 512,
+                        "temperature": 0.2,
+                    },
+                },
+            )
             summary = data.get("response")
-            if data.get("done") is not True or not isinstance(summary, str) or not summary.strip():
-                raise RuntimeError("Ollama did not return a completed, nonempty summary.")
+            if (
+                data.get("done") is not True
+                or not isinstance(summary, str)
+                or not summary.strip()
+            ):
+                raise RuntimeError(
+                    "Ollama did not return a completed, nonempty summary."
+                )
         except Exception:
             # Cleanup must not hide the original generation error.
             try:
-                post(client, "/api/generate", {"model": settings["summary_model"],
-                     "prompt": "", "stream": False, "keep_alive": 0})
+                post(
+                    client,
+                    "/api/generate",
+                    {
+                        "model": settings["summary_model"],
+                        "prompt": "",
+                        "stream": False,
+                        "keep_alive": 0,
+                    },
+                )
             except Exception as cleanup_error:
-                print(f"Model unload also failed ({type(cleanup_error).__name__}).", file=sys.stderr)
+                print(
+                    f"Model unload also failed ({type(cleanup_error).__name__}).",
+                    file=sys.stderr,
+                )
             raise
         # Free Qwen before embedding, especially on the 3GB GPU.
-        post(client, "/api/generate", {"model": settings["summary_model"],
-             "prompt": "", "stream": False, "keep_alive": 0})
+        post(
+            client,
+            "/api/generate",
+            {
+                "model": settings["summary_model"],
+                "prompt": "",
+                "stream": False,
+                "keep_alive": 0,
+            },
+        )
     return summary
 
 
@@ -102,22 +152,40 @@ def embed_summary(summary: str, settings: dict | None = None) -> dict:
     if not summary.strip():
         raise ValueError("Summary must not be empty.")
     settings = read_settings() if settings is None else settings
-    with httpx.Client(base_url=settings["base_url"], timeout=settings["timeout"], trust_env=False) as client:
-        data = post(client, "/api/embed", {
-            "model": settings["embedding_model"], "input": summary,
-            "truncate": False, "keep_alive": 0,
-            "options": {"num_gpu": settings["embedding_gpu_layers"]},
-        })
+    with httpx.Client(
+        base_url=settings["base_url"], timeout=settings["timeout"], trust_env=False
+    ) as client:
+        data = post(
+            client,
+            "/api/embed",
+            {
+                "model": settings["embedding_model"],
+                "input": summary,
+                "truncate": False,
+                "keep_alive": 0,
+                "options": {"num_gpu": settings["embedding_gpu_layers"]},
+            },
+        )
     vectors = data.get("embeddings")
     if not isinstance(vectors, list) or len(vectors) != 1:
         raise ValueError("Expected one embedding vector from Ollama.")
     vector = vectors[0]
-    if not isinstance(vector, list) or not vector or any(
-        isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) for x in vector
+    if (
+        not isinstance(vector, list)
+        or not vector
+        or any(
+            isinstance(x, bool)
+            or not isinstance(x, (int, float))
+            or not math.isfinite(x)
+            for x in vector
+        )
     ):
         raise ValueError("Ollama returned an invalid embedding vector.")
-    return {"model": data.get("model", settings["embedding_model"]),
-            "dimensions": len(vector), "embedding": vector}
+    return {
+        "model": data.get("model", settings["embedding_model"]),
+        "dimensions": len(vector),
+        "embedding": vector,
+    }
 
 
 def read_block(block_id: str | UUID) -> dict:
@@ -133,12 +201,19 @@ def read_block(block_id: str | UUID) -> dict:
     from app.database import get_session_factory
 
     with get_session_factory()() as db:
-        rows = db.execute(sql_text(
-            "SELECT id, version_id, block_index, content "
-            "FROM document_blocks WHERE version_id = "
-            "(SELECT version_id FROM document_blocks WHERE id = :block_id) "
-            "ORDER BY block_index ASC"
-        ), {"block_id": identifier}).mappings().all()
+        rows = (
+            db.execute(
+                sql_text(
+                    "SELECT id, version_id, block_index, content "
+                    "FROM document_blocks WHERE version_id = "
+                    "(SELECT version_id FROM document_blocks WHERE id = :block_id) "
+                    "ORDER BY block_index ASC"
+                ),
+                {"block_id": identifier},
+            )
+            .mappings()
+            .all()
+        )
         if not rows:
             raise ValueError(f"Document block not found: {identifier}")
         selected = next(row for row in rows if row["id"] == identifier)
@@ -151,7 +226,10 @@ def read_block(block_id: str | UUID) -> dict:
 
 
 def summarize_and_embed(
-    text: str | None = None, settings: dict | None = None, *, block_id: str | UUID | None = None
+    text: str | None = None,
+    settings: dict | None = None,
+    *,
+    block_id: str | UUID | None = None,
 ) -> dict:
     source = {}
     if block_id is not None:
@@ -159,12 +237,17 @@ def summarize_and_embed(
             raise ValueError("Provide either text or block_id, not both.")
         block = read_block(block_id)
         text = block["content"]
-        source = {"source_block_id": str(block["id"]),
-                  "source_version_id": str(block["version_id"]),
-                  "source_block_index": block["block_index"],
-                  "source_block_count": block["block_count"],
-                  "source_block_ids": block["block_ids"]}
-        print(f"Loaded version: {block['version_id']} ({block['block_count']} blocks combined)", flush=True)
+        source = {
+            "source_block_id": str(block["id"]),
+            "source_version_id": str(block["version_id"]),
+            "source_block_index": block["block_index"],
+            "source_block_count": block["block_count"],
+            "source_block_ids": block["block_ids"],
+        }
+        print(
+            f"Loaded version: {block['version_id']} ({block['block_count']} blocks combined)",
+            flush=True,
+        )
     if text is None:
         raise ValueError("Provide text or a document block ID.")
     if not text.strip():
@@ -175,24 +258,35 @@ def summarize_and_embed(
     summary = summarize_text(text, settings)
     summary_seconds = time.perf_counter() - started
     print("Summary:\n" + summary, flush=True)
-    print(f"LLM 요약 소요 시간: {summary_seconds:.3f}초 (Qwen 로드·해제 및 HTTP 요청 포함)", flush=True)
+    print(
+        f"LLM 요약 소요 시간: {summary_seconds:.3f}초 (Qwen 로드·해제 및 HTTP 요청 포함)",
+        flush=True,
+    )
     print(f"Embedding with {settings['embedding_model']}...", flush=True)
     started = time.perf_counter()
     embedded = embed_summary(summary, settings)
     embedding_seconds = time.perf_counter() - started
-    print(f"임베딩 소요 시간: {embedding_seconds:.3f}초 (BGE-M3 로드 및 HTTP 요청 포함)", flush=True)
+    print(
+        f"임베딩 소요 시간: {embedding_seconds:.3f}초 (BGE-M3 로드 및 HTTP 요청 포함)",
+        flush=True,
+    )
     return {
         **source,
         "source_text_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
-        "summary_model": settings["summary_model"], "system_prompt": SYSTEM_PROMPT,
-        "summary": summary, "summary_hash": hashlib.sha256(summary.encode("utf-8")).hexdigest(),
-        "summary_seconds": summary_seconds, "embedding_seconds": embedding_seconds,
+        "summary_model": settings["summary_model"],
+        "system_prompt": SYSTEM_PROMPT,
+        "summary": summary,
+        "summary_hash": hashlib.sha256(summary.encode("utf-8")).hexdigest(),
+        "summary_seconds": summary_seconds,
+        "embedding_seconds": embedding_seconds,
         **embedded,
     }
 
 
 def read_block_id() -> UUID | None:
-    print("Enter document_blocks.id (all blocks of its version will be combined). /exit: cancel.")
+    print(
+        "Enter document_blocks.id (all blocks of its version will be combined). /exit: cancel."
+    )
     while True:
         line = input("> ")
         if line.strip().lower() == "/exit":
@@ -207,25 +301,43 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--input", type=Path, help="UTF-8 extracted text file")
-    source.add_argument("--block-id", type=UUID, help="Combine all blocks of this block's version, then summarize and embed")
-    parser.add_argument("--output", type=Path, default=BACKEND_ROOT / "storage/summary_embedding.json")
-    parser.add_argument("--check-config", action="store_true", help="Check Ollama and installed models without inference")
+    source.add_argument(
+        "--block-id",
+        type=UUID,
+        help="Combine all blocks of this block's version, then summarize and embed",
+    )
+    parser.add_argument(
+        "--output", type=Path, default=BACKEND_ROOT / "storage/summary_embedding.json"
+    )
+    parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help="Check Ollama and installed models without inference",
+    )
     args = parser.parse_args()
     try:
         settings = read_settings()
         if args.check_config:
-            with httpx.Client(base_url=settings["base_url"], timeout=settings["timeout"], trust_env=False) as client:
+            with httpx.Client(
+                base_url=settings["base_url"],
+                timeout=settings["timeout"],
+                trust_env=False,
+            ) as client:
                 response = client.get("/api/tags")
                 response.raise_for_status()
                 names = {model["name"] for model in response.json()["models"]}
             for name in [settings["summary_model"], settings["embedding_model"]]:
                 canonical = name if ":" in name.rsplit("/", 1)[-1] else name + ":latest"
                 if canonical not in names:
-                    raise RuntimeError(f"Model is not installed. Run: ollama pull {name}")
+                    raise RuntimeError(
+                        f"Model is not installed. Run: ollama pull {name}"
+                    )
             print("Ollama connection and both installed models: OK")
             return 0
         if args.input:
-            result = summarize_and_embed(args.input.read_text(encoding="utf-8-sig"), settings)
+            result = summarize_and_embed(
+                args.input.read_text(encoding="utf-8-sig"), settings
+            )
         else:
             block_id = args.block_id if args.block_id is not None else read_block_id()
             if block_id is None:
@@ -233,13 +345,23 @@ def main() -> int:
                 return 0
             result = summarize_and_embed(settings=settings, block_id=block_id)
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        args.output.write_text(
+            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
         print(f"Embedding dimensions: {result['dimensions']}")
         print(f"Saved summary and vector: {args.output.resolve()}")
     except (KeyboardInterrupt, EOFError):
         print("\nCancelled. Unsubmitted input was not sent.")
         return 1
-    except (httpx.HTTPError, OSError, ValueError, RuntimeError, KeyError, TypeError, SQLAlchemyError) as error:
+    except (
+        httpx.HTTPError,
+        OSError,
+        ValueError,
+        RuntimeError,
+        KeyError,
+        TypeError,
+        SQLAlchemyError,
+    ) as error:
         print(f"Summary/embedding failed: {error}", file=sys.stderr)
         return 1
     return 0

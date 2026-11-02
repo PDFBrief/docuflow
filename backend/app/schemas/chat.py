@@ -3,6 +3,7 @@ from typing import Literal
 from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+
 class ChatMessageInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     clientMessageId: UUID
@@ -16,15 +17,22 @@ class ChatMessageInput(BaseModel):
             raise ValueError("Message cannot be blank")
         return value
 
+
 class ChatMessage(BaseModel):
+    turnId: UUID
     id: str
     clientMessageId: UUID
     role: Literal["user", "assistant"]
     content: str
     createdAt: datetime
 
+
+class ChatReply(ChatMessage):
+    assistantMessage: ChatMessage
+
+
 class ChatHistory(BaseModel):
     conversationId: UUID | None
     messages: list[ChatMessage]
     hasMore: bool = False
-    agentAvailable: bool = False
+    agentAvailable: bool = True

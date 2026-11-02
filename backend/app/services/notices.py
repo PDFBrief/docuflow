@@ -114,7 +114,9 @@ def normalize_files(raw):
             if not name:
                 continue
             normalized_name, normalized_url = unquote(name).casefold(), unquote(url)
-            if (url and normalized_url in urls) or (not url and normalized_name in names):
+            if (url and normalized_url in urls) or (
+                not url and normalized_name in names
+            ):
                 continue
             names.add(normalized_name)
             if url:
@@ -267,14 +269,37 @@ async def fetch_notice_snapshot(*, force=False, limit=None):
         )
         return _cache
 
+
 def matches_notice_text(notice, query):
-    return query.casefold() in " ".join([
-        notice.title, notice.agency, notice.executingAgency, notice.keywords,
-        notice.description, notice.target, *notice.regions,
-    ]).casefold()
+    return (
+        query.casefold()
+        in " ".join(
+            [
+                notice.title,
+                notice.agency,
+                notice.executingAgency,
+                notice.keywords,
+                notice.description,
+                notice.target,
+                *notice.regions,
+            ]
+        ).casefold()
+    )
 
 
-def filter_notices(items, *, q="", explorer="", region="", categories=(), statuses=(), targets=(), file_types=(), ocr_done=False, sort="deadline"):
+def filter_notices(
+    items,
+    *,
+    q="",
+    explorer="",
+    region="",
+    categories=(),
+    statuses=(),
+    targets=(),
+    file_types=(),
+    ocr_done=False,
+    sort="deadline"
+):
     result = []
     for n in items:
         if q and not matches_notice_text(n, q):
