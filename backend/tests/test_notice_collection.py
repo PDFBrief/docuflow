@@ -47,11 +47,16 @@ class DownloadTests(unittest.TestCase):
         return httpx.Client(transport=httpx.MockTransport(handler))
     def test_saved_hash_and_dedup(self):
         with self.client(lambda r: httpx.Response(200,content=b'%PDF-test',headers={'content-type':'application/pdf'})) as c:
-            first=download_original(c,'https://www.bizinfo.go.kr/file')
-            second=download_original(c,'https://www.bizinfo.go.kr/file')
+            first=download_original(c,'https://www.bizinfo.go.kr/file', filename='report.pdf')
+            second=download_original(c,'https://www.bizinfo.go.kr/file', filename='report.pdf')
         self.assertEqual(first,second)
         self.assertEqual((Path(self.temp.name)/first['storage_key']).read_bytes(), b'%PDF-test')
         self.assertEqual(len(list(Path(self.temp.name).rglob('*.part'))),0)
+
+    def test_download_original_prefers_attachment_name_over_url_extension(self):
+        with self.client(lambda r: httpx.Response(200,content=b'%PDF-test',headers={'content-type':'application/pdf'})) as c:
+            result = download_original(c,'https://www.bizinfo.go.kr/attachment.do', filename='report.pdf')
+        self.assertTrue(result['storage_key'].endswith('.pdf'))
     def test_redirect_private_host_is_never_requested(self):
         seen=[]
         def response(r):
