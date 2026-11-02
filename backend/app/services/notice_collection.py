@@ -569,7 +569,7 @@ def process_notice_attachment(db, client, doc, state, stop):
     try:
         version = current_notice_version(db, doc)
         if not stored_original_exists(version):
-            downloaded = download_original(client, doc.source_url, stop)
+            downloaded = download_original(client, doc.source_url, stop, filename=doc.name)
             with db.begin_nested():
                 persist_download(db, doc, downloaded, datetime.now(timezone.utc))
             state.downloaded_count += 1
@@ -675,65 +675,15 @@ def collect_notices(
                         timeout=httpx.Timeout(40, connect=10),
                         headers={"User-Agent": "Docuflow/0.1"},
                     ) as client:
-                        for doc in documents if download_files else []:
-                            if stop.is_set():
-                                raise DownloadError("서버 종료로 수집을 중단했습니다.")
-                            if (
-                                retry
-                                and doc.last_downloaded_at
-                                and doc.last_downloaded_at
-                                >= datetime.combine(slot, time(14), KST)
-                            ):
-                                version = db.scalar(
-                                    select(DocumentVersion).where(
-                                        DocumentVersion.document_id == doc.id,
-                                        DocumentVersion.is_current.is_(True),
-                                    )
-                                )
-                                if (
-                                    version
-                                    and storage_path(version.storage_key).is_file()
-                                ):
-                                    continue
-                            try:
-                                downloaded = download_original(
-                                    client,
-                                    doc.source_url,
-                                    stop,
-                                    filename=doc.name,
-                                )
-                                persist_download(
-                                    db, doc, downloaded, datetime.now(timezone.utc)
-                                )
-                                try:
-                                    extract_notice_document(db, doc, run_ocr=True)
-                                except Exception as extraction_error:
-                                    log.warning(
-                                        "Notice attachment extraction failed for document %s: %s",
-                                        doc.id,
-                                        extraction_error,
-                                    )
-                                    doc.download_error = (
-                                        str(extraction_error)
-                                        if isinstance(extraction_error, DownloadError)
-                                        else "첨부파일 텍스트/ OCR 추출에 실패했습니다."
-                                    )
-                                state.downloaded_count += 1
-                            except (
-                                httpx.HTTPError,
-                                DownloadError,
-                                ValueError,
-                            ) as error:
-                                doc.download_status = "failed"
-                                # HTTP exceptions can include URLs; never store/log them verbatim.
-                                doc.download_error = (
-                                    str(error)
-                                    if isinstance(error, DownloadError)
-                                    else "첨부파일 요청에 실패했습니다."
-                                )
-                                state.failed_count += 1
-                            db.commit()
-                    state.status = "partial" if state.failed_count else "completed"
+                        for notice_id, docs in documents.items():
+                            for doc in docs if download_files else []:
+                                if stop.is_set():
+                                    raise DownloadError("서버 종료로 수집을 중단했습니다.")
+                                failure = process_notice_attachment(db, client, doc, state, stop)
+                                if failure:
+                                    failures.setdefault(notice_id, []).append(f"file={doc.id} {failure}")
+                            pending_notices.discard(notice_id)
+                    state.status = "partial" if failures else "completed"
                     if scheduled:
                         state.last_scheduled_date = slot
                     state.finished_at = datetime.now(timezone.utc)

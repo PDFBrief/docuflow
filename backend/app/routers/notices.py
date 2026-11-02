@@ -156,20 +156,7 @@ def refresh_notices(response: Response, background_tasks: BackgroundTasks):
     from app.services.notice_collection import collect_notices
 
     response.headers["Cache-Control"] = "no-store"
-    try:
-        # Always bypass the upstream cache. Refresh announcement content and attachment
-        # metadata now; the scheduled collector handles downloading original binaries.
-        result = collect_notices(download_files=True)
-    except SQLAlchemyError:
-        raise HTTPException(
-            503, "공고 갱신에 실패했습니다. 잠시 후 다시 시도해 주세요."
-        ) from None
-    if result["status"] == "skipped":
-        raise HTTPException(
-            409, "공고를 수집하고 있습니다. 잠시 후 다시 새로고침해 주세요."
-        )
-    if result["status"] == "failed":
-        raise HTTPException(
-            502, result.get("error") or "기업마당에서 최신 공고를 가져오지 못했습니다."
-        )
-    return result
+    # Respond before doing any download/OCR/LLM work. The collector owns the DB
+    # advisory lock and commits each finished stage for polling list requests.
+    background_tasks.add_task(collect_notices, download_files=True)
+    return {"status": "accepted"}
