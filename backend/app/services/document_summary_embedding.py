@@ -26,18 +26,4 @@ def process_version(db, version_id):
     db.execute(insert(embedding_vectors).values(embedding_id=embedding_id,dimensions=result['dimensions'],embedding=result['embedding']).on_conflict_do_update(index_elements=[embedding_vectors.c.embedding_id],set_={'dimensions':result['dimensions'],'embedding':result['embedding']}))
     version=db.get(DocumentVersion,version_id); version.artifacts={**(version.artifacts or {}),'summary_embedding':{'status':'completed','summary':summary,'summary_seconds':summary_seconds,'embedding_seconds':embedding_seconds,'model_id':MODEL_ID}}
     db.flush()
-    document = db.get(Document, version.document_id)
-    log.info(
-        "문서 파일 처리 완료 | 파일=%s | version_id=%s | 블록=%d | LLM 요약=%.3f초 | 임베딩=%.3f초",
-        document.name if document else "unknown",
-        version_id,
-        len(blocks),
-        summary_seconds,
-        embedding_seconds,
-    )
-    print(
-        f"[문서 처리] {document.name if document else 'unknown'} | "
-        f"LLM 요약: {summary_seconds:.3f}초 | 임베딩: {embedding_seconds:.3f}초",
-        flush=True,
-    )
     return {'status':'completed','blocks':len(blocks),'summary_seconds':summary_seconds,'embedding_seconds':embedding_seconds}

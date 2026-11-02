@@ -114,7 +114,7 @@ def normalize_files(raw):
             if not name:
                 continue
             normalized_name, normalized_url = unquote(name).casefold(), unquote(url)
-            if normalized_name in names or (url and normalized_url in urls):
+            if (url and normalized_url in urls) or (not url and normalized_name in names):
                 continue
             names.add(normalized_name)
             if url:

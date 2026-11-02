@@ -127,6 +127,7 @@ function WorkspaceApp({ auth, initialNotice, onNoticeChange }: {
             }
             savedIds={workspace.savedNotices.map((notice) => notice.id)}
             data={explorer.data}
+            refreshing={workspace.tab === 'browse' && explorer.refreshing}
             loading={loading}
             error={error}
             highlighted={null}

@@ -17,6 +17,7 @@ type Props = {
   page: number
   savedIds: string[]
   data: NoticeResponse | null
+  refreshing?: boolean
   loading: boolean
   error: string
   highlighted: string | null
@@ -39,6 +40,7 @@ export function NoticeListPage({
   savedIds,
   data,
   loading,
+  refreshing = false,
   error,
   highlighted,
   filters,
@@ -91,13 +93,13 @@ export function NoticeListPage({
             <Button
               className="explorer-button notice-refresh-button"
               aria-label="공고 목록 새로고침"
-              aria-busy={loading}
-              disabled={loading}
+              aria-busy={loading || refreshing}
+              disabled={loading || refreshing}
               onClick={onRetry}
               title="기업마당에서 최신 공고를 가져옵니다"
             >
               <Icon name="refresh" size={14} />
-              {loading ? '불러오는 중' : '새로고침'}
+              {refreshing ? '서버에서 수집 중' : loading ? '불러오는 중' : '새로고침'}
             </Button>
           )}
         </div>
@@ -115,7 +117,9 @@ export function NoticeListPage({
       {tab === 'browse' && !loading && data?.searchMode === 'text_only' && (
         <p role="status">의미 검색을 준비 중이거나 잠시 사용할 수 없어 텍스트 검색 결과를 표시합니다.</p>
       )}
-      {error ? (
+      {refreshing && <p role="status">첨부파일 다운로드·OCR·임베딩을 진행 중입니다. 모든 처리가 완료된 공고부터 표시합니다.</p>}
+      {error && data && <p role="alert">{error}</p>}
+      {error && !data ? (
         <div className="explorer-state" role="alert">
           <Icon name="file" size={30} />
           <h3>공고를 불러오지 못했어요</h3>
@@ -124,7 +128,7 @@ export function NoticeListPage({
             다시 시도
           </Button>
         </div>
-      ) : loading ? (
+      ) : loading && !data ? (
         <div className="explorer-card-grid" aria-label="공고 로딩 중">
           {Array.from({ length: 6 }, (_, i) => (
             <div className="card-skeleton" key={i}>
@@ -141,10 +145,10 @@ export function NoticeListPage({
           <h3>조건에 맞는 공고가 없어요</h3>
           <p>
             {filters.ocrDone
-              ? 'OCR 완료 정보는 아직 연결되지 않았습니다. 완료 필터를 해제해 주세요.'
+              ? 'OCR 처리가 완료된 첨부파일이 있는 공고가 없습니다. 완료 필터를 해제해 주세요.'
               : tab === 'saved'
                 ? '공고 탐색에서 관심 공고를 담거나 필터를 변경해 보세요.'
-                : '검색어나 필터를 바꿔 다시 찾아보세요.'}
+                : '첨부파일 다운로드·OCR·임베딩이 완료된 공고만 표시됩니다. 검색어나 필터도 확인해 주세요.'}
           </p>
           <Button className="explorer-button" onClick={onReset}>
             필터 초기화
@@ -200,7 +204,7 @@ export function NoticeListPage({
       )}
       <p className="explorer-footnote">
         신청 자격과 제출서류는 공고 원문에서 확인하세요. 첨부파일의 OCR 상태는
-        현재 모두 대기입니다.
+        서버 처리 진행에 따라 갱신됩니다.
       </p>
     </>
   )

@@ -32,8 +32,8 @@ class NormalizationTests(unittest.TestCase):
                 notice = service.normalize_notice(row(period=period), TODAY)
                 self.assertEqual((notice.status, notice.dDay), (expected, days))
 
-    def test_files_deduplicate_by_name_or_url(self):
-        self.assertEqual(len(service.normalize_files({"fileNm":"공고.pdf","printFileNm":"공고.pdf","flpthNm":"/a","printFlpthNm":"/b"})),1)
+    def test_files_deduplicate_by_url_preserving_distinct_same_named_files(self):
+        self.assertEqual(len(service.normalize_files({"fileNm":"공고.pdf","printFileNm":"공고.pdf","flpthNm":"/a","printFlpthNm":"/b"})),2)
         self.assertEqual(len(service.normalize_files({"fileNm":"공고.pdf","printFileNm":"본문.pdf","flpthNm":"/a","printFlpthNm":"/a"})),1)
         files=service.normalize_files({"fileNm":"양식.HWPX","flpthNm":"/download?id=1","printFileNm":"공고.pdf","printFlpthNm":"/download?id=2"})
         self.assertEqual([f.ext for f in files], ["hwpx","pdf"])
