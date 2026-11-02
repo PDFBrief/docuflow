@@ -53,3 +53,19 @@ export async function refreshNotices(signal: AbortSignal): Promise<void> {
   if (!response.ok) throw new Error(typeof body?.detail === 'string'
     ? body.detail : '기업마당에서 최신 공고를 가져오지 못했습니다.')
 }
+
+export type NoticeSyncStatus = {
+  status: string
+  startedAt: string | null
+  finishedAt: string | null
+  notices: number
+  downloaded: number
+  failed: number
+  error: string | null
+}
+
+export async function fetchNoticeSyncStatus(signal: AbortSignal): Promise<NoticeSyncStatus> {
+  const response = await fetch('/api/notices/sync/status', { signal, cache: 'no-store' })
+  if (!response.ok) throw new Error('공고 수집 상태를 확인하지 못했습니다.')
+  return response.json()
+}

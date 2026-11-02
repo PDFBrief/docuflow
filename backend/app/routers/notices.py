@@ -1,6 +1,6 @@
 from typing import Literal
 from uuid import UUID
-from fastapi import APIRouter, Query, Depends, HTTPException, Response
+from fastapi import APIRouter, Query, Depends, HTTPException, Response, BackgroundTasks
 from app.core.auth import validate_auth_origin
 from app.schemas.notices import NoticeResponse
 from app.services.notices import (
@@ -151,9 +151,8 @@ def download_notice_file(document_id: UUID):
     )
 
 
-@router.post("/refresh", dependencies=[Depends(validate_auth_origin)])
-def refresh_notices(response: Response):
-    from sqlalchemy.exc import SQLAlchemyError
+@router.post("/refresh", status_code=202, dependencies=[Depends(validate_auth_origin)])
+def refresh_notices(response: Response, background_tasks: BackgroundTasks):
     from app.services.notice_collection import collect_notices
 
     response.headers["Cache-Control"] = "no-store"

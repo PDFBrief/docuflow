@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { NoticeFilters, NoticeResponse } from '../types/workspace'
-import { fetchNotices, refreshNotices } from '../services/notices'
+import { fetchNotices, refreshNotices, fetchNoticeSyncStatus } from '../services/notices'
 import {
   DEFAULT_FILTERS,
   readFilters,
@@ -14,6 +14,8 @@ export function useNoticeExplorer() {
   const [error, setError] = useState('')
   const [revision, setRevision] = useState(0)
   const [refreshing, setRefreshing] = useState(false)
+  const [syncRunning, setSyncRunning] = useState(false)
+  const [syncError, setSyncError] = useState('')
   const refreshRequest = useRef<AbortController | null>(null)
   useEffect(() => () => refreshRequest.current?.abort(), [])
   const [highlighted, setHighlighted] = useState<string | null>(null)
@@ -63,6 +65,31 @@ export function useNoticeExplorer() {
     }
   }, [filters, revision])
 
+  // Poll independently of filters and keep existing cards visible while the
+  // server collects metadata, downloads attachments and extracts their text.
+  useEffect(() => {
+    const controller = new AbortController()
+    let timer: number
+    let previous = ''
+    const poll = async () => {
+      try {
+        const state = await fetchNoticeSyncStatus(controller.signal)
+        if (controller.signal.aborted) return
+        const signature = JSON.stringify(state)
+        if (previous && signature !== previous) setRevision((n) => n + 1)
+        previous = signature
+        setSyncRunning(state.status === 'running')
+        setSyncError(state.status === 'failed' ? state.error || '공고 수집에 실패했습니다.' : '')
+      } catch {
+        // A status endpoint failure must not hide the stored announcement list.
+      } finally {
+        if (!controller.signal.aborted) timer = window.setTimeout(poll, 3000)
+      }
+    }
+    void poll()
+    return () => { controller.abort(); window.clearTimeout(timer) }
+  }, [])
+
   const updateFilters = (patch: Partial<NoticeFilters>) => {
     setLoading(true)
     setFilters((previous) => ({ ...previous, ...patch, page: patch.page ?? 1 }))
@@ -99,8 +126,9 @@ export function useNoticeExplorer() {
   return {
     filters,
     data,
-    loading: loading || refreshing,
-    error,
+    loading,
+    refreshing: refreshing || syncRunning,
+    error: error || syncError,
     highlighted,
     updateFilters,
     toggle,
@@ -111,12 +139,10 @@ export function useNoticeExplorer() {
       const controller = new AbortController()
       refreshRequest.current = controller
       setRefreshing(true)
-      setLoading(true)
       setError('')
       try {
         await refreshNotices(controller.signal)
         if (!controller.signal.aborted) {
-          setLoading(true)
           setRevision((n) => n + 1)
         }
       } catch (reason) {

@@ -85,13 +85,20 @@ class DownloadTests(unittest.TestCase):
                 self.objects.append(obj)
             def flush(self):
                 return None
+            def scalar(self, query):
+                return None
+            def commit(self):
+                return None
 
-        with patch('app.services.notice_collection.process_uploaded_version'):
+        with patch('app.services.notice_collection.current_notice_version', return_value=None), \
+             patch('app.services.notice_collection.persist_download'), \
+             patch('app.services.notice_collection.extract_notice_document', return_value=True) as extract:
             first_db = FakeDB()
             second_db = FakeDB()
             first = _archive_child_document(first_db, parent, 'a.pdf', b'%PDF-data', run_ocr=False)
             second = _archive_child_document(second_db, parent, 'b.pdf', b'%PDF-data', run_ocr=False)
 
+        self.assertEqual(extract.call_count, 2)
         self.assertNotEqual(first.source_url, second.source_url)
         self.assertTrue(first.source_url.endswith('#a.pdf'))
         self.assertTrue(second.source_url.endswith('#b.pdf'))
@@ -152,3 +159,21 @@ class NoticePersistenceTests(unittest.TestCase):
         doc=upsert_notice(self.db,self.raw,now)[0];self.db.commit()
         upsert_notice(self.db,{**self.raw,'fileNm':'','flpthNm':''},now);self.db.commit()
         self.assertIsNotNone(self.db.get(Document,doc.id).deleted_at)
+
+    def test_zip_child_reuses_original_and_version_in_new_session(self):
+        parent = upsert_notice(self.db, self.raw, datetime.now(timezone.utc))[0]
+        self.db.commit()
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {'DOCUMENT_STORAGE_PATH': temp}), \
+             patch('app.services.notice_collection.extract_notice_document', return_value=True):
+            first = _archive_child_document(self.db, parent, 'inside.pdf', b'%PDF-data')
+            first_id = first.id
+            parent_id = parent.id
+            self.db.close()
+            self.db = Session(bind=self.connection, join_transaction_mode='create_savepoint', expire_on_commit=False)
+            parent = self.db.get(Document, parent_id)
+            with patch.object(Path, 'write_bytes') as write:
+                again = _archive_child_document(self.db, parent, 'inside.pdf', b'%PDF-data')
+                write.assert_not_called()
+            self.assertEqual(again.id, first_id)
+            versions = self.db.scalars(select(DocumentVersion).where(DocumentVersion.document_id == first_id)).all()
+            self.assertEqual(len(versions), 1)

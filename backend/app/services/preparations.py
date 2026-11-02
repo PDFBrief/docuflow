@@ -407,6 +407,7 @@ def process_uploaded_version(
     source_path,
     *,
     run_ocr: bool = True,
+    strict_ocr: bool = False,
     ocr_language: str = "korean",
     ocr_service: PaddleOCRService | None = None,
 ):
@@ -426,9 +427,12 @@ def process_uploaded_version(
             version_id,
             resolved_path,
             run_ocr=run_ocr,
+            strict_ocr=strict_ocr,
             ocr_language=ocr_language,
             ocr_service=ocr_service,
         )
+        if strict_ocr and run_ocr:
+            version.artifacts = {**(version.artifacts or {}), "ocr_processing": "completed"}
         version.extraction_status = "completed"
         version.error_message = None
         db.flush()
@@ -498,6 +502,7 @@ def save_document_blocks(
     source_path,
     *,
     run_ocr: bool = True,
+    strict_ocr: bool = False,
     ocr_language: str = "korean",
     ocr_service: PaddleOCRService | None = None,
 ):
@@ -537,7 +542,9 @@ def save_document_blocks(
             if service is not None:
                 try:
                     content = service.ocr_file(block.image_path).text.strip()
-                except Exception:
+                except Exception as error:
+                    if strict_ocr:
+                        raise RuntimeError("첨부파일 이미지 OCR에 실패했습니다.") from error
                     content = ""
             table_data = None
         else:
