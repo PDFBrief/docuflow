@@ -1,3 +1,5 @@
+import { useRef, useState } from 'react'
+import type { CSSProperties } from 'react'
 import type { Doc, Notice } from '../../types/workspace'
 import { Button } from '../../components/common/Button'
 import { Icon } from '../../components/common/Icon'
@@ -39,6 +41,22 @@ export function PreparationPage({
   onFilesSelected,
   onRemoveDocument,
 }: PreparationPageProps) {
+  const grid = useRef<HTMLDivElement>(null)
+  const [detailRatio, setDetailRatio] = useState(() => {
+    try {
+      const saved = Number(localStorage.getItem('docuflow.detailRatio'))
+      return saved >= 30 && saved <= 70 ? saved : 62
+    } catch { return 62 }
+  })
+  const [resizing, setResizing] = useState(false)
+  const saveRatio = (value: number) => {
+    try { localStorage.setItem('docuflow.detailRatio', String(value)) } catch { /* Layout works without storage. */ }
+  }
+  const clampRatio = (value: number) => {
+    const width = (grid.current?.getBoundingClientRect().width ?? 1000) - 12
+    const minimum = Math.min(50, Math.max(30, 320 / Math.max(1, width) * 100))
+    return Math.min(100 - minimum, Math.max(minimum, value))
+  }
   return (
     <>
       <Button className="back-button" onClick={onBack}>
@@ -66,7 +84,8 @@ export function PreparationPage({
         </div>}
       </div>
       {isSaved && <PreparationSteps />}
-      <div className={isSaved ? "detail-grid preparation-agent-grid" : "notice-preview-layout"}>
+      <div ref={grid} className={isSaved ? `detail-grid preparation-agent-grid${resizing ? ' is-resizing' : ''}` : "notice-preview-layout"}
+        style={isSaved ? { '--detail-ratio': `${detailRatio}%` } as CSSProperties : undefined}>
         <div className="preparation-content-column">
           <NoticeDetails notice={active} />
           {isSaved ? <Panel
@@ -88,7 +107,41 @@ export function PreparationPage({
             </Button>
           </section>}
         </div>
-        {isSaved && <AgentChatPanel key={active.id} notice={active} />}
+        {isSaved && <>
+          <div className="preparation-resizer" role="separator" tabIndex={0}
+            aria-label="상세정보와 에이전트 너비 조절" aria-orientation="vertical"
+            aria-valuemin={30} aria-valuemax={70} aria-valuenow={Math.round(detailRatio)}
+            aria-valuetext={`상세정보 ${Math.round(detailRatio)}%, 에이전트 ${Math.round(100 - detailRatio)}%`}
+            title="드래그 또는 방향키로 너비 조절 · 두 번 클릭하면 초기화"
+            onPointerDown={(event) => {
+              if (event.button !== 0) return
+              event.preventDefault()
+              event.currentTarget.focus()
+              event.currentTarget.setPointerCapture(event.pointerId)
+              setResizing(true)
+            }}
+            onPointerMove={(event) => {
+              if (!event.currentTarget.hasPointerCapture(event.pointerId)) return
+              const rect = grid.current?.getBoundingClientRect()
+              if (rect) setDetailRatio(clampRatio((event.clientX - rect.left - 6) / (rect.width - 12) * 100))
+            }}
+            onPointerUp={(event) => {
+              if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
+              setResizing(false)
+              saveRatio(detailRatio)
+            }}
+            onLostPointerCapture={() => setResizing(false)}
+            onPointerCancel={() => setResizing(false)}
+            onDoubleClick={() => { setDetailRatio(62); saveRatio(62) }}
+            onKeyDown={(event) => {
+              if (!['ArrowLeft', 'ArrowRight', 'Home'].includes(event.key)) return
+              event.preventDefault()
+              const value = event.key === 'Home' ? 62 : clampRatio(detailRatio + (event.key === 'ArrowLeft' ? -2 : 2))
+              setDetailRatio(value)
+              saveRatio(value)
+            }}><span /></div>
+          <AgentChatPanel key={active.id} notice={active} />
+        </>}
       </div>
     </>
   )

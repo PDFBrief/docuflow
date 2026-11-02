@@ -19,6 +19,7 @@ class ChatMessageInput(BaseModel):
 
 
 class ChatMessage(BaseModel):
+    turnId: UUID
     id: str
     clientMessageId: UUID
     role: Literal["user", "assistant"]
@@ -26,8 +27,12 @@ class ChatMessage(BaseModel):
     createdAt: datetime
 
 
+class ChatReply(ChatMessage):
+    assistantMessage: ChatMessage
+
+
 class ChatHistory(BaseModel):
     conversationId: UUID | None
     messages: list[ChatMessage]
     hasMore: bool = False
-    agentAvailable: bool = False
+    agentAvailable: bool = True
