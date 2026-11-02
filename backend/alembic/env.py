@@ -10,6 +10,7 @@ def metadata_for(connection):
         "SELECT 1 FROM pg_extension WHERE extname='vector'"
     ).scalar():
         from app.models.vectors import vector_metadata
+        import app.models.document_page_embeddings  # Register optional page vectors.
 
         return [Base.metadata, vector_metadata]
     return Base.metadata
