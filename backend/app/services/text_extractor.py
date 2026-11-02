@@ -269,10 +269,14 @@ def _extract_pdf(source: Path) -> list[DocumentBlock]:
                 object_id = getattr(stream, "objid", None)
                 source_image = image_data_by_objid.get(object_id)
                 if source_image is None:
-                    raise ValueError(
-                        f"Cannot match PDF image {image.get('name')!r} "
-                        f"to its image data on page {page_index + 1}."
-                    )
+                    # raise ValueError(
+                    #     f"Cannot match PDF image {image.get('name')!r} "
+                    #     f"to its image data on page {page_index + 1}."
+                    # )
+                    # Some malformed PDFs keep a page image reference whose object data
+                    # cannot be matched back to the underlying image stream. Skip only the
+                    # broken image instead of aborting the entire document extraction.
+                    continue
                 bbox = (
                     float(image["x0"]),
                     float(image["top"]),
