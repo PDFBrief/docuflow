@@ -1,4 +1,5 @@
 import os, unittest, uuid
+from unittest.mock import patch
 from types import SimpleNamespace
 from fastapi.testclient import TestClient
 from sqlalchemy import insert
@@ -12,6 +13,10 @@ from app.models import User, Announcement
 @unittest.skipUnless(os.getenv("RUN_DB_TESTS") == "1", "Requires local PostgreSQL")
 class ChatTests(unittest.TestCase):
     def setUp(self):
+        self.model_patch = patch("app.routers.chat.get_agent_llm")
+        self.model = self.model_patch.start().return_value
+        self.model.chat.return_value = "테스트 답변"
+        self.addCleanup(self.model_patch.stop)
         self.conn = get_engine().connect()
         self.tx = self.conn.begin()
         self.users = [uuid.uuid4(), uuid.uuid4()]
@@ -65,7 +70,7 @@ class ChatTests(unittest.TestCase):
     def test_history_isolated_by_user_and_notice(self):
         message = self.send("only A for user1")
         self.assertEqual(message.status_code, 200)
-        self.assertEqual(len(self.client.get(self.path()).json()["messages"]), 1)
+        self.assertEqual(len(self.client.get(self.path()).json()["messages"]), 2)
         self.assertEqual(self.client.get(self.path(1)).json()["messages"], [])
         self.owner = self.users[1]
         self.assertEqual(self.client.get(self.path()).json()["messages"], [])
@@ -73,30 +78,63 @@ class ChatTests(unittest.TestCase):
         self.owner = self.users[0]
         history = self.client.get(self.path()).json()
         self.assertEqual(
-            [m["content"] for m in history["messages"]], ["only A for user1"]
+            [m["content"] for m in history["messages"] if m["role"] == "user"], ["only A for user1"]
         )
-        self.assertFalse(history["agentAvailable"])
+        self.assertTrue(history["agentAvailable"])
 
     def test_idempotency_and_conflicting_retry(self):
         key = str(uuid.uuid4())
         first = self.send(client_id=key).json()
         self.assertEqual(self.send(client_id=key).json()["id"], first["id"])
         self.assertEqual(self.send("changed", client_id=key).status_code, 409)
-        self.assertEqual(len(self.client.get(self.path()).json()["messages"]), 1)
+        self.model.chat.assert_called_once()
+        self.assertEqual(first["assistantMessage"]["role"], "assistant")
+        self.assertEqual(len(self.client.get(self.path()).json()["messages"]), 2)
 
     def test_pagination_and_no_cache(self):
         for index in range(4):
             self.send(str(index))
-        r = self.client.get(self.path() + "?limit=2")
+        r = self.client.get(self.path() + "?limit=4")
         history = r.json()
         self.assertEqual(r.headers["cache-control"], "no-store")
-        self.assertEqual([m["content"] for m in history["messages"]], ["2", "3"])
+        self.assertEqual([m["content"] for m in history["messages"] if m["role"] == "user"], ["2", "3"])
         self.assertTrue(history["hasMore"])
         older = self.client.get(
-            self.path() + "?limit=2&before=" + history["messages"][0]["id"]
+            self.path() + "?limit=4&before=" + history["messages"][0]["id"]
         ).json()
-        self.assertEqual([m["content"] for m in older["messages"]], ["0", "1"])
+        self.assertEqual([m["content"] for m in older["messages"] if m["role"] == "user"], ["0", "1"])
         self.assertFalse(older["hasMore"])
+
+    def test_failed_generation_can_retry_without_duplicate_user_message(self):
+        key = str(uuid.uuid4())
+        self.model.chat.side_effect = RuntimeError("model unavailable")
+        self.assertEqual(self.send(client_id=key).status_code, 503)
+        self.assertEqual(len(self.client.get(self.path()).json()["messages"]), 1)
+        self.model.chat.side_effect = None
+        self.assertEqual(self.send(client_id=key).status_code, 200)
+        self.assertEqual(len(self.client.get(self.path()).json()["messages"]), 2)
+
+    def test_delete_exact_pair_and_restore_history(self):
+        first = self.send("first").json()
+        second = self.send("second").json()
+        self.assertEqual(first["turnId"], first["assistantMessage"]["turnId"])
+        path = self.path().replace('/messages', '/turns/' + first['turnId'])
+        self.assertEqual(self.client.delete(path).status_code, 204)
+        remaining = self.client.get(self.path()).json()["messages"]
+        self.assertEqual([m['id'] for m in remaining], [second['id'], second['assistantMessage']['id']])
+        self.assertEqual(self.client.delete(path).status_code, 404)
+
+    def test_delete_pair_ownership_notice_and_origin(self):
+        first = self.send().json()
+        path = self.path().replace('/messages', '/turns/' + first['turnId'])
+        self.assertEqual(self.client.delete(path, headers={"Origin": "https://untrusted.example"}).status_code, 403)
+        self.assertEqual(self.client.delete(path.replace(self.notices[0], self.notices[1])).status_code, 404)
+        self.owner = self.users[1]
+        self.assertEqual(self.client.delete(path).status_code, 404)
+        self.owner = self.users[0]
+        self.assertEqual(len(self.client.get(self.path()).json()['messages']), 2)
+        del app.dependency_overrides[get_current_user]
+        self.assertEqual(self.client.delete(path).status_code, 401)
 
     def test_auth_origin_and_validation(self):
         self.assertEqual(self.send("   ").status_code, 422)
