@@ -129,12 +129,15 @@ class ProcessingReportTests(unittest.TestCase):
         from app.services.text_extractor import ImageBlock
 
         db = Mock()
+        db.scalars.return_value.all.return_value = []
+        db.get.return_value = NS(artifacts={})
         service = Mock()
         service.ocr_file.side_effect = RuntimeError("OCR unavailable")
         image = ImageBlock(
             None, None, None, 0, 0, "image", "image.png", Path("image.png"), "image/png"
         )
-        with patch(
+        from io import BytesIO
+        with patch("pathlib.Path.open", return_value=BytesIO(b"image")), patch(
             "app.services.preparations.extract_document_content", return_value=[image]
         ):
             with self.assertRaisesRegex(RuntimeError, "OCR"):
@@ -145,3 +148,4 @@ class ProcessingReportTests(unittest.TestCase):
                     strict_ocr=True,
                     ocr_service=service,
                 )
+        service.ocr_file.assert_called_once()

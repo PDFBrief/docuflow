@@ -3,6 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
+from importlib.metadata import version, PackageNotFoundError
+import hashlib
+import json
 
 from app.services.text_extractor import ImageBlock, TableBlock, TextBlock
 
@@ -34,6 +37,14 @@ class PaddleOCRService:
         self.show_log = show_log
         self.use_gpu = use_gpu
         self._engine: Any | None = None
+
+    def cache_signature(self) -> str:
+        try:
+            release = version("paddleocr")
+        except PackageNotFoundError:
+            release = "missing"
+        settings = ["ocr-v1", release, self.language, self.use_gpu]
+        return hashlib.sha256(json.dumps(settings).encode()).hexdigest()
 
     def _create_engine(self) -> Any:
         if PaddleOCR is None:

@@ -1,4 +1,4 @@
-"""Daily collection; bounded downloads, immutable originals, DB session advisory lock."""
+"""Daily collection; content-addressed originals and atomic version publication."""
 
 import asyncio
 import hashlib
@@ -406,7 +406,7 @@ def _safe_archive_name(name: str) -> str:
 
 
 def _archive_child_document(
-    db, zip_document, archive_name: str, entry_bytes: bytes, *, run_ocr: bool = True
+    db, zip_document, archive_name: str, entry_bytes: bytes, *, run_ocr: bool = True, atomic=False
 ):
     name = _safe_archive_name(archive_name)
     suffix = "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
@@ -429,6 +429,31 @@ def _archive_child_document(
     }
     if not suffix or suffix.lower() not in supported:
         return None
+
+    if atomic:
+        # Entry paths identify ZIP children; page numbers do not identify pages.
+        existing_children = db.scalars(select(Document).where(
+            Document.parent_document_id == zip_document.id,
+            Document.deleted_at.is_(None),
+        )).all()
+        child = next((item for item in existing_children
+                      if (item.source_url or "").endswith("#" + archive_name)), None)
+        if child is not None:
+            sha = hashlib.sha256(entry_bytes).hexdigest()
+            key = f"announcements/{sha[:2]}/{sha}{suffix}"
+            path = storage_path(key)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(entry_bytes)
+            downloaded = dict(sha256=sha, storage_key=key, byte_size=len(entry_bytes),
+                              mime_type=mimetypes.guess_type(name)[0] or "application/octet-stream")
+            version = current_notice_version(db, child)
+            if version is not None and version.sha256 != sha:
+                update_notice_document(db, child, version, downloaded)
+            else:
+                if version is None:
+                    persist_download(db, child, downloaded, datetime.now(timezone.utc))
+                extract_notice_document(db, child, run_ocr=run_ocr, atomic=True)
+            return child
 
     child_id = uuid.uuid4()
     storage_key = (
@@ -478,7 +503,7 @@ def _archive_child_document(
 
     # Use the same committed OCR -> page vectors -> document vector stages as
     # standalone attachments, including for PDFs nested inside ZIP archives.
-    extract_notice_document(db, child, run_ocr=run_ocr)
+    extract_notice_document(db, child, run_ocr=run_ocr, atomic=atomic)
     return child
 
 
@@ -489,6 +514,8 @@ def extract_zip_children(
     run_ocr: bool = True,
     _depth: int = 0,
     _seen: set[str] | None = None,
+    atomic=False,
+    version=None,
 ):
     """Unpack a ZIP attachment and process nested supported child documents beneath the original zip."""
     _log_event(
@@ -500,7 +527,7 @@ def extract_zip_children(
     )
     if _depth > 16:
         raise DownloadError("ZIP 중첩 깊이를 초과했습니다.")
-    version = db.scalar(
+    version = version if version is not None else db.scalar(
         select(DocumentVersion).where(
             DocumentVersion.document_id == document.id,
             DocumentVersion.is_current.is_(True),
@@ -539,6 +566,7 @@ def extract_zip_children(
                     name,
                     entry_bytes,
                     run_ocr=run_ocr,
+                    atomic=atomic,
                 )
                 if child is None:
                     raise DownloadError(
@@ -554,6 +582,7 @@ def extract_zip_children(
                         run_ocr=run_ocr,
                         _depth=_depth + 1,
                         _seen=seen,
+                        atomic=atomic,
                     )
     except (BadZipFile, OSError, ValueError) as error:
         raise DownloadError("ZIP 첨부파일 처리에 실패했습니다.") from error
@@ -582,9 +611,11 @@ def extract_zip_children(
     return children
 
 
-def _ensure_page_embeddings(db, version):
+def _ensure_page_embeddings(db, version, *, atomic=False):
     """Commit page vectors separately so later failures preserve OCR/pages."""
     version_id = version.id
+    if atomic:
+        return ensure_version_page_embeddings(db, version_id)
     try:
         result = ensure_version_page_embeddings(db, version_id)
         if result["status"] == "completed":
@@ -606,7 +637,7 @@ def _ensure_page_embeddings(db, version):
         raise
 
 
-def _ensure_archive_page_embeddings(db, document, *, seen=None):
+def _ensure_archive_page_embeddings(db, document, *, seen=None, atomic=False):
     """Backfill existing ZIP descendants without extracting the ZIP again."""
     seen = set() if seen is None else seen
     if document.id in seen:
@@ -617,14 +648,14 @@ def _ensure_archive_page_embeddings(db, document, *, seen=None):
     )).all()
     for child in children:
         if child.name.lower().endswith(".zip"):
-            _ensure_archive_page_embeddings(db, child, seen=seen | {document.id})
+            _ensure_archive_page_embeddings(db, child, seen=seen | {document.id}, atomic=atomic)
         else:
             version = current_notice_version(db, child)
             if version is not None:
-                _ensure_page_embeddings(db, version)
+                _ensure_page_embeddings(db, version, atomic=atomic)
 
 
-def extract_notice_document(db, document, *, run_ocr: bool = True):
+def extract_notice_document(db, document, *, run_ocr: bool = True, atomic=False, version=None):
     """Extract content, blocks and chunks for one downloaded notice attachment."""
     _log_event(
         logging.INFO,
@@ -636,9 +667,10 @@ def extract_notice_document(db, document, *, run_ocr: bool = True):
     )
     try:
         if document.name.lower().endswith(".zip"):
-            if not notice_document_completed(db, document):
-                extract_zip_children(db, document, run_ocr=run_ocr)
-                db.commit()
+            if version is not None or not notice_document_completed(db, document):
+                extract_zip_children(db, document, run_ocr=run_ocr, atomic=atomic, version=version)
+                if not atomic:
+                    db.commit()
             else:
                 _log_event(
                     logging.INFO,
@@ -656,10 +688,10 @@ def extract_notice_document(db, document, *, run_ocr: bool = True):
                 name=document.name,
                 status="success",
             )
-            _ensure_archive_page_embeddings(db, document)
+            _ensure_archive_page_embeddings(db, document, atomic=atomic)
             return True
 
-        version = db.scalar(
+        version = version if version is not None else db.scalar(
             select(DocumentVersion).where(
                 DocumentVersion.document_id == document.id,
                 DocumentVersion.is_current.is_(True),
@@ -693,10 +725,11 @@ def extract_notice_document(db, document, *, run_ocr: bool = True):
                 }
                 db.flush()
             # Preserve successful OCR even if the subsequent LLM/vector step fails.
-            db.commit()
+            if not atomic:
+                db.commit()
         # Run even when a legacy whole-document vector already exists. Completed
         # page vectors are checked against current block text/model names and reused.
-        _ensure_page_embeddings(db, version)
+        _ensure_page_embeddings(db, version, atomic=atomic)
         if not summary_embedding_completed(db, version):
             with db.begin_nested():
                 result = process_summary_embedding(db, version.id)
@@ -704,7 +737,8 @@ def extract_notice_document(db, document, *, run_ocr: bool = True):
                     raise DownloadError(
                         "첨부파일에서 임베딩할 텍스트를 추출하지 못했습니다."
                     )
-            db.commit()
+            if not atomic:
+                db.commit()
         _log_event(
             logging.INFO,
             "document_extract_done",
@@ -726,6 +760,49 @@ def extract_notice_document(db, document, *, run_ocr: bool = True):
         raise
 
 
+def update_notice_document(db, document, version, downloaded):
+    """Build a separate version and publish only after all stages succeed.
+
+    The caller owns commit/rollback. Old blocks, vectors and draft citations are
+    never edited. Unchanged page/OCR results are copied into the new version.
+    """
+    db.execute(select(Document.id).where(
+        Document.id == document.id
+    ).with_for_update())
+    versions = db.scalars(select(DocumentVersion).where(
+        DocumentVersion.document_id == document.id
+    )).all()
+    candidate = next((item for item in versions if item.sha256 == downloaded["sha256"]), None)
+    if candidate is None:
+        candidate = DocumentVersion(
+            document_id=document.id,
+            version_number=max(item.version_number for item in versions) + 1,
+            is_current=False,
+            **downloaded,
+            artifacts={"previous_version_id": str(version.id)},
+        )
+        db.add(candidate)
+        db.flush()
+    # A restored historical file reuses its immutable version (hash is unique).
+    # Incomplete historical versions can finish processing before promotion.
+    document.download_status = "completed"
+    document.download_error = None
+    if not extract_notice_document(db, document, atomic=True, version=candidate):
+        raise DownloadError("첨부파일 갱신 결과가 없습니다.")
+    candidate.artifacts = {
+        **(candidate.artifacts or {}),
+        "last_update": {"status": "completed", "at": datetime.now(timezone.utc).isoformat()},
+    }
+    # Flush the old flag first to respect the unique current-version index.
+    for old in versions:
+        old.is_current = False
+    db.flush()
+    candidate.is_current = True
+    document.last_downloaded_at = datetime.now(timezone.utc)
+    db.flush()
+    return candidate
+
+
 def process_notice_attachment(db, client, doc, state, stop):
     """Reuse saved originals and commit each completed processing stage."""
     _log_event(
@@ -736,9 +813,20 @@ def process_notice_attachment(db, client, doc, state, stop):
         name=doc.name,
         stage="all",
     )
+    updating = False
+    had_original = False
     try:
         version = current_notice_version(db, doc)
-        if not stored_original_exists(version):
+        had_original = stored_original_exists(version)
+        # A saved original alone cannot tell whether the upstream URL changed.
+        downloaded = download_original(client, doc.source_url, stop, filename=doc.name)
+        if version is not None and version.sha256 != downloaded["sha256"]:
+            updating = True
+            update_notice_document(db, doc, version, downloaded)
+            state.downloaded_count += 1
+            db.commit()
+            return None
+        if not had_original:
             _log_event(
                 logging.INFO,
                 "notice_file_start",
@@ -746,9 +834,6 @@ def process_notice_attachment(db, client, doc, state, stop):
                 document_id=doc.id,
                 name=doc.name,
                 stage="download",
-            )
-            downloaded = download_original(
-                client, doc.source_url, stop, filename=doc.name
             )
             with db.begin_nested():
                 persist_download(db, doc, downloaded, datetime.now(timezone.utc))
@@ -785,11 +870,19 @@ def process_notice_attachment(db, client, doc, state, stop):
             reason=reason,
         )
         db.rollback()
-        doc.download_status = "failed"
-        doc.download_error = "첨부파일 다운로드/저장 실패: " + type(error).__name__
+        if had_original:
+            # Keep the last usable snapshot visible after a failed update/check.
+            version.artifacts = {
+                **(version.artifacts or {}),
+                "last_update": {"status": "failed", "stage": "processing" if updating else "download",
+                                "error": type(error).__name__},
+            }
+        else:
+            doc.download_status = "failed"
+            doc.download_error = "첨부파일 다운로드/저장 실패: " + type(error).__name__
         state.failed_count += 1
         db.commit()
-        return "download:" + type(error).__name__
+        return ("update:" if updating else "download:") + type(error).__name__
     try:
         if not extract_notice_document(db, doc, run_ocr=True):
             raise DownloadError("첨부파일 처리 결과가 없습니다.")

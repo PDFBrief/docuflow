@@ -73,6 +73,7 @@ class PageEmbeddingTests(unittest.TestCase):
 
     def test_existing_matching_pages_skip_model_calls(self):
         import hashlib
+        from app.services.document_page_diff import pipeline_signature
         pages = build_page_texts(self.db.scalars.return_value.all.return_value)
         self.db.execute.return_value.mappings.return_value.all.return_value = [
             {
@@ -85,6 +86,9 @@ class PageEmbeddingTests(unittest.TestCase):
         with patch.dict(os.environ, {'LLM_MODEL_NAME': 'test-summary', 'SUMMARY_EMBEDDING_MODEL': 'test-bge'}), patch(
             'app.services.document_page_embedding.process_version_pages'
         ) as process:
+            self.db.get.return_value.artifacts = {
+                "page_summary_embedding": {"pipeline_signature": pipeline_signature()}
+            }
             result = ensure_version_page_embeddings(self.db, uuid4())
         self.assertEqual(result['reason'], 'already_completed')
         process.assert_not_called()
@@ -94,7 +98,7 @@ class PageEmbeddingTests(unittest.TestCase):
         version_id = uuid4()
         with patch('app.services.document_page_embedding.process_version_pages', return_value={'status': 'completed'}) as process:
             result = ensure_version_page_embeddings(self.db, version_id)
-        process.assert_called_once_with(self.db, version_id)
+        process.assert_called_once_with(self.db, version_id, reuse_existing=True)
         self.assertEqual(result['status'], 'completed')
 
     def test_changed_page_content_regenerates_vectors(self):

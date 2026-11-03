@@ -16,6 +16,7 @@ class ResumeTests(unittest.TestCase):
         self.db.begin_nested.side_effect = lambda: nullcontext()
         self.doc = NS(
             id="file",
+            announcement_id="notice",
             name="file.pdf",
             source_url="https://www.bizinfo.go.kr/a",
             download_status="completed",
@@ -23,6 +24,7 @@ class ResumeTests(unittest.TestCase):
         )
         self.version = NS(
             id="version",
+            sha256="same-hash",
             storage_key="saved.pdf",
             extraction_status="completed",
             artifacts={"ocr_processing": "completed"},
@@ -36,21 +38,21 @@ class ResumeTests(unittest.TestCase):
         self.page_embed = page_patch.start()
         self.addCleanup(page_patch.stop)
 
-    def test_saved_original_is_not_downloaded_again(self):
+    def test_saved_original_is_checked_but_identical_content_is_reused(self):
         with patch(
             "app.services.notice_collection.current_notice_version",
             return_value=self.version,
         ), patch(
             "app.services.notice_collection.stored_original_exists", return_value=True
         ), patch(
-            "app.services.notice_collection.download_original"
+            "app.services.notice_collection.download_original", return_value={"sha256": "same-hash"}
         ) as download, patch(
             "app.services.notice_collection.extract_notice_document", return_value=True
         ):
             self.assertIsNone(
                 process_notice_attachment(self.db, Mock(), self.doc, self.state, Mock())
             )
-        download.assert_not_called()
+        download.assert_called_once()
         self.assertEqual(self.state.downloaded_count, 0)
 
     def run_extraction(self, embedded):
