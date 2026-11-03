@@ -551,6 +551,41 @@ def _reindex_blocks(
     ]
 
 
+def _extract_image_file(path: Path) -> list[DocumentBlock]:
+    """Treat a raw image file as a single OCR-ready ImageBlock."""
+    if not path.exists() or path.stat().st_size == 0:
+        raise ValueError(f"Invalid or empty image file: {path.name}")
+
+    suffix = path.suffix.lower()
+    if suffix not in {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}:
+        raise ValueError(f"Unsupported image format: {path.suffix or '(no extension)'}")
+
+    image_directory = _new_image_directory()
+    mime_type = mimetypes.guess_type(path.name)[0]
+    image_path = _store_image(
+        image_directory,
+        0,
+        path.name,
+        mime_type,
+        path.read_bytes(),
+    )
+    return [
+        ImageBlock(
+            section_index=None,
+            paragraph_index=None,
+            paragraph_path=None,
+            order=0,
+            image_index=0,
+            image_id=f"image-file-{path.stem}",
+            asset_path=path.name,
+            image_path=image_path,
+            mime_type=mime_type,
+            page_index=None,
+            bbox=None,
+        )
+    ]
+
+
 def extract_document_content(source: str | Path) -> list[DocumentBlock]:
     """Return text, tables, and images in document order.
 
@@ -561,6 +596,8 @@ def extract_document_content(source: str | Path) -> list[DocumentBlock]:
     """
     path = Path(source)
     suffix = path.suffix.lower()
+    if suffix in {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}:
+        return _extract_image_file(path)
     if suffix == ".zip":
         return _extract_zip_archive(path)
     if suffix == ".pdf":

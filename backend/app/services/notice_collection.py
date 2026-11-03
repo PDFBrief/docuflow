@@ -34,6 +34,7 @@ from app.services.document_summary_embedding import (
 )
 from app.services.preparations import process_uploaded_version
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 LOCK_ID = 728104140
 
@@ -420,6 +421,10 @@ def _archive_child_document(
         ".png",
         ".jpg",
         ".jpeg",
+        ".bmp",
+        ".gif",
+        ".tif",
+        ".tiff",
     }
     if not suffix or suffix.lower() not in supported:
         return None
