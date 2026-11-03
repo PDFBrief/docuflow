@@ -1,10 +1,10 @@
+import math
 import os
 
 import httpx
 from dotenv import load_dotenv
 
 from app.core.config import BACKEND_ROOT
-from app.services.embedding_validation import validate_embedding
 
 
 def embed_summary(summary: str) -> dict:
@@ -31,23 +31,22 @@ def embed_summary(summary: str) -> dict:
         )
         response.raise_for_status()
         data = response.json()
-    vectors = data.get("embeddings") if isinstance(data, dict) else None
+    vectors = data.get("embeddings")
     if (
         not isinstance(vectors, list)
         or len(vectors) != 1
-        or not isinstance(vectors[0], list)
+        or not vectors[0]
+        or any(
+            not isinstance(x, (int, float)) or not math.isfinite(x)
+            for x in vectors[0]
+        )
     ):
         raise RuntimeError('Invalid embedding vector returned by Ollama.')
 
-    result = {
+    return {
         'model': data.get(
             'model', os.getenv('SUMMARY_EMBEDDING_MODEL', 'bge-m3:latest')
         ),
         'dimensions': len(vectors[0]),
         'embedding': vectors[0],
     }
-    try:
-        validate_embedding(result)
-    except ValueError as error:
-        raise RuntimeError('Invalid embedding vector returned by Ollama.') from error
-    return result
