@@ -27,6 +27,8 @@ import pdfplumber
 from pypdf import PdfReader
 from pypdf.errors import LimitReachedError
 from openpyxl import load_workbook
+from pptx import Presentation
+from pptx.enum.shapes import MSO_SHAPE_TYPE
 from app.services.notice_store import storage_root
 
 @dataclass(frozen=True)
@@ -467,6 +469,108 @@ def _extract_xls(path: Path) -> list[DocumentBlock]:
     return blocks
 
 
+def _extract_pptx(path: Path) -> list[DocumentBlock]:
+    """Extract ordered text, tables, and images from a PPTX deck."""
+    try:
+        presentation = Presentation(str(path))
+    except Exception as exc:  # pragma: no cover - validation path
+        raise ValueError(f"Invalid or corrupted PPTX file: {path.name}") from exc
+
+    blocks: list[DocumentBlock] = []
+    image_directory = _new_image_directory()
+    image_index = 0
+
+    def append_image_block(
+        image_bytes: bytes,
+        image_name: str,
+        *,
+        slide_index: int,
+        shape_index: int,
+        paragraph_path: str,
+    ) -> None:
+        nonlocal image_index
+        mime_type = mimetypes.guess_type(image_name)[0] or "application/octet-stream"
+        image_path = _store_image(
+            image_directory,
+            image_index,
+            image_name,
+            mime_type,
+            image_bytes,
+        )
+        blocks.append(
+            ImageBlock(
+                section_index=None,
+                paragraph_index=slide_index,
+                paragraph_path=paragraph_path,
+                order=len(blocks),
+                image_index=image_index,
+                image_id=f"pptx-slide-{slide_index}-shape-{shape_index}",
+                asset_path=image_name,
+                image_path=image_path,
+                mime_type=mime_type,
+                page_index=slide_index,
+            )
+        )
+        image_index += 1
+
+    for slide_index, slide in enumerate(presentation.slides):
+        for shape_index, shape in enumerate(slide.shapes):
+            paragraph_path = f"pptx/slide/{slide_index + 1}/shape/{shape_index + 1}"
+
+            if shape.has_table:
+                rows: list[tuple[str, ...]] = []
+                for row in shape.table.rows:
+                    rows.append(tuple(cell.text.strip() for cell in row.cells))
+                if rows:
+                    blocks.append(
+                        TableBlock(
+                            order=len(blocks),
+                            table_index=len(blocks),
+                            rows=tuple(rows),
+                            page_index=slide_index,
+                            section_index=None,
+                            paragraph_index=slide_index,
+                            paragraph_path=paragraph_path,
+                        )
+                    )
+                continue
+
+            if shape.has_text_frame:
+                text = shape.text.strip()
+                if text:
+                    blocks.append(
+                        TextBlock(
+                            section_index=None,
+                            paragraph_index=slide_index,
+                            paragraph_path=paragraph_path,
+                            order=len(blocks),
+                            text=text,
+                            page_index=slide_index,
+                        )
+                    )
+
+            if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
+                image = getattr(shape, "image", None)
+                if image is None:
+                    continue
+                image_bytes = getattr(image, "blob", None)
+                if not image_bytes:
+                    continue
+                image_name = (
+                    getattr(image, "filename", None)
+                    or f"slide-{slide_index + 1}-image-{shape_index + 1}.png"
+                )
+                append_image_block(
+                    image_bytes,
+                    image_name,
+                    slide_index=slide_index,
+                    shape_index=shape_index,
+                    paragraph_path=paragraph_path,
+                )
+
+    return blocks
+
+
 def _extract_zip_archive(
     path: Path, *, seen: set[str] | None = None, depth: int = 0
 ) -> list[DocumentBlock]:
@@ -516,6 +620,7 @@ def _extract_zip_archive(
             if suffix not in {
                 ".pdf",
                 ".docx",
+                ".pptx",
                 ".xls",
                 ".xlsx",
                 ".hwp",
@@ -604,6 +709,8 @@ def extract_document_content(source: str | Path) -> list[DocumentBlock]:
         return _extract_pdf(path)
     if suffix == ".docx":
         return _extract_docx(path)
+    if suffix == ".pptx":
+        return _extract_pptx(path)
     if suffix == ".xls":
         return _extract_xls(path)
     if suffix == ".xlsx":
