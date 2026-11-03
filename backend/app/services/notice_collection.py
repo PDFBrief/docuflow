@@ -32,6 +32,7 @@ from app.services.paddle_ocr_service import PaddleOCRService
 from app.services.document_summary_embedding import (
     process_version as process_summary_embedding,
 )
+from app.services.document_page_embedding import ensure_version_page_embeddings
 from app.services.preparations import process_uploaded_version
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -475,13 +476,9 @@ def _archive_child_document(
     if suffix.lower() == ".zip":
         return child
 
-    process_uploaded_version(
-        db,
-        version.id,
-        target,
-        run_ocr=run_ocr,
-        ocr_service=PaddleOCRService(language="korean") if run_ocr else None,
-    )
+    # Use the same committed OCR -> page vectors -> document vector stages as
+    # standalone attachments, including for PDFs nested inside ZIP archives.
+    extract_notice_document(db, child, run_ocr=run_ocr)
     return child
 
 
@@ -585,6 +582,48 @@ def extract_zip_children(
     return children
 
 
+def _ensure_page_embeddings(db, version):
+    """Commit page vectors separately so later failures preserve OCR/pages."""
+    version_id = version.id
+    try:
+        result = ensure_version_page_embeddings(db, version_id)
+        if result["status"] == "completed":
+            db.commit()
+            log.info("페이지 임베딩 저장 완료 | version=%s | pages=%s", version_id, result["pages"])
+        return result
+    except Exception as error:
+        db.rollback()
+        # Preserve the error outside the failed vector transaction for diagnosis.
+        version.artifacts = {
+            **(version.artifacts or {}),
+            "page_summary_embedding": {
+                "status": "failed",
+                "error": f"{type(error).__name__}: {error}",
+            },
+        }
+        db.commit()
+        log.exception("페이지 임베딩 실패 | version=%s", version_id)
+        raise
+
+
+def _ensure_archive_page_embeddings(db, document, *, seen=None):
+    """Backfill existing ZIP descendants without extracting the ZIP again."""
+    seen = set() if seen is None else seen
+    if document.id in seen:
+        raise DownloadError("ZIP 문서 순환 참조를 발견했습니다.")
+    children = db.scalars(select(Document).where(
+        Document.parent_document_id == document.id,
+        Document.deleted_at.is_(None),
+    )).all()
+    for child in children:
+        if child.name.lower().endswith(".zip"):
+            _ensure_archive_page_embeddings(db, child, seen=seen | {document.id})
+        else:
+            version = current_notice_version(db, child)
+            if version is not None:
+                _ensure_page_embeddings(db, version)
+
+
 def extract_notice_document(db, document, *, run_ocr: bool = True):
     """Extract content, blocks and chunks for one downloaded notice attachment."""
     _log_event(
@@ -617,6 +656,7 @@ def extract_notice_document(db, document, *, run_ocr: bool = True):
                 name=document.name,
                 status="success",
             )
+            _ensure_archive_page_embeddings(db, document)
             return True
 
         version = db.scalar(
@@ -652,7 +692,11 @@ def extract_notice_document(db, document, *, run_ocr: bool = True):
                     "summary_embedding": {"status": "pending"},
                 }
                 db.flush()
+            # Preserve successful OCR even if the subsequent LLM/vector step fails.
             db.commit()
+        # Run even when a legacy whole-document vector already exists. Completed
+        # page vectors are checked against current block text/model names and reused.
+        _ensure_page_embeddings(db, version)
         if not summary_embedding_completed(db, version):
             with db.begin_nested():
                 result = process_summary_embedding(db, version.id)

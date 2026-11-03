@@ -28,6 +28,13 @@ class ResumeTests(unittest.TestCase):
             artifacts={"ocr_processing": "completed"},
         )
         self.state = NS(downloaded_count=0, failed_count=0)
+        self.db.scalars.return_value.all.return_value = []
+        page_patch = patch(
+            "app.services.notice_collection.ensure_version_page_embeddings",
+            return_value={"status": "skipped", "reason": "already_completed"},
+        )
+        self.page_embed = page_patch.start()
+        self.addCleanup(page_patch.stop)
 
     def test_saved_original_is_not_downloaded_again(self):
         with patch(
@@ -77,6 +84,67 @@ class ResumeTests(unittest.TestCase):
         ocr.assert_not_called()
         model.assert_not_called()
         embed.assert_called_once_with(self.db, self.version.id)
+
+    def test_existing_document_vector_still_checks_page_vectors(self):
+        self.run_extraction(True)
+        self.page_embed.assert_called_once_with(self.db, self.version.id)
+
+    def test_page_vectors_are_committed_before_document_vector(self):
+        self.page_embed.return_value = {"status": "completed", "pages": 2}
+        self.run_extraction(False)
+        self.assertEqual(self.db.commit.call_count, 2)
+
+    def test_page_failure_is_recorded_without_losing_completed_ocr(self):
+        self.page_embed.side_effect = RuntimeError("page embedding offline")
+        self.db.scalar.return_value = self.version
+        with patch("app.services.notice_collection.storage_path") as path, patch(
+            "app.services.notice_collection.process_uploaded_version"
+        ) as ocr, patch(
+            "app.services.notice_collection.process_summary_embedding"
+        ) as document_embed, self.assertLogs(
+            'app.services.notice_collection', level='ERROR'
+        ):
+            path.return_value.is_file.return_value = True
+            with self.assertRaisesRegex(RuntimeError, 'page embedding offline'):
+                extract_notice_document(self.db, self.doc)
+        ocr.assert_not_called()
+        document_embed.assert_not_called()
+        self.assertEqual(self.version.artifacts['ocr_processing'], 'completed')
+        marker = self.version.artifacts['page_summary_embedding']
+        self.assertEqual(marker['status'], 'failed')
+        self.assertIn('page embedding offline', marker['error'])
+        self.db.rollback.assert_called_once()
+        self.db.commit.assert_called_once()
+
+    def test_successful_ocr_is_committed_before_page_failure(self):
+        self.version.extraction_status = 'pending'
+        self.version.artifacts = {}
+        self.page_embed.side_effect = RuntimeError('page failure')
+        self.db.scalar.return_value = self.version
+
+        def finish_ocr(*args, **kwargs):
+            self.version.extraction_status = 'completed'
+            self.version.artifacts = {'ocr_processing': 'completed'}
+
+        with patch('app.services.notice_collection.storage_path') as path, patch(
+            'app.services.notice_collection.process_uploaded_version', side_effect=finish_ocr
+        ), self.assertLogs('app.services.notice_collection', level='ERROR'):
+            path.return_value.is_file.return_value = True
+            with self.assertRaisesRegex(RuntimeError, 'page failure'):
+                extract_notice_document(self.db, self.doc)
+        self.assertEqual(self.version.extraction_status, 'completed')
+        self.assertEqual(self.version.artifacts['ocr_processing'], 'completed')
+        self.assertEqual(self.db.commit.call_count, 2)
+
+    def test_completed_zip_backfills_pages_without_unpacking(self):
+        self.doc.name = 'files.zip'
+        self.db.scalars.return_value.all.return_value = [NS(name='inside.pdf')]
+        with patch('app.services.notice_collection.notice_document_completed', return_value=True), patch(
+            'app.services.notice_collection.current_notice_version', return_value=self.version
+        ), patch('app.services.notice_collection.extract_zip_children') as unpack:
+            extract_notice_document(self.db, self.doc)
+        unpack.assert_not_called()
+        self.page_embed.assert_called_once_with(self.db, self.version.id)
 
     def test_successful_ocr_is_committed_before_embedding_failure(self):
         self.version.extraction_status = "pending"
