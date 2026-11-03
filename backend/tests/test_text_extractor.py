@@ -9,6 +9,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from docx import Document as DocxDocument
 from openpyxl import Workbook
 from PIL import Image
+from pptx import Presentation
+from pptx.util import Inches
 from pypdf import PdfWriter
 from pypdf.generic import (
     DecodedStreamObject,
@@ -36,6 +38,44 @@ class TextExtractorTests(unittest.TestCase):
 
         self.assertEqual(texts, ["테스트", "문장"])
         self.assertEqual(confidences, [0.91, 0.88])
+
+    def test_extracts_text_table_and_image_from_pptx(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pptx_path = Path(directory) / "deck.pptx"
+            presentation = Presentation()
+            slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+            textbox = slide.shapes.add_textbox(Inches(1), Inches(1), Inches(3), Inches(1))
+            textbox.text_frame.text = "Slide Title"
+
+            table = slide.shapes.add_table(2, 2, Inches(1), Inches(2), Inches(3), Inches(1)).table
+            table.cell(0, 0).text = "A1"
+            table.cell(0, 1).text = "B1"
+            table.cell(1, 0).text = "A2"
+            table.cell(1, 1).text = "B2"
+
+            image_buffer = BytesIO()
+            Image.new("RGB", (10, 10), color="blue").save(image_buffer, format="PNG")
+            image_buffer.seek(0)
+            slide.shapes.add_picture(image_buffer, Inches(5), Inches(1), Inches(2), Inches(2))
+
+            presentation.save(str(pptx_path))
+
+            blocks = extract_document_content(pptx_path)
+
+        text_blocks = [block for block in blocks if isinstance(block, TextBlock)]
+        table_blocks = [block for block in blocks if isinstance(block, TableBlock)]
+        image_blocks = [block for block in blocks if isinstance(block, ImageBlock)]
+
+        self.assertTrue(any(block.text == "Slide Title" for block in text_blocks))
+        self.assertTrue(
+            any(
+                block.rows
+                and block.rows[0][0] == "A1"
+                and block.rows[1][1] == "B2"
+                for block in table_blocks
+            )
+        )
+        self.assertTrue(image_blocks)
 
     @patch("app.services.preparations.save_document_blocks")
     @patch(
