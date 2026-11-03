@@ -795,7 +795,9 @@ def collect_notices(
         )
         connection.commit()
         if not acquired:
-            _log_event(logging.INFO, "notice_collection_skipped", reason="already_running")
+            _log_event(
+                logging.INFO, "notice_collection_skipped", reason="already_running"
+            )
             return {"status": "skipped", "reason": "already_running"}
         try:
             with Session(bind=connection, expire_on_commit=False) as db:
