@@ -33,6 +33,7 @@ from app.models import Document, DocumentBlock, DocumentVersion
 from app.models.document_page_embeddings import document_page_embeddings as vectors
 from app.services.llm.loader import get_llm
 from app.services.summary_embedding import embed_summary
+from app.services.document_page_diff import match_pages, pipeline_signature, reuse_source_version
 
 log = logging.getLogger(__name__)
 
@@ -113,7 +114,9 @@ def ensure_version_page_embeddings(db, version_id):
         page.page_number: hashlib.sha256(page.text.encode("utf-8")).hexdigest()
         for page in pages
     }
-    if len(saved) == len(expected) and all(
+    version = db.get(DocumentVersion, version_id)
+    marker = (getattr(version, "artifacts", None) or {}).get("page_summary_embedding", {})
+    if marker.get("pipeline_signature") == pipeline_signature() and len(saved) == len(expected) and all(
         row["page_number"] in expected
         and row["content_hash"] == expected[row["page_number"]]
         and row["summary_model"] == summary_model
@@ -121,10 +124,10 @@ def ensure_version_page_embeddings(db, version_id):
         for row in saved
     ):
         return {"status": "skipped", "reason": "already_completed", "pages": len(pages)}
-    return process_version_pages(db, version_id)
+    return process_version_pages(db, version_id, reuse_existing=True)
 
 
-def process_version_pages(db, version_id, *, llm_factory=get_llm, embed=embed_summary):
+def process_version_pages(db, version_id, *, llm_factory=get_llm, embed=embed_summary, reuse_existing=False):
     """Summarize and embed every nonempty page; do not commit the caller's DB."""
     version_id = UUID(str(version_id))
     version = db.get(DocumentVersion, version_id)
@@ -141,10 +144,27 @@ def process_version_pages(db, version_id, *, llm_factory=get_llm, embed=embed_su
 
     # Finish and unload the summary model before loading the embedding model.
     # No vectors are written if any page summary/embedding fails.
+    reused, pending = {}, pages
+    signature = pipeline_signature()
+    if reuse_existing:
+        saved = db.execute(select(vectors).where(vectors.c.version_id == version_id)).mappings().all()
+        marker = (version.artifacts or {}).get("page_summary_embedding", {})
+        if not saved:
+            previous = reuse_source_version(db, version)
+            if previous is not None:
+                saved = db.execute(select(vectors).where(
+                    vectors.c.version_id == previous.id
+                )).mappings().all()
+                marker = (previous.artifacts or {}).get("page_summary_embedding", {})
+        if marker.get("pipeline_signature") == signature:
+            reused, pending = match_pages(
+                pages, saved, os.getenv("LLM_MODEL_NAME", "qwen3:1.7b"),
+                os.getenv("SUMMARY_EMBEDDING_MODEL", "bge-m3:latest"),
+            )
     summaries = []
-    llm = llm_factory()
+    llm = llm_factory() if pending else None
     try:
-        for page in pages:
+        for page in pending:
             log.info("페이지 요약 시작 | version=%s | page=%s", version_id, page.page_number)
             started = time.perf_counter()
             summary = llm.summarize(page.text)
@@ -153,14 +173,26 @@ def process_version_pages(db, version_id, *, llm_factory=get_llm, embed=embed_su
             summaries.append((page, summary.strip(), time.perf_counter() - started))
     except BaseException:
         try:
-            llm.unload()
+            if llm is not None:
+                llm.unload()
         except Exception:
             log.exception("요약 실패 후 모델 해제 실패")
         raise
     else:
-        llm.unload()
+        if llm is not None:
+            llm.unload()
 
-    values = []
+    values = [
+        dict(
+            version_id=version_id, page_number=number,
+            **{name: row[name] for name in (
+                "page_text", "content_hash", "summary", "summary_model",
+                "embedding_model", "dimensions", "summary_seconds", "embedding_seconds",
+            )},
+            embedding=list(row["embedding"]),
+        )
+        for number, row in reused.items()
+    ]
     for page, summary, summary_seconds in summaries:
         log.info("페이지 임베딩 시작 | version=%s | page=%s", version_id, page.page_number)
         started = time.perf_counter()
@@ -205,8 +237,11 @@ def process_version_pages(db, version_id, *, llm_factory=get_llm, embed=embed_su
             "page_summary_embedding": {
                 "status": "completed",
                 "page_numbers": [page.page_number for page in pages],
-                "summary_model": llm.model,
+                "summary_model": values[0]["summary_model"],
                 "embedding_models": sorted({row["embedding_model"] for row in values}),
+                "pipeline_signature": signature,
+                "reused_pages": len(reused),
+                "computed_pages": len(pending),
             },
         }
         db.flush()
@@ -216,6 +251,8 @@ def process_version_pages(db, version_id, *, llm_factory=get_llm, embed=embed_su
         "pages": len(pages),
         "page_numbers": [page.page_number for page in pages],
         "blocks": sum(page.block_count for page in pages),
+        "reused_pages": len(reused),
+        "computed_pages": len(pending),
     }
 
 
