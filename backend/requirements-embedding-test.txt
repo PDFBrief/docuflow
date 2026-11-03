@@ -1,2 +1,0 @@
-# Optional dependencies for scripts/test_announcement_embeddings.py only.
-sentence-transformers>=5.0,<6
