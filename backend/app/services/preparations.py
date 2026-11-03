@@ -26,6 +26,7 @@ from app.schemas.workspace import SavedPreparation, StoredDocument
 from app.services.notices import normalize_notice
 from app.services.notice_store import storage_root, storage_path
 from app.services.paddle_ocr_service import PaddleOCRService
+from app.services.document_page_diff import reuse_source_version
 from app.services.text_extractor import (
     ImageBlock,
     TableBlock,
@@ -527,6 +528,19 @@ def save_document_blocks(
         if ocr_service is not None
         else (PaddleOCRService(language=ocr_language) if run_ocr else None)
     )
+    # Keep OCR text for identical image bytes, even when the page moved.
+    ocr_cache = {}
+    signature = service.cache_signature() if service is not None else None
+    reuse_ids = [version_id]
+    previous_version = reuse_source_version(db, version)
+    if previous_version is not None:
+        reuse_ids.append(previous_version.id)
+    for previous in db.scalars(
+        select(DocumentBlock).where(DocumentBlock.version_id.in_(reuse_ids))
+    ).all():
+        locator = previous.source_locator or {}
+        if previous.extraction_method == "ocr" and locator.get("ocr_signature") == signature:
+            ocr_cache[locator.get("image_sha256")] = (previous.content, previous.confidence)
     db.execute(delete(ChunkBlock).where(ChunkBlock.version_id == version_id))
     db.execute(delete(Chunk).where(Chunk.version_id == version_id))
     db.execute(delete(DocumentBlock).where(DocumentBlock.version_id == version_id))
@@ -534,6 +548,8 @@ def save_document_blocks(
 
     rows: list[DocumentBlock] = []
     for block_index, block in enumerate(blocks):
+        locator = _block_source_locator(block)
+        confidence = None
         if isinstance(block, TextBlock):
             content = block.text.strip()
             extraction_method = "direct"
@@ -548,7 +564,16 @@ def save_document_blocks(
             extraction_method = "ocr" if service is not None else "direct"
             if service is not None:
                 try:
-                    content = service.ocr_file(block.image_path).text.strip()
+                    with Path(block.image_path).open("rb") as image_file:
+                        image_hash = hashlib.file_digest(image_file, "sha256").hexdigest()
+                    cached = ocr_cache.get(image_hash)
+                    if cached is not None:
+                        content, confidence = cached
+                    else:
+                        result = service.ocr_file(block.image_path)
+                        content, confidence = result.text.strip(), result.confidence
+                        ocr_cache[image_hash] = (content, confidence)
+                    locator.update(image_sha256=image_hash, ocr_signature=signature)
                 except Exception as error:
                     if strict_ocr:
                         raise RuntimeError(
@@ -570,11 +595,11 @@ def save_document_blocks(
                 if getattr(block, "page_index", None) is not None
                 else None
             ),
-            source_locator=_block_source_locator(block),
+            source_locator=locator,
             content=content,
             table_data=table_data,
             extraction_method=extraction_method,
-            confidence=None,
+            confidence=confidence,
         )
         rows.append(row)
         db.add(row)
