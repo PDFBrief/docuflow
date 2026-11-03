@@ -77,6 +77,23 @@ class TextExtractorTests(unittest.TestCase):
         )
         self.assertTrue(image_blocks)
 
+    def test_excel_blocks_use_sheet_number_as_page_index(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workbook_path = Path(directory) / "sheeted.xlsx"
+            workbook = Workbook()
+            first = workbook.active
+            first.title = "First"
+            first["A1"] = "alpha"
+            second = workbook.create_sheet("Second")
+            second["A1"] = "beta"
+            workbook.save(workbook_path)
+
+            blocks = extract_document_content(workbook_path)
+
+        self.assertTrue(blocks)
+        self.assertTrue(all(block.page_index == 0 for block in blocks if isinstance(block, TableBlock) and block.table_index == 0))
+        self.assertTrue(all(block.page_index == 1 for block in blocks if isinstance(block, TableBlock) and block.table_index == 1))
+
     @patch("app.services.preparations.save_document_blocks")
     @patch(
         "app.services.preparations.resolve_source_path", return_value=Path("dummy.pdf")

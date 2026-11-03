@@ -462,15 +462,21 @@ def _block_type_for(block) -> str:
 
 
 def _block_source_locator(block) -> dict:
+    page_number = None
+    if getattr(block, "page_index", None) is not None:
+        page_number = block.page_index + 1
+    elif getattr(block, "section_index", None) is not None:
+        page_number = block.section_index + 1
+    elif getattr(block, "paragraph_index", None) is not None:
+        page_number = block.paragraph_index + 1
+
     if isinstance(block, TextBlock):
         return {
             "section_index": block.section_index,
             "paragraph_index": block.paragraph_index,
             "paragraph_path": block.paragraph_path,
             "bbox": list(block.bbox) if block.bbox else None,
-            "page_number": (
-                block.page_index + 1 if block.page_index is not None else None
-            ),
+            "page_number": page_number,
         }
     if isinstance(block, TableBlock):
         return {
@@ -479,9 +485,7 @@ def _block_source_locator(block) -> dict:
             "paragraph_index": block.paragraph_index,
             "paragraph_path": block.paragraph_path,
             "bbox": list(block.bbox) if block.bbox else None,
-            "page_number": (
-                block.page_index + 1 if block.page_index is not None else None
-            ),
+            "page_number": page_number,
         }
     if isinstance(block, ImageBlock):
         return {
@@ -490,9 +494,7 @@ def _block_source_locator(block) -> dict:
             "asset_path": block.asset_path,
             "image_path": str(block.image_path),
             "bbox": list(block.bbox) if block.bbox else None,
-            "page_number": (
-                block.page_index + 1 if block.page_index is not None else None
-            ),
+            "page_number": page_number,
         }
     return {}
 
@@ -561,15 +563,22 @@ def save_document_blocks(
             extraction_method = "direct"
             table_data = None
 
+        page_number = None
+        if getattr(block, "page_index", None) is not None:
+            page_number = block.page_index + 1
+        elif getattr(block, "section_index", None) is not None:
+            page_number = block.section_index + 1
+        elif (
+            isinstance(block, (TextBlock, TableBlock))
+            and getattr(block, "paragraph_index", None) is not None
+        ):
+            page_number = block.paragraph_index + 1
+
         row = DocumentBlock(
             version_id=version_id,
             block_index=block_index,
             block_type=_block_type_for(block),
-            page_number=(
-                (block.page_index + 1)
-                if getattr(block, "page_index", None) is not None
-                else None
-            ),
+            page_number=page_number,
             source_locator=_block_source_locator(block),
             content=content,
             table_data=table_data,

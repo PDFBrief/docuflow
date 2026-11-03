@@ -31,6 +31,7 @@ from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 from app.services.notice_store import storage_root
 
+
 @dataclass(frozen=True)
 class TextBlock:
     section_index: int | None
@@ -229,7 +230,8 @@ def _extract_pdf(source: Path) -> list[DocumentBlock]:
                     center_x = (float(word["x0"]) + float(word["x1"])) / 2
                     center_y = (float(word["top"]) + float(word["bottom"])) / 2
                     if any(
-                        _contains_point(bbox, center_x, center_y) for bbox in table_regions
+                        _contains_point(bbox, center_x, center_y)
+                        for bbox in table_regions
                     ):
                         continue
                     word_top = float(word["top"])
@@ -359,6 +361,7 @@ def _extract_docx(path: Path) -> list[DocumentBlock]:
                 asset_path=image_name,
                 image_path=image_path,
                 mime_type=mime_type,
+                page_index=0,
             )
         )
         image_index += 1
@@ -373,6 +376,7 @@ def _extract_docx(path: Path) -> list[DocumentBlock]:
                     paragraph_path=f"docx/paragraph/{paragraph_index + 1}",
                     order=len(blocks),
                     text=text,
+                    page_index=0,
                 )
             )
         for inline in paragraph._p.iter():
@@ -406,6 +410,7 @@ def _extract_docx(path: Path) -> list[DocumentBlock]:
                 section_index=None,
                 paragraph_index=table_index,
                 paragraph_path=f"docx/table/{table_index + 1}",
+                page_index=0,
             )
         )
 
@@ -434,6 +439,7 @@ def _extract_xlsx(path: Path) -> list[DocumentBlock]:
                     section_index=None,
                     paragraph_index=sheet_index,
                     paragraph_path=f"xlsx/sheet/{sheet.title}",
+                    page_index=sheet_index,
                 )
             )
     workbook.close()
@@ -464,6 +470,7 @@ def _extract_xls(path: Path) -> list[DocumentBlock]:
                     section_index=None,
                     paragraph_index=sheet_index,
                     paragraph_path=f"xls/sheet/{sheet_name}",
+                    page_index=sheet_index,
                 )
             )
     return blocks
@@ -761,6 +768,7 @@ def extract_document_content(source: str | Path) -> list[DocumentBlock]:
                     paragraph_path=paragraph_path,
                     order=previous.order,
                     text=previous.text + text,
+                    page_index=section_index,
                 )
                 return
             blocks.append(
@@ -770,6 +778,7 @@ def extract_document_content(source: str | Path) -> list[DocumentBlock]:
                     paragraph_path=paragraph_path,
                     order=len(blocks),
                     text=text,
+                    page_index=section_index,
                 )
             )
 
@@ -825,6 +834,7 @@ def extract_document_content(source: str | Path) -> list[DocumentBlock]:
                     asset_path=asset_path,
                     image_path=image_path,
                     mime_type=mime_type,
+                    page_index=section_index,
                 )
             )
             image_index += 1
@@ -876,6 +886,7 @@ def extract_document_content(source: str | Path) -> list[DocumentBlock]:
                     section_index=section_index,
                     paragraph_index=paragraph_index,
                     paragraph_path=paragraph_path,
+                    page_index=section_index,
                 )
             )
             table_index += 1
