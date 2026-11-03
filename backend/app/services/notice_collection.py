@@ -42,6 +42,13 @@ class DownloadError(Exception):
     pass
 
 
+def _failure_reason(error):
+    message = str(error).strip()
+    if not message:
+        return type(error).__name__
+    return f"{type(error).__name__}: {message[:200]}"
+
+
 def due_date(now=None):
     local = (now or datetime.now(timezone.utc)).astimezone(KST)
     return (
@@ -473,6 +480,12 @@ def extract_zip_children(
     _seen: set[str] | None = None,
 ):
     """Unpack a ZIP attachment and process nested supported child documents beneath the original zip."""
+    log.info(
+        "zip_process_start document_id=%s name=%s depth=%s",
+        document.id,
+        document.name,
+        _depth,
+    )
     if _depth > 16:
         raise DownloadError("ZIP 중첩 깊이를 초과했습니다.")
     version = db.scalar(
@@ -546,66 +559,122 @@ def extract_zip_children(
     version.artifacts = {**(version.artifacts or {}), "archive_processing": "completed"}
     document.download_error = None
     db.flush()
+    log.info(
+        "zip_process_done document_id=%s name=%s children=%s depth=%s",
+        document.id,
+        document.name,
+        len(children),
+        _depth,
+    )
     return children
 
 
 def extract_notice_document(db, document, *, run_ocr: bool = True):
     """Extract content, blocks and chunks for one downloaded notice attachment."""
-    if document.name.lower().endswith(".zip"):
-        if not notice_document_completed(db, document):
-            extract_zip_children(db, document, run_ocr=run_ocr)
-            db.commit()
-        return True
-
-    version = db.scalar(
-        select(DocumentVersion).where(
-            DocumentVersion.document_id == document.id,
-            DocumentVersion.is_current.is_(True),
-        )
+    log.info(
+        "document_extract_start announcement_id=%s document_id=%s name=%s run_ocr=%s",
+        document.announcement_id,
+        document.id,
+        document.name,
+        run_ocr,
     )
-    if version is None:
-        raise DownloadError("첨부파일 문서 버전이 없습니다.")
-    resolved_path = storage_path(version.storage_key)
-    if not resolved_path.is_file():
-        raise DownloadError("첨부파일 원본이 없습니다.")
-
-    artifacts = version.artifacts or {}
-    if (
-        version.extraction_status != "completed"
-        or artifacts.get("ocr_processing") != "completed"
-    ):
-        with db.begin_nested():
-            process_uploaded_version(
-                db,
-                version.id,
-                resolved_path,
-                run_ocr=run_ocr,
-                strict_ocr=True,
-                ocr_service=PaddleOCRService(language="korean") if run_ocr else None,
-            )
-            version.artifacts = {
-                **(version.artifacts or {}),
-                "summary_embedding": {"status": "pending"},
-            }
-            db.flush()
-        # Preserve successful OCR even if the subsequent LLM/vector step fails.
-        db.commit()
-    if not summary_embedding_completed(db, version):
-        with db.begin_nested():
-            result = process_summary_embedding(db, version.id)
-            if result.get("status") != "completed":
-                raise DownloadError(
-                    "첨부파일에서 임베딩할 텍스트를 추출하지 못했습니다."
+    try:
+        if document.name.lower().endswith(".zip"):
+            if not notice_document_completed(db, document):
+                extract_zip_children(db, document, run_ocr=run_ocr)
+                db.commit()
+            else:
+                log.info(
+                    "document_extract_skipped announcement_id=%s document_id=%s name=%s reason=already_completed",
+                    document.announcement_id,
+                    document.id,
+                    document.name,
                 )
-        db.commit()
-    return True
+            log.info(
+                "document_extract_done announcement_id=%s document_id=%s name=%s status=success",
+                document.announcement_id,
+                document.id,
+                document.name,
+            )
+            return True
+
+        version = db.scalar(
+            select(DocumentVersion).where(
+                DocumentVersion.document_id == document.id,
+                DocumentVersion.is_current.is_(True),
+            )
+        )
+        if version is None:
+            raise DownloadError("첨부파일 문서 버전이 없습니다.")
+        resolved_path = storage_path(version.storage_key)
+        if not resolved_path.is_file():
+            raise DownloadError("첨부파일 원본이 없습니다.")
+
+        artifacts = version.artifacts or {}
+        if (
+            version.extraction_status != "completed"
+            or artifacts.get("ocr_processing") != "completed"
+        ):
+            with db.begin_nested():
+                process_uploaded_version(
+                    db,
+                    version.id,
+                    resolved_path,
+                    run_ocr=run_ocr,
+                    strict_ocr=True,
+                    ocr_service=(
+                        PaddleOCRService(language="korean") if run_ocr else None
+                    ),
+                )
+                version.artifacts = {
+                    **(version.artifacts or {}),
+                    "summary_embedding": {"status": "pending"},
+                }
+                db.flush()
+            db.commit()
+        if not summary_embedding_completed(db, version):
+            with db.begin_nested():
+                result = process_summary_embedding(db, version.id)
+                if result.get("status") != "completed":
+                    raise DownloadError(
+                        "첨부파일에서 임베딩할 텍스트를 추출하지 못했습니다."
+                    )
+            db.commit()
+        log.info(
+            "document_extract_done announcement_id=%s document_id=%s name=%s status=success",
+            document.announcement_id,
+            document.id,
+            document.name,
+        )
+        return True
+    except Exception as error:
+        log.warning(
+            "document_extract_failed announcement_id=%s document_id=%s name=%s reason=%s",
+            document.announcement_id,
+            document.id,
+            document.name,
+            _failure_reason(error),
+        )
+        raise
 
 
 def process_notice_attachment(db, client, doc, state, stop):
     """Reuse saved originals and commit each completed processing stage."""
+    log.info(
+        "notice_file_start announcement_id=%s document_id=%s name=%s stage=all",
+        doc.announcement_id,
+        doc.id,
+        doc.name,
+    )
     try:
         version = current_notice_version(db, doc)
         if not stored_original_exists(version):
+            log.info(
+                "notice_file_start announcement_id=%s document_id=%s name=%s stage=download",
+                doc.announcement_id,
+                doc.id,
+                doc.name,
+            )
             downloaded = download_original(
                 client, doc.source_url, stop, filename=doc.name
             )
@@ -615,7 +684,27 @@ def process_notice_attachment(db, client, doc, state, stop):
             db.commit()
         else:
             doc.download_status = "completed"
+            log.info(
+                "notice_file_skipped announcement_id=%s document_id=%s name=%s reason=already_downloaded",
+                doc.announcement_id,
+                doc.id,
+                doc.name,
+            )
+        log.info(
+            "notice_file_done announcement_id=%s document_id=%s name=%s stage=download status=success",
+            doc.announcement_id,
+            doc.id,
+            doc.name,
+        )
     except Exception as error:
+        reason = _failure_reason(error)
+        log.warning(
+            "notice_file_failed announcement_id=%s document_id=%s name=%s stage=download reason=%s",
+            doc.announcement_id,
+            doc.id,
+            doc.name,
+            reason,
+        )
         db.rollback()
         doc.download_status = "failed"
         doc.download_error = "첨부파일 다운로드/저장 실패: " + type(error).__name__
@@ -627,8 +716,21 @@ def process_notice_attachment(db, client, doc, state, stop):
             raise DownloadError("첨부파일 처리 결과가 없습니다.")
         doc.download_error = None
         db.commit()
+        log.info(
+            "notice_file_done announcement_id=%s document_id=%s name=%s stage=extract_ocr status=success",
+            doc.announcement_id,
+            doc.id,
+            doc.name,
+        )
     except Exception as error:
-        # Roll back an uncommitted ZIP entry as well; prior completed stages remain.
+        reason = _failure_reason(error)
+        log.warning(
+            "notice_file_failed announcement_id=%s document_id=%s name=%s stage=extract_ocr reason=%s",
+            doc.announcement_id,
+            doc.id,
+            doc.name,
+            reason,
+        )
         db.rollback()
         doc.download_error = "첨부파일 OCR/임베딩 실패: " + type(error).__name__
         db.commit()
@@ -658,6 +760,7 @@ def collect_notices(
         )
         connection.commit()
         if not acquired:
+            log.info("notice_collection_skipped reason=already_running")
             return {"status": "skipped", "reason": "already_running"}
         try:
             with Session(bind=connection, expire_on_commit=False) as db:
@@ -672,6 +775,11 @@ def collect_notices(
                     and state.last_scheduled_date
                     and state.last_scheduled_date >= slot
                 ):
+                    log.info(
+                        "notice_collection_skipped reason=already_collected last_scheduled_date=%s slot=%s",
+                        state.last_scheduled_date,
+                        slot,
+                    )
                     return {"status": "skipped", "reason": "already_collected"}
                 state.status, state.started_at, state.finished_at = (
                     "running",
@@ -683,6 +791,12 @@ def collect_notices(
                 db.commit()
                 failures = {}
                 pending_notices = set()
+                log.info(
+                    "notice_collection_start scheduled=%s limit=%s download_files=%s",
+                    scheduled,
+                    limit,
+                    download_files,
+                )
                 try:
                     snapshot = asyncio.run(
                         fetch_notice_snapshot(force=True, limit=limit)
@@ -697,6 +811,7 @@ def collect_notices(
                     now = datetime.now(timezone.utc)
                     documents = {}
                     for notice_id, raw in raw_notices.items():
+                        log.info("notice_start notice_id=%s", notice_id)
                         if stop.is_set():
                             raise DownloadError("서버 종료로 수집을 중단했습니다.")
                         try:
@@ -708,6 +823,11 @@ def collect_notices(
                                     not f.downloadUrl for f in declared
                                 )
                             if not declared or any(not f.downloadUrl for f in declared):
+                                log.warning(
+                                    "notice_skipped notice_id=%s reason=no_downloadable_files declared=%s",
+                                    notice_id,
+                                    len(declared) if declared else 0,
+                                )
                                 failures.setdefault(notice_id, []).append(
                                     "처리 가능한 첨부파일 또는 다운로드 URL 없음"
                                 )
@@ -751,6 +871,14 @@ def collect_notices(
                         state.last_scheduled_date = slot
                     state.finished_at = datetime.now(timezone.utc)
                     db.commit()
+                    log.info(
+                        "notice_collection_end status=%s notices=%s downloaded=%s failed=%s failed_notices=%s",
+                        state.status,
+                        state.notice_count,
+                        state.downloaded_count,
+                        state.failed_count,
+                        len(failures),
+                    )
                     return dict(
                         status=state.status,
                         notices=state.notice_count,
