@@ -7,6 +7,7 @@ from importlib.metadata import version, PackageNotFoundError
 import hashlib
 import json
 
+from app.core.config import is_vultr_gpu
 from app.services.text_extractor import ImageBlock, TableBlock, TextBlock
 
 try:
@@ -56,6 +57,9 @@ class PaddleOCRService:
         kwargs: dict[str, Any] = {
             "lang": self.language,
         }
+        if is_vultr_gpu():
+            # Do not silently retry with automatic device selection in GPU mode.
+            return PaddleOCR(**kwargs, device="gpu:0")
         if self.use_gpu is not None:
             kwargs["use_gpu"] = self.use_gpu
         try:
