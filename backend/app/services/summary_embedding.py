@@ -2,10 +2,7 @@ import os
 
 import httpx
 from dotenv import load_dotenv
-
 from app.core.config import BACKEND_ROOT
-from app.services.embedding_validation import validate_embedding
-
 
 def embed_summary(summary: str) -> dict:
     if not summary.strip():
@@ -37,17 +34,4 @@ def embed_summary(summary: str) -> dict:
         or len(vectors) != 1
         or not isinstance(vectors[0], list)
     ):
-        raise RuntimeError('Invalid embedding vector returned by Ollama.')
-
-    result = {
-        'model': data.get(
-            'model', os.getenv('SUMMARY_EMBEDDING_MODEL', 'bge-m3:latest')
-        ),
-        'dimensions': len(vectors[0]),
-        'embedding': vectors[0],
-    }
-    try:
-        validate_embedding(result)
-    except ValueError as error:
-        raise RuntimeError('Invalid embedding vector returned by Ollama.') from error
-    return result
+        raise RuntimeError('Invalid embedding vector returned by Ollama.') 
