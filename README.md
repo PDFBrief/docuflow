@@ -1,5 +1,11 @@
 # AutoDocument
 
+## Vultr GPU 서버에 Docker로 배포
+
+Dockerfile·Compose·Caddy 설정과 SSH 터널 확인, GPU 모델 준비, 도메인 공개 절차는
+[Docker 배포 안내](docs/docker-deployment.md)를 참고하세요. 서버는 루트 `.env`를 사용하며,
+기존 로컬 실행의 `backend/.env`와 `requirements.txt`는 유지합니다.
+
 React + TypeScript + Tailwind CSS 프론트엔드와 FastAPI 백엔드 기본 프로젝트입니다.
 
 ## 실행

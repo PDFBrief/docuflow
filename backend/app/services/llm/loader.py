@@ -2,7 +2,7 @@ import os
 from dataclasses import dataclass
 import httpx
 from dotenv import load_dotenv
-from app.core.config import BACKEND_ROOT
+from app.core.config import BACKEND_ROOT, ollama_gpu_layers
 
 SYSTEM_PROMPT = (
     "당신은 한국어 문서 요약 도우미입니다. 제공된 문서에 있는 사실만 사용하여 한국어로 요약하세요. "
@@ -70,7 +70,7 @@ def get_llm():
         os.getenv("LLM_MODEL_NAME", "qwen3:1.7b"),
         os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/"),
         int(os.getenv("LLM_CONTEXT_SIZE", "2048")),
-        int(os.getenv("LLM_GPU_LAYERS", "0")),
+        ollama_gpu_layers("LLM_GPU_LAYERS"),
         os.getenv("LLM_KEEP_ALIVE", "5m"),
         float(os.getenv("LLM_TIMEOUT_SECONDS", "180")),
     )

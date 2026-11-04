@@ -1,0 +1,121 @@
+name: docuflow
+
+x-common: &common
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+
+x-backend: &backend
+  <<: *common
+  image: docuflow-backend:local
+  build: ./backend
+  init: true
+  env_file: .env
+  environment:
+    MODEL_RUNTIME: vultr-gpu
+    DATABASE_URL: postgresql+psycopg://docuflow:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/docuflow
+    OLLAMA_BASE_URL: http://ollama:11434
+    DOCUMENT_STORAGE_PATH: /app/storage
+    HF_HOME: /home/app/.cache/huggingface
+  volumes:
+    - documents:/app/storage
+    - model_cache:/home/app/.cache
+    - paddle_cache:/home/app/.paddlex
+    - paddleocr_cache:/home/app/.paddleocr
+  shm_size: 1gb
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: 1
+            capabilities: [gpu]
+
+services:
+  db:
+    <<: *common
+    image: pgvector/pgvector:0.8.7-pg18-trixie
+    environment:
+      POSTGRES_DB: docuflow
+      POSTGRES_USER: docuflow
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      # PostgreSQL 18 images store versioned data below /var/lib/postgresql.
+      - database:/var/lib/postgresql
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U docuflow -d docuflow']
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  ollama:
+    <<: *common
+    image: ollama/ollama:latest
+    environment:
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+    volumes:
+      - ollama_models:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: [CMD, ollama, list]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  migrate:
+    <<: *backend
+    command: [python, scripts/init_db.py, --with-vectors]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  backend:
+    <<: *backend
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      ollama:
+        condition: service_healthy
+    stop_grace_period: 60s
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5)"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  web:
+    <<: *common
+    build: ./frontend
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    ports:
+      - "${WEB_BIND:-127.0.0.1}:${WEB_HTTP_PORT:-8080}:80"
+      - "${WEB_BIND:-127.0.0.1}:${WEB_HTTPS_PORT:-8443}:443"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  database:
+  documents:
+  model_cache:
+  paddle_cache:
+  paddleocr_cache:
+  ollama_models:
+  caddy_data:
+  caddy_config:

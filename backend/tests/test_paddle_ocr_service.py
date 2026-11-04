@@ -1,4 +1,5 @@
 import tempfile
+import os
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -14,6 +15,29 @@ from app.services.text_extractor import ImageBlock, TableBlock, TextBlock
 
 
 class PaddleOCRServiceTests(unittest.TestCase):
+    def test_vultr_explicitly_selects_gpu(self):
+        with patch.dict(os.environ, {"MODEL_RUNTIME": "vultr-gpu"}), patch(
+            "app.services.paddle_ocr_service.PaddleOCR"
+        ) as factory:
+            PaddleOCRService(language="korean")._create_engine()
+        factory.assert_called_once_with(lang="korean", device="gpu:0")
+
+    def test_local_preserves_explicit_gpu_selection(self):
+        with patch.dict(os.environ, {"MODEL_RUNTIME": ""}), patch(
+            "app.services.paddle_ocr_service.PaddleOCR"
+        ) as factory:
+            PaddleOCRService(use_gpu=True)._create_engine()
+        factory.assert_called_once_with(lang="korean", use_gpu=True)
+
+    def test_vultr_does_not_retry_without_gpu_on_device_error(self):
+        with patch.dict(os.environ, {"MODEL_RUNTIME": "vultr-gpu"}), patch(
+            "app.services.paddle_ocr_service.PaddleOCR",
+            side_effect=TypeError("device unavailable"),
+        ) as factory:
+            with self.assertRaises(TypeError):
+                PaddleOCRService()._create_engine()
+        self.assertEqual(factory.call_count, 1)
+
     def test_ocr_file_parses_paddleocr_text(self):
         mock_engine = MagicMock()
         mock_engine.ocr.return_value = [
