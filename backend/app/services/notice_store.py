@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from app.core.config import BACKEND_ROOT
 from app.database import get_session_factory
 from app.models import Announcement, Document, DocumentVersion, NoticeSyncState
+from app.services.notice_file_identity import attachment_identity
 
 
 def storage_root() -> Path:
@@ -68,12 +69,12 @@ def completed_notice_ids(
     completed = set()
     for announcement in announcements:
         declared = normalize_notice(announcement.raw_payload).files
-        expected = {f.downloadUrl for f in declared if f.downloadUrl}
+        expected = {attachment_identity(f.downloadUrl) for f in declared if f.downloadUrl}
         actual = roots.get(announcement.id, [])
         # Missing URLs and empty/unsupported attachments cannot silently pass.
         if not declared or any(not f.downloadUrl for f in declared):
             continue
-        if expected == {d.source_url for d, _ in actual} and all(
+        if expected == {attachment_identity(d.source_url) for d, _ in actual} and all(
             ready(d, v, set()) for d, v in actual
         ):
             completed.add(announcement.id)

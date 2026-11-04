@@ -30,6 +30,7 @@ from app.services.notices import (
     safe_url,
 )
 from app.services.notice_store import storage_path, storage_root
+from app.services.notice_file_identity import attachment_identity
 from app.services.paddle_ocr_service import shared_ocr_service
 from app.services.document_summary_embedding import (
     process_version as process_summary_embedding,
@@ -268,18 +269,24 @@ def upsert_notice(db, raw, fetched_at):
         register_model(db)
         enqueue_announcement(db, values)
     docs = []
-    active_urls = []
+    existing_roots = db.scalars(
+        select(Document).where(
+            Document.announcement_id == notice.id,
+            Document.source_type == "announcement",
+            Document.deleted_at.is_(None),
+            Document.parent_document_id.is_(None),
+        ).order_by(Document.created_at.desc(), Document.id)
+    ).all()
+    by_identity = {}
+    for existing_doc in existing_roots:
+        by_identity.setdefault(attachment_identity(existing_doc.source_url), existing_doc)
     for file in notice.files:
         if not file.downloadUrl:
             continue
-        active_urls.append(file.downloadUrl)
-        doc = db.scalar(
-            select(Document).where(
-                Document.announcement_id == notice.id,
-                Document.source_type == "announcement",
-                Document.source_url == file.downloadUrl,
-                Document.deleted_at.is_(None),
-            )
+        identity = attachment_identity(file.downloadUrl)
+        doc = next(
+            (item for item in existing_roots if item.source_url == file.downloadUrl),
+            by_identity.get(identity),
         )
         if doc is None:
             identifier = uuid.uuid4()
@@ -295,21 +302,17 @@ def upsert_notice(db, raw, fetched_at):
             )
             db.add(doc)
             db.flush()
+            by_identity[identity] = doc
         else:
             doc.name = re.sub(r"[\\/\x00-\x1f]", "_", file.name).strip() or "attachment"
-        docs.append(doc)
+            doc.source_url = file.downloadUrl
+        if doc not in docs:
+            docs.append(doc)
     # Preserve old files and versions, but remove obsolete attachments from the active listing.
-    obsolete = db.scalars(
-        select(Document).where(
-            Document.announcement_id == notice.id,
-            Document.source_type == "announcement",
-            Document.deleted_at.is_(None),
-            Document.source_url.not_in(active_urls),
-            Document.parent_document_id.is_(None),
-        )
-    ).all()
-    for removed in obsolete:
-        removed.deleted_at = fetched_at
+    active_ids = {doc.id for doc in docs}
+    for removed in existing_roots:
+        if removed.id not in active_ids:
+            removed.deleted_at = fetched_at
     return docs
 
 
