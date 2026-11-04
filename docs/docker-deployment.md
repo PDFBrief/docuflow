@@ -7,7 +7,7 @@ requirements.txt는 변경하지 않는다. 서버에서는 프로젝트 루트 
 
 | 파일 | 역할 |
 |---|---|
-| backend/Dockerfile | Python 3.12, CUDA 12.6용 PyTorch/PaddlePaddle, 백엔드 설치 |
+| backend/Dockerfile | Python 3.12, GPU용 PyTorch/PaddlePaddle, 백엔드 설치 |
 | backend/requirements-server.txt | 서버에서 사용할 직접 의존성과 GPU 엔진 버전 |
 | frontend/Dockerfile | npm ci와 React 빌드 후 Caddy 이미지에 결과만 복사 |
 | 각 .dockerignore | 비밀번호, 로컬 가상환경, node_modules, 문서 원본을 빌드에서 제외 |
@@ -84,6 +84,13 @@ check_gpu.py에서 PyTorch/Paddle GPU가 모두 확인돼야 한다. OCR 초기�
 패키지 목록은 로컬 전체 freeze 대신 직접 의존성을 고정했다. 간접 의존성까지 완전한
 잠금 파일은 아니므로 최초 Linux 빌드와 기능 검증이 필요하다. 빌드 중 pip check가
 실패하면 진행하지 않는다. Docker/GPU 실행은 실제 서버에서 최종 검증해야 한다.
+
+PyTorch는 2.10.0+cu126을 명시하고 PaddlePaddle은 공식 cu118 휠 URL로 고정한다.
+두 엔진의 cu126 빌드는 cuDNN/NCCL 등 동일 패키지에 다른 정확한 버전을 요구한다.
+따라서 Paddle은 cu11 패키지, PyTorch는 cu12 패키지를 사용하도록 분리했다.
+이를 임의로 일반 PyPI torch==2.10.0이나 Paddle cu126으로 바꾸면 충돌이 재발할 수 있다.
+한 번의 pip 해석으로 설치하며 --no-deps로 충돌 검사를 우회하지 않는다.
+실제 공존/실행은 위 check_gpu.py와 실제 OCR/검색/대화 요청으로 확인한다.
 
 ## 4. DB 초기화와 실행
 

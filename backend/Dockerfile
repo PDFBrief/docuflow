@@ -14,11 +14,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements-server.txt ./
-RUN python -m pip install --no-cache-dir torch==2.10.0 \
-        --index-url https://download.pytorch.org/whl/cu126 \
-    && python -m pip install --no-cache-dir paddlepaddle-gpu==3.3.1 \
-        --index-url https://www.paddlepaddle.org.cn/packages/stable/cu126/ \
-    && python -m pip install --no-cache-dir -r requirements-server.txt \
+RUN python -m pip install --no-cache-dir -r requirements-server.txt \
+        --extra-index-url https://download.pytorch.org/whl/cu126 \
     && python -m pip check
 
 RUN useradd --create-home --uid 10001 app \

@@ -1,5 +1,7 @@
 # Direct runtime dependencies. Local requirements.txt remains unchanged.
-# GPU engines are installed separately from their official CUDA 12.6 indexes.
+# Explicit engine builds prevent pip from selecting the default PyPI CUDA build.
+# Paddle cu126 and Torch cu126 pin incompatible cuDNN/NCCL versions. Paddle's
+# cu118 build uses separate cu11 packages; both engines still run on the GPU.
 fastapi==0.162.0
 uvicorn==0.54.0
 SQLAlchemy==2.1.6
@@ -25,5 +27,5 @@ python-hwpx==6.9.0
 openpyxl==3.1.5
 pillow==13.0.0
 # Prevent subsequent dependency resolution from replacing the selected engines.
-torch==2.10.0
-paddlepaddle-gpu==3.3.1
+torch==2.10.0+cu126
+paddlepaddle-gpu @ https://paddle-whl.cdn.bcebos.com/stable/cu118/paddlepaddle-gpu/paddlepaddle_gpu-3.3.1-cp312-cp312-linux_x86_64.whl
