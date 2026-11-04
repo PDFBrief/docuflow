@@ -26,7 +26,9 @@ RUN --mount=type=cache,id=docuflow-paddle-cu118,target=/opt/gpu-wheels,sharing=l
 # Preserve Torch's required library outside that overlapping package directory.
 RUN python -m pip install --no-cache-dir --target /opt/torch-nccl nvidia-nccl-cu12==2.27.5
 ENV LD_PRELOAD=/opt/torch-nccl/nvidia/nccl/lib/libnccl.so.2
-RUN python -c "import ctypes, os; library = ctypes.CDLL(os.environ['LD_PRELOAD']); library.ncclCommShrink; import torch; import paddle; print('NCCL symbol and Torch/Paddle imports OK')"
+# Normal image builds have no NVIDIA driver injection. Paddle needs libcuda.so.1
+# even for import, so validate it only at runtime with scripts/check_gpu.py.
+RUN python -c "import ctypes, os; library = ctypes.CDLL(os.environ['LD_PRELOAD']); library.ncclCommShrink; import torch; print('NCCL symbol and Torch import OK; Paddle check requires GPU runtime')"
 
 RUN useradd --create-home --uid 10001 app \
     && mkdir -p /app/storage /home/app/.cache /home/app/.paddlex /home/app/.paddleocr \
