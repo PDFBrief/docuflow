@@ -10,6 +10,12 @@ import json
 from app.core.config import is_vultr_gpu
 from app.services.text_extractor import ImageBlock, TableBlock, TextBlock
 
+# The GPU image contains both CUDA 12 (Torch) and CUDA 11 (Paddle) libraries.
+# Both ship libnccl.so.2; the Docker image preloads an isolated Torch NCCL copy.
+# Preserve the existing import behaviour outside the Vultr deployment.
+if is_vultr_gpu():
+    import torch
+
 try:
     from paddleocr import PaddleOCR
 except ImportError:  # pragma: no cover

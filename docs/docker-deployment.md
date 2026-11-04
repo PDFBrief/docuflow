@@ -92,6 +92,14 @@ PyTorch는 2.10.0+cu126을 명시하고 PaddlePaddle은 공식 cu118 휠 URL로 
 한 번의 pip 해석으로 설치하며 --no-deps로 충돌 검사를 우회하지 않는다.
 실제 공존/실행은 위 check_gpu.py와 실제 OCR/검색/대화 요청으로 확인한다.
 
+cu11/cu12 NCCL 휠은 둘 다 nvidia/nccl/lib/libnccl.so.2에 설치되어 덮어쓸 수 있다.
+import 순서만 바꿔서는 파일 덮어쓰기를 해결할 수 없다. Docker는 PyTorch에 필요한
+NCCL 2.27.5를 /opt/torch-nccl에 별도로 설치하고 LD_PRELOAD로 먼저 로드한다.
+이 경로는 site-packages와 분리해 이후 패키지 설치의 영향을 피한다.
+빌드에서 ncclCommShrink 심볼과 Torch/Paddle import를 검사한다. 실제 CUDA 연산 및
+Paddle과의 공존은 GPU 장치가 연결된 서버에서 check_gpu.py와 실제 문서로 확인한다.
+이는 현재 단일 A16 추론 배포용 구성이다. 멀티 GPU 분산 연산은 별도 검증이 필요하다.
+
 Paddle 휠은 약 1.38GB다. download_paddle_wheel.py가 공식 주소에서 다운로드하고
 HTTP 상태/전송 크기/ZIP CRC/메타데이터를 확인한 다음 pip에 로컬 파일로 전달한다.
 전송이나 검증 실패 시 최대 3번 다시 시도하며 오류 원인을 로그에 남긴다.
