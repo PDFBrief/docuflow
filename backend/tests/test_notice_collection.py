@@ -207,6 +207,26 @@ class NoticePersistenceTests(unittest.TestCase):
         self.tx.rollback()
         self.connection.close()
 
+    def test_token_rotation_keeps_document_version_and_artifacts(self):
+        now = datetime.now(timezone.utc)
+        url = "https://www.bizinfo.go.kr/cmm/fms/getImageFile.do?atchFileId=FILE_TEST&fileSn=0&downloadToken="
+        doc = upsert_notice(self.db, {**self.raw, "flpthNm": url + "old"}, now)[0]
+        version = persist_download(self.db, doc, dict(
+            sha256="a" * 64, storage_key="tests/token.pdf",
+            mime_type="application/pdf", byte_size=10,
+        ), now)
+        version.artifacts = {"summary_embedding": {"status": "completed"}}
+        original_id, version_id = doc.id, version.id
+        self.db.commit()
+        again = upsert_notice(self.db, {**self.raw, "flpthNm": url + "new"}, now)[0]
+        self.db.commit()
+        self.assertEqual(again.id, original_id)
+        self.assertIsNone(again.deleted_at)
+        self.assertEqual(again.source_url, url + "new")
+        saved = self.db.get(DocumentVersion, version_id)
+        self.assertTrue(saved.is_current)
+        self.assertEqual(saved.artifacts["summary_embedding"]["status"], "completed")
+
     def test_upsert_and_file_version_changes(self):
         now = datetime.now(timezone.utc)
         doc = upsert_notice(self.db, self.raw, now)[0]
