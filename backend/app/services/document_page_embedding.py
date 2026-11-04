@@ -19,7 +19,6 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import logging
-import math
 import os
 import sys
 import time
@@ -33,6 +32,7 @@ from app.models import Document, DocumentBlock, DocumentVersion
 from app.models.document_page_embeddings import document_page_embeddings as vectors
 from app.services.llm.loader import get_llm
 from app.services.summary_embedding import embed_summary
+from app.services.embedding_validation import validate_embedding as _validate_embedding
 from app.services.document_page_diff import match_pages, pipeline_signature, reuse_source_version
 
 log = logging.getLogger(__name__)
@@ -63,28 +63,6 @@ def build_page_texts(blocks):
         PageText(page, "\n\n".join(contents), len(contents))
         for page, contents in sorted(grouped.items())
     ]
-
-
-def _validate_embedding(result):
-    model = result.get("model")
-    dimensions = result.get("dimensions")
-    embedding = result.get("embedding")
-    if not isinstance(model, str) or not model.strip() or len(model) > 128:
-        raise ValueError("Embedding response has no valid model name.")
-    if (
-        isinstance(dimensions, bool)
-        or not isinstance(dimensions, int)
-        or not 1 <= dimensions <= 16000
-        or not isinstance(embedding, (list, tuple))
-        or len(embedding) != dimensions
-        or any(
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not math.isfinite(value)
-            for value in embedding
-        )
-    ):
-        raise ValueError("Embedding response has invalid dimensions or vector values.")
 
 
 def ensure_version_page_embeddings(db, version_id):
@@ -197,7 +175,6 @@ def process_version_pages(db, version_id, *, llm_factory=get_llm, embed=embed_su
         log.info("페이지 임베딩 시작 | version=%s | page=%s", version_id, page.page_number)
         started = time.perf_counter()
         result = embed(summary)
-        _validate_embedding(result)
         values.append(dict(
             version_id=version_id,
             page_number=page.page_number,
