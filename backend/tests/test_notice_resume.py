@@ -45,7 +45,8 @@ class ResumeTests(unittest.TestCase):
         ), patch(
             "app.services.notice_collection.stored_original_exists", return_value=True
         ), patch(
-            "app.services.notice_collection.download_original", return_value={"sha256": "same-hash"}
+            "app.services.notice_collection.download_original",
+            return_value={"sha256": "same-hash"},
         ) as download, patch(
             "app.services.notice_collection.extract_notice_document", return_value=True
         ):
@@ -65,7 +66,7 @@ class ResumeTests(unittest.TestCase):
             "app.services.notice_collection.summary_embedding_completed",
             return_value=embedded,
         ), patch(
-            "app.services.notice_collection.PaddleOCRService"
+            "app.services.notice_collection.shared_ocr_service"
         ) as ocr_service, patch(
             "app.services.notice_collection.process_uploaded_version"
         ) as ocr, patch(
@@ -104,46 +105,53 @@ class ResumeTests(unittest.TestCase):
         ) as ocr, patch(
             "app.services.notice_collection.process_summary_embedding"
         ) as document_embed, self.assertLogs(
-            'app.services.notice_collection', level='ERROR'
+            "app.services.notice_collection", level="ERROR"
         ):
             path.return_value.is_file.return_value = True
-            with self.assertRaisesRegex(RuntimeError, 'page embedding offline'):
+            with self.assertRaisesRegex(RuntimeError, "page embedding offline"):
                 extract_notice_document(self.db, self.doc)
         ocr.assert_not_called()
         document_embed.assert_not_called()
-        self.assertEqual(self.version.artifacts['ocr_processing'], 'completed')
-        marker = self.version.artifacts['page_summary_embedding']
-        self.assertEqual(marker['status'], 'failed')
-        self.assertIn('page embedding offline', marker['error'])
+        self.assertEqual(self.version.artifacts["ocr_processing"], "completed")
+        marker = self.version.artifacts["page_summary_embedding"]
+        self.assertEqual(marker["status"], "failed")
+        self.assertIn("page embedding offline", marker["error"])
         self.db.rollback.assert_called_once()
         self.db.commit.assert_called_once()
 
     def test_successful_ocr_is_committed_before_page_failure(self):
-        self.version.extraction_status = 'pending'
+        self.version.extraction_status = "pending"
         self.version.artifacts = {}
-        self.page_embed.side_effect = RuntimeError('page failure')
+        self.page_embed.side_effect = RuntimeError("page failure")
         self.db.scalar.return_value = self.version
 
         def finish_ocr(*args, **kwargs):
-            self.version.extraction_status = 'completed'
-            self.version.artifacts = {'ocr_processing': 'completed'}
+            self.version.extraction_status = "completed"
+            self.version.artifacts = {"ocr_processing": "completed"}
 
-        with patch('app.services.notice_collection.storage_path') as path, patch(
-            'app.services.notice_collection.process_uploaded_version', side_effect=finish_ocr
-        ), self.assertLogs('app.services.notice_collection', level='ERROR'):
+        with patch("app.services.notice_collection.storage_path") as path, patch(
+            "app.services.notice_collection.process_uploaded_version",
+            side_effect=finish_ocr,
+        ), self.assertLogs("app.services.notice_collection", level="ERROR"):
             path.return_value.is_file.return_value = True
-            with self.assertRaisesRegex(RuntimeError, 'page failure'):
+            with self.assertRaisesRegex(RuntimeError, "page failure"):
                 extract_notice_document(self.db, self.doc)
-        self.assertEqual(self.version.extraction_status, 'completed')
-        self.assertEqual(self.version.artifacts['ocr_processing'], 'completed')
+        self.assertEqual(self.version.extraction_status, "completed")
+        self.assertEqual(self.version.artifacts["ocr_processing"], "completed")
         self.assertEqual(self.db.commit.call_count, 2)
 
     def test_completed_zip_backfills_pages_without_unpacking(self):
-        self.doc.name = 'files.zip'
-        self.db.scalars.return_value.all.return_value = [NS(name='inside.pdf')]
-        with patch('app.services.notice_collection.notice_document_completed', return_value=True), patch(
-            'app.services.notice_collection.current_notice_version', return_value=self.version
-        ), patch('app.services.notice_collection.extract_zip_children') as unpack:
+        self.doc.name = "files.zip"
+        self.db.scalars.return_value.all.return_value = [NS(name="inside.pdf")]
+        with patch(
+            "app.services.notice_collection.notice_document_completed",
+            return_value=True,
+        ), patch(
+            "app.services.notice_collection.current_notice_version",
+            return_value=self.version,
+        ), patch(
+            "app.services.notice_collection.extract_zip_children"
+        ) as unpack:
             extract_notice_document(self.db, self.doc)
         unpack.assert_not_called()
         self.page_embed.assert_called_once_with(self.db, self.version.id)

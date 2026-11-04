@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from types import SimpleNamespace
 import uuid
 from datetime import datetime, time, timedelta, timezone
 from urllib.parse import unquote, urljoin, urlsplit
@@ -28,12 +30,13 @@ from app.services.notices import (
     safe_url,
 )
 from app.services.notice_store import storage_path, storage_root
-from app.services.paddle_ocr_service import PaddleOCRService
+from app.services.paddle_ocr_service import shared_ocr_service
 from app.services.document_summary_embedding import (
     process_version as process_summary_embedding,
 )
 from app.services.document_page_embedding import ensure_version_page_embeddings
 from app.services.preparations import process_uploaded_version
+from app.services.model_concurrency import worker_limit
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
@@ -406,7 +409,13 @@ def _safe_archive_name(name: str) -> str:
 
 
 def _archive_child_document(
-    db, zip_document, archive_name: str, entry_bytes: bytes, *, run_ocr: bool = True, atomic=False
+    db,
+    zip_document,
+    archive_name: str,
+    entry_bytes: bytes,
+    *,
+    run_ocr: bool = True,
+    atomic=False,
 ):
     name = _safe_archive_name(archive_name)
     suffix = "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
@@ -432,20 +441,32 @@ def _archive_child_document(
 
     if atomic:
         # Entry paths identify ZIP children; page numbers do not identify pages.
-        existing_children = db.scalars(select(Document).where(
-            Document.parent_document_id == zip_document.id,
-            Document.deleted_at.is_(None),
-        )).all()
-        child = next((item for item in existing_children
-                      if (item.source_url or "").endswith("#" + archive_name)), None)
+        existing_children = db.scalars(
+            select(Document).where(
+                Document.parent_document_id == zip_document.id,
+                Document.deleted_at.is_(None),
+            )
+        ).all()
+        child = next(
+            (
+                item
+                for item in existing_children
+                if (item.source_url or "").endswith("#" + archive_name)
+            ),
+            None,
+        )
         if child is not None:
             sha = hashlib.sha256(entry_bytes).hexdigest()
             key = f"announcements/{sha[:2]}/{sha}{suffix}"
             path = storage_path(key)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(entry_bytes)
-            downloaded = dict(sha256=sha, storage_key=key, byte_size=len(entry_bytes),
-                              mime_type=mimetypes.guess_type(name)[0] or "application/octet-stream")
+            downloaded = dict(
+                sha256=sha,
+                storage_key=key,
+                byte_size=len(entry_bytes),
+                mime_type=mimetypes.guess_type(name)[0] or "application/octet-stream",
+            )
             version = current_notice_version(db, child)
             if version is not None and version.sha256 != sha:
                 update_notice_document(db, child, version, downloaded)
@@ -527,10 +548,14 @@ def extract_zip_children(
     )
     if _depth > 16:
         raise DownloadError("ZIP 중첩 깊이를 초과했습니다.")
-    version = version if version is not None else db.scalar(
-        select(DocumentVersion).where(
-            DocumentVersion.document_id == document.id,
-            DocumentVersion.is_current.is_(True),
+    version = (
+        version
+        if version is not None
+        else db.scalar(
+            select(DocumentVersion).where(
+                DocumentVersion.document_id == document.id,
+                DocumentVersion.is_current.is_(True),
+            )
         )
     )
     if version is None:
@@ -620,7 +645,11 @@ def _ensure_page_embeddings(db, version, *, atomic=False):
         result = ensure_version_page_embeddings(db, version_id)
         if result["status"] == "completed":
             db.commit()
-            log.info("페이지 임베딩 저장 완료 | version=%s | pages=%s", version_id, result["pages"])
+            log.info(
+                "페이지 임베딩 저장 완료 | version=%s | pages=%s",
+                version_id,
+                result["pages"],
+            )
         return result
     except Exception as error:
         db.rollback()
@@ -642,20 +671,26 @@ def _ensure_archive_page_embeddings(db, document, *, seen=None, atomic=False):
     seen = set() if seen is None else seen
     if document.id in seen:
         raise DownloadError("ZIP 문서 순환 참조를 발견했습니다.")
-    children = db.scalars(select(Document).where(
-        Document.parent_document_id == document.id,
-        Document.deleted_at.is_(None),
-    )).all()
+    children = db.scalars(
+        select(Document).where(
+            Document.parent_document_id == document.id,
+            Document.deleted_at.is_(None),
+        )
+    ).all()
     for child in children:
         if child.name.lower().endswith(".zip"):
-            _ensure_archive_page_embeddings(db, child, seen=seen | {document.id}, atomic=atomic)
+            _ensure_archive_page_embeddings(
+                db, child, seen=seen | {document.id}, atomic=atomic
+            )
         else:
             version = current_notice_version(db, child)
             if version is not None:
                 _ensure_page_embeddings(db, version, atomic=atomic)
 
 
-def extract_notice_document(db, document, *, run_ocr: bool = True, atomic=False, version=None):
+def extract_notice_document(
+    db, document, *, run_ocr: bool = True, atomic=False, version=None
+):
     """Extract content, blocks and chunks for one downloaded notice attachment."""
     _log_event(
         logging.INFO,
@@ -668,7 +703,9 @@ def extract_notice_document(db, document, *, run_ocr: bool = True, atomic=False,
     try:
         if document.name.lower().endswith(".zip"):
             if version is not None or not notice_document_completed(db, document):
-                extract_zip_children(db, document, run_ocr=run_ocr, atomic=atomic, version=version)
+                extract_zip_children(
+                    db, document, run_ocr=run_ocr, atomic=atomic, version=version
+                )
                 if not atomic:
                     db.commit()
             else:
@@ -691,10 +728,14 @@ def extract_notice_document(db, document, *, run_ocr: bool = True, atomic=False,
             _ensure_archive_page_embeddings(db, document, atomic=atomic)
             return True
 
-        version = version if version is not None else db.scalar(
-            select(DocumentVersion).where(
-                DocumentVersion.document_id == document.id,
-                DocumentVersion.is_current.is_(True),
+        version = (
+            version
+            if version is not None
+            else db.scalar(
+                select(DocumentVersion).where(
+                    DocumentVersion.document_id == document.id,
+                    DocumentVersion.is_current.is_(True),
+                )
             )
         )
         if version is None:
@@ -716,7 +757,7 @@ def extract_notice_document(db, document, *, run_ocr: bool = True, atomic=False,
                     run_ocr=run_ocr,
                     strict_ocr=True,
                     ocr_service=(
-                        PaddleOCRService(language="korean") if run_ocr else None
+                        shared_ocr_service(language="korean") if run_ocr else None
                     ),
                 )
                 version.artifacts = {
@@ -766,13 +807,13 @@ def update_notice_document(db, document, version, downloaded):
     The caller owns commit/rollback. Old blocks, vectors and draft citations are
     never edited. Unchanged page/OCR results are copied into the new version.
     """
-    db.execute(select(Document.id).where(
-        Document.id == document.id
-    ).with_for_update())
-    versions = db.scalars(select(DocumentVersion).where(
-        DocumentVersion.document_id == document.id
-    )).all()
-    candidate = next((item for item in versions if item.sha256 == downloaded["sha256"]), None)
+    db.execute(select(Document.id).where(Document.id == document.id).with_for_update())
+    versions = db.scalars(
+        select(DocumentVersion).where(DocumentVersion.document_id == document.id)
+    ).all()
+    candidate = next(
+        (item for item in versions if item.sha256 == downloaded["sha256"]), None
+    )
     if candidate is None:
         candidate = DocumentVersion(
             document_id=document.id,
@@ -791,7 +832,10 @@ def update_notice_document(db, document, version, downloaded):
         raise DownloadError("첨부파일 갱신 결과가 없습니다.")
     candidate.artifacts = {
         **(candidate.artifacts or {}),
-        "last_update": {"status": "completed", "at": datetime.now(timezone.utc).isoformat()},
+        "last_update": {
+            "status": "completed",
+            "at": datetime.now(timezone.utc).isoformat(),
+        },
     }
     # Flush the old flag first to respect the unique current-version index.
     for old in versions:
@@ -874,8 +918,11 @@ def process_notice_attachment(db, client, doc, state, stop):
             # Keep the last usable snapshot visible after a failed update/check.
             version.artifacts = {
                 **(version.artifacts or {}),
-                "last_update": {"status": "failed", "stage": "processing" if updating else "download",
-                                "error": type(error).__name__},
+                "last_update": {
+                    "status": "failed",
+                    "stage": "processing" if updating else "download",
+                    "error": type(error).__name__,
+                },
             }
         else:
             doc.download_status = "failed"
@@ -925,6 +972,50 @@ def log_collection_report(total, downloaded, failed_downloads, failures):
         len(failures),
         failed_downloads,
     )
+
+
+def process_attachment_job(document_id, stop):
+    """Each file owns its session/client; never share ORM objects across threads."""
+    counters = SimpleNamespace(downloaded_count=0, failed_count=0)
+    if stop.is_set():
+        return "cancelled", 0, 0
+    with Session(get_engine(), expire_on_commit=False) as db:
+        try:
+            doc = db.get(Document, document_id)
+            if doc is None or doc.deleted_at is not None:
+                return "document_unavailable", 0, 0
+            with httpx.Client(
+                timeout=httpx.Timeout(40, connect=10),
+                headers={"User-Agent": "Docuflow/0.1"},
+            ) as client:
+                failure = process_notice_attachment(db, client, doc, counters, stop)
+            return failure, counters.downloaded_count, counters.failed_count
+        except Exception as error:
+            db.rollback()
+            log.exception("Attachment worker failed | document_id=%s", document_id)
+            return (
+                "worker:" + type(error).__name__,
+                counters.downloaded_count,
+                counters.failed_count,
+            )
+
+
+def attachment_results(jobs, stop, workers):
+    """CPU executes inline; GPU workers exchange identifiers and results only."""
+    if workers == 1:
+        for doc_id, notice_id in jobs.items():
+            yield notice_id, doc_id, process_attachment_job(doc_id, stop)
+        return
+    with ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="notice-file"
+    ) as executor:
+        futures = {
+            executor.submit(process_attachment_job, doc_id, stop): (notice_id, doc_id)
+            for doc_id, notice_id in jobs.items()
+        }
+        for future in as_completed(futures):
+            notice_id, doc_id = futures[future]
+            yield notice_id, doc_id, future.result()
 
 
 def collect_notices(
@@ -1032,24 +1123,42 @@ def collect_notices(
                                 )
 
                     db.commit()
-                    with httpx.Client(
-                        timeout=httpx.Timeout(40, connect=10),
-                        headers={"User-Agent": "Docuflow/0.1"},
-                    ) as client:
-                        for notice_id, docs in documents.items():
-                            for doc in docs if download_files else []:
-                                if stop.is_set():
-                                    raise DownloadError(
-                                        "서버 종료로 수집을 중단했습니다."
-                                    )
-                                failure = process_notice_attachment(
-                                    db, client, doc, state, stop
-                                )
-                                if failure:
-                                    failures.setdefault(notice_id, []).append(
-                                        f"file={doc.id} {failure}"
-                                    )
+                    # The coordinator alone persists counters and completion state.
+                    jobs = {
+                        doc.id: notice_id
+                        for notice_id, docs in documents.items()
+                        for doc in (docs if download_files else [])
+                    }
+                    remaining = {
+                        notice_id: sum(value == notice_id for value in jobs.values())
+                        for notice_id in documents
+                    }
+                    for notice_id, count in remaining.items():
+                        if not count:
                             pending_notices.discard(notice_id)
+                    workers = worker_limit("NOTICE_FILE_WORKERS", 5)
+                    _log_event(
+                        logging.INFO,
+                        "notice_workers_start",
+                        workers=workers,
+                        files=len(jobs),
+                    )
+                    for notice_id, doc_id, result in attachment_results(
+                        jobs, stop, workers
+                    ):
+                        failure, downloaded, failed = result
+                        state.downloaded_count += downloaded
+                        state.failed_count += failed
+                        if failure:
+                            failures.setdefault(notice_id, []).append(
+                                f"file={doc_id} {failure}"
+                            )
+                        remaining[notice_id] -= 1
+                        if not remaining[notice_id]:
+                            pending_notices.discard(notice_id)
+                        db.commit()
+                    if stop.is_set():
+                        raise DownloadError("서버 종료로 수집을 중단했습니다.")
                     state.status = "partial" if failures else "completed"
                     if scheduled:
                         state.last_scheduled_date = slot

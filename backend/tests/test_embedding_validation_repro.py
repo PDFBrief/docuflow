@@ -29,16 +29,26 @@ def fake_ollama(vector, *, model="test-embedding"):
 
     def respond(request):
         requests.append(request)
-        return httpx.Response(200, content=json.dumps({
-            "model": model, "embeddings": [vector],
-        }), headers={"content-type": "application/json"})
+        return httpx.Response(
+            200,
+            content=json.dumps(
+                {
+                    "model": model,
+                    "embeddings": [vector],
+                }
+            ),
+            headers={"content-type": "application/json"},
+        )
 
-    with patch.dict(os.environ, {
-        "OLLAMA_BASE_URL": "http://ollama.test",
-        "SUMMARY_EMBEDDING_MODEL": "test-embedding",
-        "SUMMARY_EMBEDDING_GPU_LAYERS": "0",
-        "LLM_TIMEOUT_SECONDS": "1",
-    }), patch("app.services.summary_embedding.load_dotenv"), patch(
+    with patch.dict(
+        os.environ,
+        {
+            "OLLAMA_BASE_URL": "http://ollama.test",
+            "SUMMARY_EMBEDDING_MODEL": "test-embedding",
+            "SUMMARY_EMBEDDING_GPU_LAYERS": "0",
+            "LLM_TIMEOUT_SECONDS": "1",
+        },
+    ), patch("app.services.summary_embedding.load_dotenv"), patch(
         "app.services.summary_embedding.httpx.Client",
         side_effect=lambda **kwargs: real_client(
             **kwargs, transport=httpx.MockTransport(respond)
@@ -63,9 +73,16 @@ class EmbeddingValidationReproTests(unittest.TestCase):
             with self.subTest(boolean=boolean), fake_ollama([boolean, 0.2, 0.3]):
                 with self.assertRaisesRegex(RuntimeError, "Invalid embedding vector"):
                     embed_summary("test summary")
-                with self.assertRaisesRegex(ValueError, "invalid dimensions or vector values"):
-                    _validate_embedding(dict(model="test-embedding", dimensions=3,
-                                             embedding=[boolean, 0.2, 0.3]))
+                with self.assertRaisesRegex(
+                    ValueError, "invalid dimensions or vector values"
+                ):
+                    _validate_embedding(
+                        dict(
+                            model="test-embedding",
+                            dimensions=3,
+                            embedding=[boolean, 0.2, 0.3],
+                        )
+                    )
 
     def test_document_path_rejects_bool_before_any_database_write(self):
         db = Mock()
@@ -82,15 +99,32 @@ class EmbeddingValidationReproTests(unittest.TestCase):
                 process_version(db, uuid4())
 
         llm.summarize.assert_called_once_with("document original text")
-        llm.unload.assert_called_once()
+        llm.unload.assert_not_called()
         db.execute.assert_not_called()
         db.commit.assert_not_called()
 
     def test_invalid_vector_shapes_values_and_dimensions_are_rejected(self):
-        for vector in (None, True, 1, "abc", {"x": 0.1}, [], [None], ["0.1"],
-                       [float("nan")], [float("inf")], [float("-inf")], [0.1] * 16001):
-            with self.subTest(kind=type(vector).__name__, length=len(vector) if isinstance(vector, list) else None):
-                with fake_ollama(vector), self.assertRaisesRegex(RuntimeError, "Invalid embedding vector"):
+        for vector in (
+            None,
+            True,
+            1,
+            "abc",
+            {"x": 0.1},
+            [],
+            [None],
+            ["0.1"],
+            [float("nan")],
+            [float("inf")],
+            [float("-inf")],
+            [0.1] * 16001,
+        ):
+            with self.subTest(
+                kind=type(vector).__name__,
+                length=len(vector) if isinstance(vector, list) else None,
+            ):
+                with fake_ollama(vector), self.assertRaisesRegex(
+                    RuntimeError, "Invalid embedding vector"
+                ):
                     embed_summary("test summary")
 
     def test_invalid_model_names_are_rejected(self):

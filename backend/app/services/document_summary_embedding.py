@@ -32,10 +32,8 @@ def process_version(db, version_id):
         return {"status": "skipped", "reason": "no_text"}
     llm = get_llm()
     started = time.perf_counter()
-    try:
-        summary = llm.summarize(text)
-    finally:
-        llm.unload()
+    # Other file workers may still be using this shared Ollama model.
+    summary = llm.summarize(text)
     summary_seconds = time.perf_counter() - started
     started = time.perf_counter()
     result = embed_summary(summary)
@@ -45,28 +43,28 @@ def process_version(db, version_id):
         insert(EmbeddingModel)
         .values(
             id=MODEL_ID,
-            model_name=result['model'],
+            model_name=result["model"],
             revision=revision,
-            dimensions=result['dimensions'],
-            distance_metric='cosine',
+            dimensions=result["dimensions"],
+            distance_metric="cosine",
         )
         .on_conflict_do_nothing()
     )
     log.warning("벡터 INSERT 성공: version_id=%s", version_id)
     model = db.scalar(select(EmbeddingModel).where(EmbeddingModel.id == MODEL_ID))
-    if model.dimensions != result['dimensions']:
-        raise RuntimeError('Embedding dimension conflict.')
+    if model.dimensions != result["dimensions"]:
+        raise RuntimeError("Embedding dimension conflict.")
 
     embedding_id = db.scalar(
         insert(Embedding)
         .values(
             version_id=version_id,
             model_id=MODEL_ID,
-            dimensions=result['dimensions'],
+            dimensions=result["dimensions"],
         )
         .on_conflict_do_update(
-            index_elements=['version_id', 'model_id'],
-            set_={'dimensions': result['dimensions']},
+            index_elements=["version_id", "model_id"],
+            set_={"dimensions": result["dimensions"]},
         )
         .returning(Embedding.id)
     )
