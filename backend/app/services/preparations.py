@@ -541,8 +541,14 @@ def save_document_blocks(
         select(DocumentBlock).where(DocumentBlock.version_id.in_(reuse_ids))
     ).all():
         locator = previous.source_locator or {}
-        if previous.extraction_method == "ocr" and locator.get("ocr_signature") == signature:
-            ocr_cache[locator.get("image_sha256")] = (previous.content, previous.confidence)
+        if (
+            previous.extraction_method == "ocr"
+            and locator.get("ocr_signature") == signature
+        ):
+            ocr_cache[locator.get("image_sha256")] = (
+                previous.content,
+                previous.confidence,
+            )
     db.execute(delete(ChunkBlock).where(ChunkBlock.version_id == version_id))
     db.execute(delete(Chunk).where(Chunk.version_id == version_id))
     db.execute(delete(DocumentBlock).where(DocumentBlock.version_id == version_id))
@@ -567,7 +573,9 @@ def save_document_blocks(
             if service is not None:
                 try:
                     with Path(block.image_path).open("rb") as image_file:
-                        image_hash = hashlib.file_digest(image_file, "sha256").hexdigest()
+                        image_hash = hashlib.file_digest(
+                            image_file, "sha256"
+                        ).hexdigest()
                     cached = ocr_cache.get(image_hash)
                     if cached is not None:
                         content, confidence = cached

@@ -145,10 +145,13 @@ class PaddleOCRService:
                     walk(item)
                 return
 
-            if isinstance(node, str):
-                cleaned = node.strip()
-                if cleaned:
-                    texts.append(cleaned)
+            # 아래 코드로 인해 이미지 파일 경로 및 불필요한 문자열이 들어가는 문제 있음
+            # 추후 문제 없으면 삭제 예정
+            # if isinstance(node, str):
+            #     cleaned = node.strip()
+            #     if cleaned:
+            #         texts.append(cleaned)
+            #         print(f"(str) item: {cleaned}")
 
         walk(raw_result)
         return texts, confidences
