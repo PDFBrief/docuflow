@@ -6,6 +6,8 @@ from typing import Any, Iterable, Sequence
 from importlib.metadata import version, PackageNotFoundError
 import hashlib
 import json
+import threading
+from functools import lru_cache
 
 from app.core.config import is_vultr_gpu
 from app.services.text_extractor import ImageBlock, TableBlock, TextBlock
@@ -44,6 +46,7 @@ class PaddleOCRService:
         self.show_log = show_log
         self.use_gpu = use_gpu
         self._engine: Any | None = None
+        self._engine_lock = threading.RLock()
 
     def cache_signature(self) -> str:
         try:
@@ -76,9 +79,10 @@ class PaddleOCRService:
 
     @property
     def engine(self) -> Any:
-        if self._engine is None:
-            self._engine = self._create_engine()
-        return self._engine
+        with self._engine_lock:
+            if self._engine is None:
+                self._engine = self._create_engine()
+            return self._engine
 
     @staticmethod
     def _extract_text(raw_result: Any) -> tuple[list[str], list[float]]:
@@ -167,7 +171,10 @@ class PaddleOCRService:
         if not path.exists():
             raise FileNotFoundError(f"OCR image not found: {path}")
 
-        result = self.engine.ocr(str(path))
+        # Paddle predictors are shared to avoid five model copies, but inference
+        # on the same predictor must not run concurrently.
+        with self._engine_lock:
+            result = self.engine.ocr(str(path))
         texts, confidences = self._extract_text(result)
         normalized = " ".join(texts).strip()
         confidence = None
@@ -182,6 +189,20 @@ class PaddleOCRService:
 
     def ocr_files(self, image_paths: Iterable[str | Path]) -> list[OCRResult]:
         return [self.ocr_file(path) for path in image_paths]
+
+
+@lru_cache(maxsize=4)
+def _shared_service(language: str, gpu_runtime: bool):
+    return PaddleOCRService(language=language)
+
+
+_shared_service_lock = threading.Lock()
+
+
+def shared_ocr_service(language: str = "korean"):
+    # lru_cache alone can construct duplicate values on simultaneous cache misses.
+    with _shared_service_lock:
+        return _shared_service(language, is_vultr_gpu())
 
 
 def ocr_image_file(

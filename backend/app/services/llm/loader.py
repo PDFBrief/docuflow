@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import httpx
 from dotenv import load_dotenv
 from app.core.config import BACKEND_ROOT, ollama_gpu_layers
+from app.services.model_concurrency import inference_slot
 
 SYSTEM_PROMPT = (
     "당신은 한국어 문서 요약 도우미입니다. 제공된 문서에 있는 사실만 사용하여 한국어로 요약하세요. "
@@ -22,7 +23,7 @@ class Ollama:
     timeout: float
 
     def _post(self, payload):
-        with httpx.Client(
+        with inference_slot("LLM_MAX_CONCURRENCY", 5), httpx.Client(
             base_url=self.base_url, timeout=self.timeout, trust_env=False
         ) as client:
             response = client.post("/api/generate", json=payload)
@@ -71,16 +72,8 @@ def get_llm():
         os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/"),
         int(os.getenv("LLM_CONTEXT_SIZE", "2048")),
         ollama_gpu_layers("LLM_GPU_LAYERS"),
-        os.getenv("LLM_KEEP_ALIVE", "5m"),
+        os.getenv("LLM_KEEP_ALIVE", "10m"),
         float(os.getenv("LLM_TIMEOUT_SECONDS", "180")),
     )
-    llm._post(
-        {
-            "model": llm.model,
-            "prompt": "",
-            "stream": False,
-            "keep_alive": llm.keep_alive,
-            "options": {"num_ctx": llm.context, "num_gpu": llm.gpu_layers},
-        }
-    )
+    # The first actual request loads the model; avoid duplicate warmup requests.
     return llm

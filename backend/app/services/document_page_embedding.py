@@ -33,7 +33,11 @@ from app.models import Document, DocumentBlock, DocumentVersion
 from app.models.document_page_embeddings import document_page_embeddings as vectors
 from app.services.llm.loader import get_llm
 from app.services.summary_embedding import embed_summary
-from app.services.document_page_diff import match_pages, pipeline_signature, reuse_source_version
+from app.services.document_page_diff import (
+    match_pages,
+    pipeline_signature,
+    reuse_source_version,
+)
 
 log = logging.getLogger(__name__)
 
@@ -102,12 +106,18 @@ def ensure_version_page_embeddings(db, version_id):
         return {"status": "skipped", "reason": "no_page_numbers"}
     # Mixed valid/missing page numbers must not silently lose text.
     pages = build_page_texts(nonempty)
-    saved = db.execute(
-        select(
-            vectors.c.page_number, vectors.c.content_hash,
-            vectors.c.summary_model, vectors.c.embedding_model,
-        ).where(vectors.c.version_id == version_id)
-    ).mappings().all()
+    saved = (
+        db.execute(
+            select(
+                vectors.c.page_number,
+                vectors.c.content_hash,
+                vectors.c.summary_model,
+                vectors.c.embedding_model,
+            ).where(vectors.c.version_id == version_id)
+        )
+        .mappings()
+        .all()
+    )
     summary_model = os.getenv("LLM_MODEL_NAME", "qwen3:1.7b")
     embedding_model = os.getenv("SUMMARY_EMBEDDING_MODEL", "bge-m3:latest")
     expected = {
@@ -115,19 +125,27 @@ def ensure_version_page_embeddings(db, version_id):
         for page in pages
     }
     version = db.get(DocumentVersion, version_id)
-    marker = (getattr(version, "artifacts", None) or {}).get("page_summary_embedding", {})
-    if marker.get("pipeline_signature") == pipeline_signature() and len(saved) == len(expected) and all(
-        row["page_number"] in expected
-        and row["content_hash"] == expected[row["page_number"]]
-        and row["summary_model"] == summary_model
-        and row["embedding_model"] == embedding_model
-        for row in saved
+    marker = (getattr(version, "artifacts", None) or {}).get(
+        "page_summary_embedding", {}
+    )
+    if (
+        marker.get("pipeline_signature") == pipeline_signature()
+        and len(saved) == len(expected)
+        and all(
+            row["page_number"] in expected
+            and row["content_hash"] == expected[row["page_number"]]
+            and row["summary_model"] == summary_model
+            and row["embedding_model"] == embedding_model
+            for row in saved
+        )
     ):
         return {"status": "skipped", "reason": "already_completed", "pages": len(pages)}
     return process_version_pages(db, version_id, reuse_existing=True)
 
 
-def process_version_pages(db, version_id, *, llm_factory=get_llm, embed=embed_summary, reuse_existing=False):
+def process_version_pages(
+    db, version_id, *, llm_factory=get_llm, embed=embed_summary, reuse_existing=False
+):
     """Summarize and embed every nonempty page; do not commit the caller's DB."""
     version_id = UUID(str(version_id))
     version = db.get(DocumentVersion, version_id)
@@ -142,95 +160,123 @@ def process_version_pages(db, version_id, *, llm_factory=get_llm, embed=embed_su
     if not pages:
         raise ValueError("No nonempty document_blocks are available for this version.")
 
-    # Finish and unload the summary model before loading the embedding model.
+    # Keep both models warm across file workers.
     # No vectors are written if any page summary/embedding fails.
     reused, pending = {}, pages
     signature = pipeline_signature()
     if reuse_existing:
-        saved = db.execute(select(vectors).where(vectors.c.version_id == version_id)).mappings().all()
+        saved = (
+            db.execute(select(vectors).where(vectors.c.version_id == version_id))
+            .mappings()
+            .all()
+        )
         marker = (version.artifacts or {}).get("page_summary_embedding", {})
         if not saved:
             previous = reuse_source_version(db, version)
             if previous is not None:
-                saved = db.execute(select(vectors).where(
-                    vectors.c.version_id == previous.id
-                )).mappings().all()
+                saved = (
+                    db.execute(
+                        select(vectors).where(vectors.c.version_id == previous.id)
+                    )
+                    .mappings()
+                    .all()
+                )
                 marker = (previous.artifacts or {}).get("page_summary_embedding", {})
         if marker.get("pipeline_signature") == signature:
             reused, pending = match_pages(
-                pages, saved, os.getenv("LLM_MODEL_NAME", "qwen3:1.7b"),
+                pages,
+                saved,
+                os.getenv("LLM_MODEL_NAME", "qwen3:1.7b"),
                 os.getenv("SUMMARY_EMBEDDING_MODEL", "bge-m3:latest"),
             )
     summaries = []
     llm = llm_factory() if pending else None
-    try:
-        for page in pending:
-            log.info("페이지 요약 시작 | version=%s | page=%s", version_id, page.page_number)
-            started = time.perf_counter()
-            summary = llm.summarize(page.text)
-            if not isinstance(summary, str) or not summary.strip():
-                raise ValueError(f"Empty LLM summary for page {page.page_number}.")
-            summaries.append((page, summary.strip(), time.perf_counter() - started))
-    except BaseException:
-        try:
-            if llm is not None:
-                llm.unload()
-        except Exception:
-            log.exception("요약 실패 후 모델 해제 실패")
-        raise
-    else:
-        if llm is not None:
-            llm.unload()
+    # File-level concurrency already bounds parallel page requests. Retain the
+    # shared model: unloading here would affect other in-flight file workers.
+    for page in pending:
+        log.info(
+            "페이지 요약 시작 | version=%s | page=%s", version_id, page.page_number
+        )
+        started = time.perf_counter()
+        summary = llm.summarize(page.text)
+        if not isinstance(summary, str) or not summary.strip():
+            raise ValueError(f"Empty LLM summary for page {page.page_number}.")
+        summaries.append((page, summary.strip(), time.perf_counter() - started))
 
     values = [
         dict(
-            version_id=version_id, page_number=number,
-            **{name: row[name] for name in (
-                "page_text", "content_hash", "summary", "summary_model",
-                "embedding_model", "dimensions", "summary_seconds", "embedding_seconds",
-            )},
+            version_id=version_id,
+            page_number=number,
+            **{
+                name: row[name]
+                for name in (
+                    "page_text",
+                    "content_hash",
+                    "summary",
+                    "summary_model",
+                    "embedding_model",
+                    "dimensions",
+                    "summary_seconds",
+                    "embedding_seconds",
+                )
+            },
             embedding=list(row["embedding"]),
         )
         for number, row in reused.items()
     ]
     for page, summary, summary_seconds in summaries:
-        log.info("페이지 임베딩 시작 | version=%s | page=%s", version_id, page.page_number)
+        log.info(
+            "페이지 임베딩 시작 | version=%s | page=%s", version_id, page.page_number
+        )
         started = time.perf_counter()
         result = embed(summary)
-        values.append(dict(
-            version_id=version_id,
-            page_number=page.page_number,
-            page_text=page.text,
-            content_hash=hashlib.sha256(page.text.encode("utf-8")).hexdigest(),
-            summary=summary,
-            summary_model=llm.model,
-            embedding_model=result["model"],
-            dimensions=result["dimensions"],
-            embedding=list(result["embedding"]),
-            summary_seconds=summary_seconds,
-            embedding_seconds=time.perf_counter() - started,
-        ))
+        _validate_embedding(result)
+        values.append(
+            dict(
+                version_id=version_id,
+                page_number=page.page_number,
+                page_text=page.text,
+                content_hash=hashlib.sha256(page.text.encode("utf-8")).hexdigest(),
+                summary=summary,
+                summary_model=llm.model,
+                embedding_model=result["model"],
+                dimensions=result["dimensions"],
+                embedding=list(result["embedding"]),
+                summary_seconds=summary_seconds,
+                embedding_seconds=time.perf_counter() - started,
+            )
+        )
 
     with db.begin_nested():
         statement = insert(vectors).values(values)
         changed = {
             name: getattr(statement.excluded, name)
             for name in (
-                "page_text", "content_hash", "summary", "summary_model",
-                "embedding_model", "dimensions", "embedding",
-                "summary_seconds", "embedding_seconds",
+                "page_text",
+                "content_hash",
+                "summary",
+                "summary_model",
+                "embedding_model",
+                "dimensions",
+                "embedding",
+                "summary_seconds",
+                "embedding_seconds",
             )
         }
         changed["updated_at"] = datetime.now(timezone.utc)
-        db.execute(statement.on_conflict_do_update(
-            index_elements=[vectors.c.version_id, vectors.c.page_number],
-            set_=changed,
-        ))
+        db.execute(
+            statement.on_conflict_do_update(
+                index_elements=[vectors.c.version_id, vectors.c.page_number],
+                set_=changed,
+            )
+        )
         # Remove obsolete pages if stored blocks were re-extracted with fewer pages.
-        db.execute(delete(vectors).where(
-            vectors.c.version_id == version_id,
-            vectors.c.page_number.not_in([page.page_number for page in pages]),
-        ))
+        db.execute(
+            delete(vectors).where(
+                vectors.c.version_id == version_id,
+                vectors.c.page_number.not_in([page.page_number for page in pages]),
+            )
+        )
         version.artifacts = {
             **(version.artifacts or {}),
             "page_summary_embedding": {
@@ -270,9 +316,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--version-id", type=UUID, help="document_versions.id")
-    group.add_argument("--all", action="store_true", help="페이지 블록이 있는 현재 문서 버전 전체")
+    group.add_argument(
+        "--all", action="store_true", help="페이지 블록이 있는 현재 문서 버전 전체"
+    )
     parser.add_argument("--limit", type=int, help="--all 처리 문서 수 제한")
-    parser.add_argument("--create-table", action="store_true", help="새 페이지 벡터 테이블만 생성")
+    parser.add_argument(
+        "--create-table", action="store_true", help="새 페이지 벡터 테이블만 생성"
+    )
     args = parser.parse_args()
     if not (args.version_id or args.all or args.create_table):
         parser.error("--version-id, --all 또는 --create-table을 지정하세요.")
@@ -296,11 +346,13 @@ def main():
                 .where(
                     Document.deleted_at.is_(None),
                     DocumentVersion.is_current.is_(True),
-                    select(DocumentBlock.id).where(
+                    select(DocumentBlock.id)
+                    .where(
                         DocumentBlock.version_id == DocumentVersion.id,
                         DocumentBlock.page_number > 0,
                         func.length(func.trim(DocumentBlock.content)) > 0,
-                    ).exists(),
+                    )
+                    .exists(),
                 )
                 .order_by(DocumentVersion.id)
             )

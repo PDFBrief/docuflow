@@ -149,7 +149,20 @@ sudo docker compose exec ollama ollama ps
 sudo docker compose logs --tail=100 backend
 ```
 
-Ollama 응답 후 모델을 바로 해제할 수 있어 ollama ps는 작업 중에 확인한다.
+`MODEL_RUNTIME=vultr-gpu`에서만 공고 첨부파일을 기본 5개 작업자가 각각 별도 DB 세션으로 처리한다.
+`NOTICE_FILE_WORKERS`로 파일 수, `LLM_MAX_CONCURRENCY`로 요약 동시 요청 수,
+`SUMMARY_EMBEDDING_MAX_CONCURRENCY`로 임베딩 동시 요청 수를 조절한다.
+GPU 기본값은 각각 5, 5, 2이며 OCR은 공유 엔진에서 한 번에 하나씩 실행한다.
+CPU 환경은 위 설정값에 관계없이 파일·요약·임베딩을 각각 1개씩 실행한다.
+파일 처리는 추가 스레드 풀 없이 순차 실행하며, 로컬 `.env`는 `MODEL_RUNTIME=`로 둔다.
+페이지 작업자를 추가로 생성하지 않아 파일 수에 비례해 요청 수가 중첩되지 않는다.
+
+Ollama 서비스는 `OLLAMA_NUM_PARALLEL=5`, `OLLAMA_MAX_LOADED_MODELS=2`가 기본이다.
+이 값은 FastAPI가 아닌 Ollama 서비스에 적용되어야 한다. 루트 `.env`에서 변경한 후
+`sudo docker compose up -d --build backend ollama`로 반영한다.
+모델은 각 파일 처리 후 해제하지 않고 기본 10분 유지한다. 환경 설정은
+`LLM_KEEP_ALIVE`, `SUMMARY_EMBEDDING_KEEP_ALIVE`로 조절한다.
+메모리가 부족하거나 전체 처리 시간이 늘어나면 동시 요청 수를 줄여 비교한다.
 
 ## 6. 자동 수집과 공고 임베딩 활성화
 
