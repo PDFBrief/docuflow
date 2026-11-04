@@ -92,6 +92,13 @@ PyTorch는 2.10.0+cu126을 명시하고 PaddlePaddle은 공식 cu118 휠 URL로 
 한 번의 pip 해석으로 설치하며 --no-deps로 충돌 검사를 우회하지 않는다.
 실제 공존/실행은 위 check_gpu.py와 실제 OCR/검색/대화 요청으로 확인한다.
 
+Paddle 휠은 약 1.38GB다. download_paddle_wheel.py가 공식 주소에서 다운로드하고
+HTTP 상태/전송 크기/ZIP CRC/메타데이터를 확인한 다음 pip에 로컬 파일로 전달한다.
+전송이나 검증 실패 시 최대 3번 다시 시도하며 오류 원인을 로그에 남긴다.
+검증된 휠은 BuildKit 캐시에 보관해 후속 패키지 설치가 실패해도 재사용한다.
+requirements-server.txt의 /opt/gpu-wheels 경로는 Docker 빌드 전용이므로 호스트에서
+이 목록을 그대로 pip install하지 않는다. 로컬 개발은 기존 requirements.txt를 사용한다.
+
 ## 4. DB 초기화와 실행
 
 이 절차는 새 DB로 시작한다. 기존 데이터 이전은 아래 별도 절차를 먼저 수행한다.
