@@ -1,0 +1,12 @@
+# Allow only build inputs. Never send .env, storage or a local venv to Docker.
+*
+!requirements-server.txt
+!app/
+!app/**
+!scripts/
+!scripts/**
+!alembic/
+!alembic/**
+!alembic.ini
+**/__pycache__
+**/*.pyc
