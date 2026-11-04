@@ -34,4 +34,12 @@ def embed_summary(summary: str) -> dict:
         or len(vectors) != 1
         or not isinstance(vectors[0], list)
     ):
-        raise RuntimeError('Invalid embedding vector returned by Ollama.') 
+        raise RuntimeError('Invalid embedding vector returned by Ollama.')
+
+    return {
+        "model": data.get(
+            "model", os.getenv("SUMMARY_EMBEDDING_MODEL", "bge-m3:latest")
+        ),
+        "dimensions": len(vectors[0]),
+        "embedding": vectors[0],
+    }
