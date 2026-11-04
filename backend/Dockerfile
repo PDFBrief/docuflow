@@ -22,6 +22,12 @@ RUN --mount=type=cache,id=docuflow-paddle-cu118,target=/opt/gpu-wheels,sharing=l
         --extra-index-url https://download.pytorch.org/whl/cu126 \
     && python -m pip check
 
+# cu11 and cu12 NCCL wheels both install nvidia/nccl/lib/libnccl.so.2.
+# Preserve Torch's required library outside that overlapping package directory.
+RUN python -m pip install --no-cache-dir --target /opt/torch-nccl nvidia-nccl-cu12==2.27.5
+ENV LD_PRELOAD=/opt/torch-nccl/nvidia/nccl/lib/libnccl.so.2
+RUN python -c "import ctypes, os; library = ctypes.CDLL(os.environ['LD_PRELOAD']); library.ncclCommShrink; import torch; import paddle; print('NCCL symbol and Torch/Paddle imports OK')"
+
 RUN useradd --create-home --uid 10001 app \
     && mkdir -p /app/storage /home/app/.cache /home/app/.paddlex /home/app/.paddleocr \
     && chown -R app:app /app /home/app

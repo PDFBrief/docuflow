@@ -1,7 +1,8 @@
 """Check actual Torch and Paddle CUDA operations inside the deployment image."""
 
-import paddle
+# The Docker image preloads its isolated NCCL library before Python starts.
 import torch
+import paddle
 
 
 def main():
