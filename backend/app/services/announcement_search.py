@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.core.config import embedding_device
 from app.database import get_engine
 from app.models.documents import EmbeddingModel
 from app.models.vectors import announcement_embeddings as vectors
@@ -26,7 +27,7 @@ def load_model(revision):
 
     # Reuse the exact downloaded revision without network metadata checks.
     return SentenceTransformer(
-        MODEL, revision=revision, device="cpu", local_files_only=True
+        MODEL, revision=revision, device=embedding_device(), local_files_only=True
     )
 
 

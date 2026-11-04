@@ -4,7 +4,7 @@ import os
 import httpx
 from dotenv import load_dotenv
 
-from app.core.config import BACKEND_ROOT
+from app.core.config import BACKEND_ROOT, ollama_gpu_layers
 
 
 def embed_summary(summary: str) -> dict:
@@ -25,7 +25,7 @@ def embed_summary(summary: str) -> dict:
                 "truncate": False,
                 "keep_alive": 0,
                 "options": {
-                    "num_gpu": int(os.getenv("SUMMARY_EMBEDDING_GPU_LAYERS", "0"))
+                    "num_gpu": ollama_gpu_layers("SUMMARY_EMBEDDING_GPU_LAYERS")
                 },
             },
         )

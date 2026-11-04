@@ -9,7 +9,7 @@ import httpx
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.core.config import BACKEND_ROOT
+from app.core.config import BACKEND_ROOT, ollama_gpu_layers
 
 SYSTEM_PROMPT = (
     "당신은 지원사업 신청 준비를 돕는 한국어 도우미입니다. "
@@ -110,7 +110,7 @@ def get_agent_llm() -> AgentLLM:
         model=os.getenv("AGENT_MODEL_NAME", "qwen3:1.7b").strip(),
         base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/"),
         context=int(os.getenv("AGENT_CONTEXT_SIZE", "2048")),
-        gpu_layers=int(os.getenv("AGENT_GPU_LAYERS", "0")),
+        gpu_layers=ollama_gpu_layers("AGENT_GPU_LAYERS"),
         timeout=float(os.getenv("AGENT_TIMEOUT_SECONDS", "180")),
         max_output_tokens=int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "512")),
     )
