@@ -1,4 +1,5 @@
 import sys
+import os
 import json
 import unittest
 from pathlib import Path
@@ -10,6 +11,34 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.services.llm.agent import AgentLLM, AgentMessage, is_greeting_only
+from app.core.config import embedding_device, is_vultr_gpu, ollama_gpu_layers
+
+
+class ModelRuntimeTests(unittest.TestCase):
+    def test_local_keeps_each_existing_gpu_setting(self):
+        with patch.dict(os.environ, {
+            "LLM_GPU_LAYERS": "12", "AGENT_GPU_LAYERS": "7",
+            "SUMMARY_EMBEDDING_GPU_LAYERS": "3", "VULTR_LLM_GPU_LAYERS": "99",
+        }, clear=True):
+            self.assertFalse(is_vultr_gpu())
+            self.assertEqual(embedding_device(), "cpu")
+            self.assertEqual(ollama_gpu_layers("LLM_GPU_LAYERS"), 12)
+            self.assertEqual(ollama_gpu_layers("AGENT_GPU_LAYERS"), 7)
+            self.assertEqual(ollama_gpu_layers("SUMMARY_EMBEDDING_GPU_LAYERS"), 3)
+
+    def test_local_defaults_are_unchanged(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(ollama_gpu_layers("LLM_GPU_LAYERS"), 0)
+
+    def test_vultr_uses_cuda_and_separate_layer_overrides(self):
+        with patch.dict(os.environ, {
+            "MODEL_RUNTIME": "vultr-gpu", "LLM_GPU_LAYERS": "0",
+            "VULTR_AGENT_GPU_LAYERS": "20",
+        }, clear=True):
+            self.assertEqual(embedding_device(), "cuda:0")
+            self.assertEqual(ollama_gpu_layers("LLM_GPU_LAYERS"), 99)
+            self.assertEqual(ollama_gpu_layers("AGENT_GPU_LAYERS"), 20)
+            self.assertEqual(ollama_gpu_layers("SUMMARY_EMBEDDING_GPU_LAYERS"), 99)
 
 
 class AgentLLMTests(unittest.TestCase):

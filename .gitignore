@@ -13,3 +13,7 @@ __pycache__/
 
 # Downloaded announcement originals
 backend/storage/
+
+# Server-side database/document backups
+backups/
+*.dump
