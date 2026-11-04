@@ -1,9 +1,11 @@
+import math
 import os
 
 import httpx
 from dotenv import load_dotenv
 
 from app.core.config import BACKEND_ROOT, ollama_gpu_layers
+
 
 def embed_summary(summary: str) -> dict:
     if not summary.strip():
@@ -29,13 +31,16 @@ def embed_summary(summary: str) -> dict:
         )
         response.raise_for_status()
         data = response.json()
-    vectors = data.get("embeddings") if isinstance(data, dict) else None
+    vectors = data.get("embeddings")
     if (
         not isinstance(vectors, list)
         or len(vectors) != 1
-        or not isinstance(vectors[0], list)
+        or not vectors[0]
+        or any(
+            not isinstance(x, (int, float)) or not math.isfinite(x) for x in vectors[0]
+        )
     ):
-        raise RuntimeError('Invalid embedding vector returned by Ollama.')
+        raise RuntimeError("Invalid embedding vector returned by Ollama.")
 
     return {
         "model": data.get(
