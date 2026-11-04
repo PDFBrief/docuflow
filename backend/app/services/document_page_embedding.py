@@ -197,7 +197,6 @@ def process_version_pages(db, version_id, *, llm_factory=get_llm, embed=embed_su
         log.info("페이지 임베딩 시작 | version=%s | page=%s", version_id, page.page_number)
         started = time.perf_counter()
         result = embed(summary)
-        _validate_embedding(result)
         values.append(dict(
             version_id=version_id,
             page_number=page.page_number,
