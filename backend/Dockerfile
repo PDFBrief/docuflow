@@ -14,7 +14,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements-server.txt ./
-RUN python -m pip install --no-cache-dir -r requirements-server.txt \
+COPY scripts/download_paddle_wheel.py /tmp/download_paddle_wheel.py
+# Keep the verified 1.3 GB wheel across failed/repeated builds, but out of the image.
+RUN --mount=type=cache,id=docuflow-paddle-cu118,target=/opt/gpu-wheels,sharing=locked \
+    python /tmp/download_paddle_wheel.py --directory /opt/gpu-wheels \
+    && python -m pip install --no-cache-dir -r requirements-server.txt \
         --extra-index-url https://download.pytorch.org/whl/cu126 \
     && python -m pip check
 
