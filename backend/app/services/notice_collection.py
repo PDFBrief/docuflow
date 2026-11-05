@@ -1,5 +1,7 @@
 """Daily collection; content-addressed originals and atomic version publication."""
 
+from app.services.processing_diagnostics import diagnostic_stage, diagnosed
+
 import asyncio
 import hashlib
 import json
@@ -61,7 +63,10 @@ def _log_event(level, event, **fields):
         if value is None:
             continue
         parts.append(f"{key}={value}")
-    log.log(level, " | ".join(parts))
+    # 오류 확인용 코드: 축약된 reason과 별도로 전체 원인 예외를 기록한다.
+    log.log(level, " | ".join(parts), exc_info=event in {
+        "document_extract_failed", "notice_file_failed"
+    })
 
 
 def due_date(now=None):
@@ -149,6 +154,8 @@ def _download_extension(
     return ""
 
 
+# 오류 확인용 코드: 단계별 식별자·소요 시간·원래 예외를 기록한다.
+@diagnosed("download")
 def download_original(client, url, stop=None, *, filename: str | None = None):
     """Stream to temp, hash, atomically publish while preserving the original file extension."""
     maximum = max(1, int(os.getenv("NOTICE_MAX_FILE_MB", "50"))) * 1024 * 1024
@@ -647,7 +654,9 @@ def _ensure_page_embeddings(db, version, *, atomic=False):
     try:
         result = ensure_version_page_embeddings(db, version_id)
         if result["status"] == "completed":
-            db.commit()
+            # 오류 확인용 코드: SQL 실행 이후 실제 commit 실패도 별도로 기록한다.
+            with diagnostic_stage("database_commit"):
+                db.commit()
             log.info(
                 "페이지 임베딩 저장 완료 | version=%s | pages=%s",
                 version_id,
@@ -664,7 +673,9 @@ def _ensure_page_embeddings(db, version, *, atomic=False):
                 "error": f"{type(error).__name__}: {error}",
             },
         }
-        db.commit()
+        # 오류 확인용 코드: SQL 실행 이후 실제 commit 실패도 별도로 기록한다.
+        with diagnostic_stage("database_commit"):
+            db.commit()
         log.exception("페이지 임베딩 실패 | version=%s", version_id)
         raise
 
@@ -691,6 +702,8 @@ def _ensure_archive_page_embeddings(db, document, *, seen=None, atomic=False):
                 _ensure_page_embeddings(db, version, atomic=atomic)
 
 
+# 오류 확인용 코드: 단계별 식별자·소요 시간·원래 예외를 기록한다.
+@diagnosed("document_processing")
 def extract_notice_document(
     db, document, *, run_ocr: bool = True, atomic=False, version=None
 ):
@@ -710,7 +723,9 @@ def extract_notice_document(
                     db, document, run_ocr=run_ocr, atomic=atomic, version=version
                 )
                 if not atomic:
-                    db.commit()
+                    # 오류 확인용 코드: SQL 실행 이후 실제 commit 실패도 별도로 기록한다.
+                    with diagnostic_stage("database_commit"):
+                        db.commit()
             else:
                 _log_event(
                     logging.INFO,
@@ -770,7 +785,9 @@ def extract_notice_document(
                 db.flush()
             # Preserve successful OCR even if the subsequent LLM/vector step fails.
             if not atomic:
-                db.commit()
+                # 오류 확인용 코드: SQL 실행 이후 실제 commit 실패도 별도로 기록한다.
+                with diagnostic_stage("database_commit"):
+                    db.commit()
         # Run even when a legacy whole-document vector already exists. Completed
         # page vectors are checked against current block text/model names and reused.
         _ensure_page_embeddings(db, version, atomic=atomic)
@@ -782,7 +799,9 @@ def extract_notice_document(
                         "첨부파일에서 임베딩할 텍스트를 추출하지 못했습니다."
                     )
             if not atomic:
-                db.commit()
+                # 오류 확인용 코드: SQL 실행 이후 실제 commit 실패도 별도로 기록한다.
+                with diagnostic_stage("database_commit"):
+                    db.commit()
         _log_event(
             logging.INFO,
             "document_extract_done",
@@ -850,6 +869,8 @@ def update_notice_document(db, document, version, downloaded):
     return candidate
 
 
+# 오류 확인용 코드: 단계별 식별자·소요 시간·원래 예외를 기록한다.
+@diagnosed("attachment")
 def process_notice_attachment(db, client, doc, state, stop):
     """Reuse saved originals and commit each completed processing stage."""
     _log_event(
@@ -871,7 +892,9 @@ def process_notice_attachment(db, client, doc, state, stop):
             updating = True
             update_notice_document(db, doc, version, downloaded)
             state.downloaded_count += 1
-            db.commit()
+            # 오류 확인용 코드: SQL 실행 이후 실제 commit 실패도 별도로 기록한다.
+            with diagnostic_stage("database_commit"):
+                db.commit()
             return None
         if not had_original:
             _log_event(
@@ -885,7 +908,9 @@ def process_notice_attachment(db, client, doc, state, stop):
             with db.begin_nested():
                 persist_download(db, doc, downloaded, datetime.now(timezone.utc))
             state.downloaded_count += 1
-            db.commit()
+            # 오류 확인용 코드: SQL 실행 이후 실제 commit 실패도 별도로 기록한다.
+            with diagnostic_stage("database_commit"):
+                db.commit()
         else:
             doc.download_status = "completed"
             _log_event(
@@ -931,13 +956,17 @@ def process_notice_attachment(db, client, doc, state, stop):
             doc.download_status = "failed"
             doc.download_error = "첨부파일 다운로드/저장 실패: " + type(error).__name__
         state.failed_count += 1
-        db.commit()
+        # 오류 확인용 코드: SQL 실행 이후 실제 commit 실패도 별도로 기록한다.
+        with diagnostic_stage("database_commit"):
+            db.commit()
         return ("update:" if updating else "download:") + type(error).__name__
     try:
         if not extract_notice_document(db, doc, run_ocr=True):
             raise DownloadError("첨부파일 처리 결과가 없습니다.")
         doc.download_error = None
-        db.commit()
+        # 오류 확인용 코드: SQL 실행 이후 실제 commit 실패도 별도로 기록한다.
+        with diagnostic_stage("database_commit"):
+            db.commit()
         _log_event(
             logging.INFO,
             "notice_file_done",
@@ -960,7 +989,9 @@ def process_notice_attachment(db, client, doc, state, stop):
         )
         db.rollback()
         doc.download_error = "첨부파일 OCR/임베딩 실패: " + type(error).__name__
-        db.commit()
+        # 오류 확인용 코드: SQL 실행 이후 실제 commit 실패도 별도로 기록한다.
+        with diagnostic_stage("database_commit"):
+            db.commit()
         return "ocr_embedding:" + type(error).__name__
     return None
 
@@ -1063,7 +1094,9 @@ def collect_notices(
                 )
                 state.error_message = None
                 state.notice_count = state.downloaded_count = state.failed_count = 0
-                db.commit()
+                # 오류 확인용 코드: SQL 실행 이후 실제 commit 실패도 별도로 기록한다.
+                with diagnostic_stage("database_commit"):
+                    db.commit()
                 failures = {}
                 pending_notices = set()
                 _log_event(
@@ -1125,7 +1158,9 @@ def collect_notices(
                                     "공고 첨부파일 메타데이터 갱신 실패"
                                 )
 
-                    db.commit()
+                    # 오류 확인용 코드: SQL 실행 이후 실제 commit 실패도 별도로 기록한다.
+                    with diagnostic_stage("database_commit"):
+                        db.commit()
                     # The coordinator alone persists counters and completion state.
                     jobs = {
                         doc.id: notice_id
@@ -1159,14 +1194,18 @@ def collect_notices(
                         remaining[notice_id] -= 1
                         if not remaining[notice_id]:
                             pending_notices.discard(notice_id)
-                        db.commit()
+                        # 오류 확인용 코드: SQL 실행 이후 실제 commit 실패도 별도로 기록한다.
+                        with diagnostic_stage("database_commit"):
+                            db.commit()
                     if stop.is_set():
                         raise DownloadError("서버 종료로 수집을 중단했습니다.")
                     state.status = "partial" if failures else "completed"
                     if scheduled:
                         state.last_scheduled_date = slot
                     state.finished_at = datetime.now(timezone.utc)
-                    db.commit()
+                    # 오류 확인용 코드: SQL 실행 이후 실제 commit 실패도 별도로 기록한다.
+                    with diagnostic_stage("database_commit"):
+                        db.commit()
                     _log_event(
                         logging.INFO,
                         "notice_collection_end",
@@ -1190,7 +1229,9 @@ def collect_notices(
                         timezone.utc
                     )
                     state.error_message = "공고 수집 중 오류가 발생했습니다. API 키·네트워크·DB 설정을 확인하세요."
-                    db.commit()
+                    # 오류 확인용 코드: SQL 실행 이후 실제 commit 실패도 별도로 기록한다.
+                    with diagnostic_stage("database_commit"):
+                        db.commit()
                     log.error("공고 수집 중단 | 오류=%s", type(error).__name__)
                     return dict(status="failed", error=state.error_message)
                 finally:

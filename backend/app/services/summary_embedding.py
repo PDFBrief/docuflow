@@ -1,3 +1,5 @@
+from app.services.processing_diagnostics import diagnostic_stage, diagnosed
+import logging
 import math
 import os
 
@@ -8,6 +10,8 @@ from app.core.config import BACKEND_ROOT, ollama_gpu_layers
 from app.services.model_concurrency import inference_slot
 
 
+# 오류 확인용 코드: 단계별 식별자·소요 시간·원래 예외를 기록한다.
+@diagnosed("embedding_request")
 def embed_summary(summary: str) -> dict:
     if not summary.strip():
         raise ValueError("Summary must not be empty.")
@@ -30,6 +34,13 @@ def embed_summary(summary: str) -> dict:
                 },
             },
         )
+        # 오류 확인용 코드: HTTP 실패 시 Ollama가 반환한 원인을 기록한다.
+        if response.is_error:
+            logging.getLogger(__name__).error(
+                "Ollama request failed | endpoint=/api/embed | model=%s | status=%s | response=%s",
+                os.getenv("SUMMARY_EMBEDDING_MODEL", "bge-m3:latest"),
+                response.status_code, response.text[:2000],
+            )
         response.raise_for_status()
         data = response.json()
     vectors = data.get("embeddings")

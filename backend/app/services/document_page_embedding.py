@@ -12,6 +12,8 @@ to the existing summarizer without adding metadata or splitting them further;
 its context/output limits therefore apply. Existing OCR text is not corrected.
 """
 
+from app.services.processing_diagnostics import diagnostic_stage, diagnosed
+
 import argparse
 from collections import defaultdict
 from dataclasses import dataclass
@@ -143,6 +145,8 @@ def ensure_version_page_embeddings(db, version_id):
     return process_version_pages(db, version_id, reuse_existing=True)
 
 
+# 오류 확인용 코드: 단계별 식별자·소요 시간·원래 예외를 기록한다.
+@diagnosed("page_pipeline")
 def process_version_pages(
     db, version_id, *, llm_factory=get_llm, embed=embed_summary, reuse_existing=False
 ):
@@ -198,9 +202,11 @@ def process_version_pages(
             "페이지 요약 시작 | version=%s | page=%s", version_id, page.page_number
         )
         started = time.perf_counter()
-        summary = llm.summarize(page.text)
-        if not isinstance(summary, str) or not summary.strip():
-            raise ValueError(f"Empty LLM summary for page {page.page_number}.")
+        # 오류 확인용 코드: 이 단계의 실패 위치와 원래 예외를 기록한다.
+        with diagnostic_stage("page_summary", version_id=version_id, page=page.page_number, model=llm.model):
+            summary = llm.summarize(page.text)
+            if not isinstance(summary, str) or not summary.strip():
+                raise ValueError(f"Empty LLM summary for page {page.page_number}.")
         summaries.append((page, summary.strip(), time.perf_counter() - started))
 
     values = [
@@ -229,8 +235,10 @@ def process_version_pages(
             "페이지 임베딩 시작 | version=%s | page=%s", version_id, page.page_number
         )
         started = time.perf_counter()
-        result = embed(summary)
-        _validate_embedding(result)
+        # 오류 확인용 코드: 이 단계의 실패 위치와 원래 예외를 기록한다.
+        with diagnostic_stage("page_embedding", version_id=version_id, page=page.page_number):
+            result = embed(summary)
+            _validate_embedding(result)
         values.append(
             dict(
                 version_id=version_id,
@@ -247,49 +255,51 @@ def process_version_pages(
             )
         )
 
-    with db.begin_nested():
-        statement = insert(vectors).values(values)
-        changed = {
-            name: getattr(statement.excluded, name)
-            for name in (
-                "page_text",
-                "content_hash",
-                "summary",
-                "summary_model",
-                "embedding_model",
-                "dimensions",
-                "embedding",
-                "summary_seconds",
-                "embedding_seconds",
+    # 오류 확인용 코드: 이 단계의 실패 위치와 원래 예외를 기록한다.
+    with diagnostic_stage("page_vector_store", version_id=version_id):
+        with db.begin_nested():
+            statement = insert(vectors).values(values)
+            changed = {
+                name: getattr(statement.excluded, name)
+                for name in (
+                    "page_text",
+                    "content_hash",
+                    "summary",
+                    "summary_model",
+                    "embedding_model",
+                    "dimensions",
+                    "embedding",
+                    "summary_seconds",
+                    "embedding_seconds",
+                )
+            }
+            changed["updated_at"] = datetime.now(timezone.utc)
+            db.execute(
+                statement.on_conflict_do_update(
+                    index_elements=[vectors.c.version_id, vectors.c.page_number],
+                    set_=changed,
+                )
             )
-        }
-        changed["updated_at"] = datetime.now(timezone.utc)
-        db.execute(
-            statement.on_conflict_do_update(
-                index_elements=[vectors.c.version_id, vectors.c.page_number],
-                set_=changed,
+            # Remove obsolete pages if stored blocks were re-extracted with fewer pages.
+            db.execute(
+                delete(vectors).where(
+                    vectors.c.version_id == version_id,
+                    vectors.c.page_number.not_in([page.page_number for page in pages]),
+                )
             )
-        )
-        # Remove obsolete pages if stored blocks were re-extracted with fewer pages.
-        db.execute(
-            delete(vectors).where(
-                vectors.c.version_id == version_id,
-                vectors.c.page_number.not_in([page.page_number for page in pages]),
-            )
-        )
-        version.artifacts = {
-            **(version.artifacts or {}),
-            "page_summary_embedding": {
-                "status": "completed",
-                "page_numbers": [page.page_number for page in pages],
-                "summary_model": values[0]["summary_model"],
-                "embedding_models": sorted({row["embedding_model"] for row in values}),
-                "pipeline_signature": signature,
-                "reused_pages": len(reused),
-                "computed_pages": len(pending),
-            },
-        }
-        db.flush()
+            version.artifacts = {
+                **(version.artifacts or {}),
+                "page_summary_embedding": {
+                    "status": "completed",
+                    "page_numbers": [page.page_number for page in pages],
+                    "summary_model": values[0]["summary_model"],
+                    "embedding_models": sorted({row["embedding_model"] for row in values}),
+                    "pipeline_signature": signature,
+                    "reused_pages": len(reused),
+                    "computed_pages": len(pending),
+                },
+            }
+            db.flush()
     return {
         "status": "completed",
         "version_id": str(version_id),
