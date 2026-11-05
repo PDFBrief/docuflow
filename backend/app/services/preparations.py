@@ -1,6 +1,9 @@
 """Private saved announcements and uploaded document versions."""
 
+from app.services.processing_diagnostics import diagnostic_stage, diagnosed
+
 import hashlib
+import logging
 import mimetypes
 import os
 from pathlib import Path
@@ -37,6 +40,8 @@ from app.services.text_extractor import (
     TextBlock,
     extract_document_content,
 )
+
+log = logging.getLogger(__name__)
 
 SUPPORTED = {
     ".zip",
@@ -420,6 +425,8 @@ def uploaded_document_embedding_completed(db, version):
     )
 
 
+# 오류 확인용 코드: 단계별 식별자·소요 시간·원래 예외를 기록한다.
+@diagnosed("uploaded_document")
 def process_uploaded_version(
     db,
     version_id,
@@ -456,8 +463,15 @@ def process_uploaded_version(
                 "ocr_processing": "completed",
             }
 
+        # 오류 확인용 코드: 실제 임베딩 오류가 UUID 오류로 무시되지 않게 분리한다.
         try:
             uuid.UUID(str(version.id))
+        except (TypeError, ValueError, AttributeError):
+            valid_version_id = False
+        else:
+            valid_version_id = True
+
+        if valid_version_id:
             page_result = ensure_version_page_embeddings(db, version.id)
             page_status = page_result.get("status", "skipped")
             if page_status in {"completed", "skipped"}:
@@ -469,26 +483,23 @@ def process_uploaded_version(
                         "pages": page_result.get("pages", 0),
                     },
                 }
-        except (TypeError, ValueError, AttributeError):
-            page_result = {"status": "skipped", "reason": "invalid_version_id"}
-
-        if not uploaded_document_embedding_completed(db, version):
-            try:
-                uuid.UUID(str(version.id))
-                summary_result = process_summary_embedding(db, version.id)
-                if summary_result.get("status") != "completed":
-                    raise RuntimeError("업로드 문서 요약 임베딩이 실패했습니다.")
-            except (TypeError, ValueError, AttributeError):
-                pass
+        if valid_version_id and not uploaded_document_embedding_completed(db, version):
+            summary_result = process_summary_embedding(db, version.id)
+            if summary_result.get("status") != "completed":
+                raise RuntimeError("업로드 문서 요약 임베딩이 실패했습니다.")
 
         version.extraction_status = "completed"
         version.error_message = None
         db.flush()
         return True
     except Exception as exc:  # pragma: no cover - defensive pipeline handling
-        version.extraction_status = "failed"
-        version.error_message = str(exc)
-        db.flush()
+        # 오류 확인용 코드: 실패한 세션에 추가 flush 없이 최초 예외를 보존한다.
+        log.exception("문서 처리 실패 | version=%s | source=%s", version_id, resolved_path)
+        # A failed flush makes the session unusable until the caller rolls back.
+        # Do not mask the original database error with PendingRollbackError.
+        if db.is_active:
+            version.extraction_status = "failed"
+            version.error_message = str(exc)
         raise
 
 
@@ -546,6 +557,8 @@ def _table_rows_to_list(block: TableBlock):
     ]
 
 
+# 오류 확인용 코드: 단계별 식별자·소요 시간·원래 예외를 기록한다.
+@diagnosed("extract_and_store_blocks")
 def save_document_blocks(
     db,
     version_id,
@@ -560,7 +573,9 @@ def save_document_blocks(
     version = db.get(DocumentVersion, version_id)
     if version is None:
         raise HTTPException(404, "문서 버전을 찾을 수 없습니다.")
-    blocks = extract_document_content(source_path)
+    # 오류 확인용 코드: 이 단계의 실패 위치와 원래 예외를 기록한다.
+    with diagnostic_stage("document_parse", version_id=version_id, source_path=source_path):
+        blocks = extract_document_content(source_path)
     if run_ocr and PaddleOCRService is None:
         raise RuntimeError(
             "PaddleOCR is not installed. Install paddleocr and the matching paddlepaddle package before OCR-enabled extraction."
@@ -620,11 +635,18 @@ def save_document_blocks(
                     if cached is not None:
                         content, confidence = cached
                     else:
-                        result = service.ocr_file(block.image_path)
-                        content, confidence = result.text.strip(), result.confidence
+                        # 오류 확인용 코드: 이 단계의 실패 위치와 원래 예외를 기록한다.
+                        with diagnostic_stage("image_ocr", version_id=version_id, block=block_index, image_path=block.image_path):
+                            result = service.ocr_file(block.image_path)
+                            content, confidence = result.text.strip(), result.confidence
                         ocr_cache[image_hash] = (content, confidence)
                     locator.update(image_sha256=image_hash, ocr_signature=signature)
                 except Exception as error:
+                    # 오류 확인용 코드: OCR 내부 예외와 이미지 위치를 보존한다.
+                    log.exception(
+                        "이미지 OCR 실패 | version=%s | block=%s | image=%s | strict=%s",
+                        version_id, block_index, block.image_path, strict_ocr,
+                    )
                     if strict_ocr:
                         raise RuntimeError(
                             "첨부파일 이미지 OCR에 실패했습니다."

@@ -1,3 +1,5 @@
+from app.services.processing_diagnostics import diagnostic_stage, diagnosed
+import logging
 import os
 from dataclasses import dataclass
 import httpx
@@ -22,11 +24,19 @@ class Ollama:
     keep_alive: str
     timeout: float
 
+    # 오류 확인용 코드: 연결·시간 초과·JSON 응답 오류까지 기록한다.
+    @diagnosed("summary_request")
     def _post(self, payload):
         with inference_slot("LLM_MAX_CONCURRENCY", 5), httpx.Client(
             base_url=self.base_url, timeout=self.timeout, trust_env=False
         ) as client:
             response = client.post("/api/generate", json=payload)
+            # 오류 확인용 코드: HTTP 실패 시 Ollama가 반환한 원인을 기록한다.
+            if response.is_error:
+                logging.getLogger(__name__).error(
+                    "Ollama request failed | endpoint=/api/generate | model=%s | status=%s | response=%s",
+                    self.model, response.status_code, response.text[:2000],
+                )
             response.raise_for_status()
             data = response.json()
         if data.get("error"):
