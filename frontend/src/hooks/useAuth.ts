@@ -3,13 +3,13 @@ import type { AuthState, AuthUser } from '../types/auth'
 
 function readUser(value: unknown): AuthUser | null {
   if (typeof value !== 'object' || value === null) return null
-  const candidate = value as { id?: unknown; username?: unknown }
+  const candidate = value as { id?: unknown; username?: unknown; is_admin?: unknown }
   if (
     (typeof candidate.id !== 'string' && typeof candidate.id !== 'number') ||
     typeof candidate.username !== 'string'
   )
     return null
-  return { id: String(candidate.id), username: candidate.username }
+  return { id: String(candidate.id), username: candidate.username, is_admin: candidate.is_admin === true }
 }
 
 // Authentication must be confirmed by the backend; no simulated login/local token.

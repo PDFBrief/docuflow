@@ -10,6 +10,7 @@ class User(Timestamps, Base):
     username = sa.Column(sa.String(64), nullable=False)
     password_hash = sa.Column(sa.Text, nullable=False)
     is_active = sa.Column(sa.Boolean, nullable=False, server_default=sa.true())
+    is_admin = sa.Column(sa.Boolean, nullable=False, server_default=sa.false())
     __table_args__ = (
         sa.Index("uq_users_username_lower", sa.func.lower(username), unique=True),
         sa.CheckConstraint("length(trim(username)) > 0", name="username_not_empty"),

@@ -1,4 +1,4 @@
-export type AuthUser = { id: string; username: string }
+export type AuthUser = { id: string; username: string; is_admin: boolean }
 export type AuthState = {
   user: AuthUser | null
   checking: boolean
