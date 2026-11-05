@@ -4,6 +4,7 @@ import { Toast } from './components/common/Toast'
 import { NoticeListPage } from './features/notices/NoticeListPage'
 import { PreparationPage } from './features/preparation/PreparationPage'
 import { LoginDialog } from './features/auth/LoginDialog'
+import { AdminPage } from './features/admin/AdminPage'
 import { filterSaved } from './features/notices/noticeQuery'
 import { useWorkspace } from './hooks/useWorkspace'
 import { useNoticeExplorer } from './hooks/useNoticeExplorer'
@@ -151,6 +152,8 @@ function WorkspaceApp({ auth, initialNotice, onNoticeChange }: {
 function App() {
   const auth = useAuth()
   const [openedNotice, setOpenedNotice] = useState<Notice | null>(null)
+  if (auth.checking) return <div className="explorer-state" role="status">로그인 상태 확인 중…</div>
+  if (auth.user?.is_admin) return <AdminPage auth={auth} />
   // Remount workspace on account changes so another user's personal files cannot remain visible.
   return <WorkspaceApp key={auth.user?.id || 'guest'} auth={auth} initialNotice={openedNotice} onNoticeChange={setOpenedNotice} />
 }

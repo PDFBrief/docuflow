@@ -53,8 +53,10 @@ export function NoticeListPage({
 }: Props) {
   const pages = Math.max(1, Math.ceil(total / 20))
   const shownPages = Array.from({ length: pages }, (_, i) => i + 1).filter(
-    (n) => n === 1 || n === pages || Math.abs(n - page) <= 1,
+    (n) => n <= 4 || n >= pages - 3 || Math.abs(n - page) <= 3,
   )
+  const [jumpGap, setJumpGap] = useState<number | null>(null)
+  const [jumpPage, setJumpPage] = useState('')
   const [date] = useState(() =>
     new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Seoul' })
       .format(new Date())
@@ -180,7 +182,50 @@ export function NoticeListPage({
               {shownPages.map((n, i) => (
                 <span key={n}>
                   {i > 0 && n - shownPages[i - 1] > 1 && (
-                    <span className="page-gap">…</span>
+                    <span className="page-gap-container">
+                      <Button
+                        className="page-button page-gap"
+                        aria-label="페이지 번호 입력"
+                        aria-expanded={jumpGap === n}
+                        onClick={() => {
+                          setJumpGap(jumpGap === n ? null : n)
+                          setJumpPage('')
+                        }}
+                      >
+                        …
+                      </Button>
+                      {jumpGap === n && (
+                        <form
+                          className="page-jump"
+                          onKeyDown={(event) => {
+                            if (event.key === 'Escape') setJumpGap(null)
+                          }}
+                          onSubmit={(event) => {
+                            event.preventDefault()
+                            const target = Number(jumpPage)
+                            if (!Number.isInteger(target) || target < 1 || target > pages) return
+                            setJumpGap(null)
+                            onChange({ page: target })
+                          }}
+                        >
+                          <label>
+                            이동할 페이지 (1–{pages})
+                            <input
+                              autoFocus
+                              type="number"
+                              min={1}
+                              max={pages}
+                              step={1}
+                              required
+                              value={jumpPage}
+                              onChange={(event) => setJumpPage(event.target.value)}
+                            />
+                          </label>
+                          <Button className="page-button" type="submit">이동</Button>
+                          <Button className="page-button" type="button" onClick={() => setJumpGap(null)}>닫기</Button>
+                        </form>
+                      )}
+                    </span>
                   )}
                   <Button
                     className={'page-button' + (n === page ? ' current' : '')}

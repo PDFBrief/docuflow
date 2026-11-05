@@ -20,6 +20,7 @@ class PublicUser(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: UUID
     username: str
+    is_admin: bool = False
 
 
 class AuthResponse(BaseModel):

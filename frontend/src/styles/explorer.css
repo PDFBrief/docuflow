@@ -701,6 +701,42 @@ a.notice-file-chip:hover {
   padding: 0 8px;
   color: var(--muted);
 }
+.page-gap-container {
+  position: relative;
+  display: inline-flex;
+  margin-right: 7px;
+}
+.page-jump {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  display: flex;
+  align-items: flex-end;
+  gap: 7px;
+  width: 260px;
+  max-width: calc(100vw - 32px);
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 4px 16px #253d4220;
+}
+.page-jump label {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+}
+.page-jump input {
+  display: block;
+  width: 100%;
+  height: 34px;
+  margin-top: 6px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
 .explorer-footnote {
   font-size: 10px;
   line-height: 1.9;
