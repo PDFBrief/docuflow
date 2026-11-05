@@ -698,30 +698,9 @@ def _extract_image_file(path: Path) -> list[DocumentBlock]:
     ]
 
 
-def extract_document_content(source: str | Path) -> list[DocumentBlock]:
-    """Return text, tables, and images in document order.
-
-    HWP/HWPX blocks use section and paragraph positions. PDF blocks use a
-    zero-based page index and page-relative bounding box. Image files are
-    written under ``backend/storage/extracted-images`` and referenced by
-    ``ImageBlock.image_path``. Call :func:`cleanup_extracted_images` after OCR.
-    """
-    path = Path(source)
+def _extract_hwp_hwpx(path: Path) -> list[DocumentBlock]:
+    """Extract ordered text/table/image blocks from an HWP or HWPX file."""
     suffix = path.suffix.lower()
-    if suffix in {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}:
-        return _extract_image_file(path)
-    if suffix == ".zip":
-        return _extract_zip_archive(path)
-    if suffix == ".pdf":
-        return _extract_pdf(path)
-    if suffix == ".docx":
-        return _extract_docx(path)
-    if suffix == ".pptx":
-        return _extract_pptx(path)
-    if suffix == ".xls":
-        return _extract_xls(path)
-    if suffix == ".xlsx":
-        return _extract_xlsx(path)
     if suffix == ".hwp":
         try:
             raw_bytes = path.read_bytes()
@@ -737,7 +716,7 @@ def extract_document_content(source: str | Path) -> list[DocumentBlock]:
         archive_source = path
     else:
         raise ValueError(
-            f"Unsupported document format: {path.suffix or '(no extension)'}"
+            f"Unsupported HWP/HWPX format: {path.suffix or '(no extension)'}"
         )
 
     blocks: list[DocumentBlock] = []
@@ -944,3 +923,34 @@ def extract_document_content(source: str | Path) -> list[DocumentBlock]:
             walk(section.element, paragraph_infos, section.index)
 
     return blocks
+
+
+def extract_document_content(source: str | Path) -> list[DocumentBlock]:
+    """Return text, tables, and images in document order.
+
+    HWP/HWPX blocks use section and paragraph positions. PDF blocks use a
+    zero-based page index and page-relative bounding box. Image files are
+    written under ``backend/storage/extracted-images`` and referenced by
+    ``ImageBlock.image_path``. Call :func:`cleanup_extracted_images` after OCR.
+    """
+    path = Path(source)
+    suffix = path.suffix.lower()
+    if suffix in {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}:
+        return _extract_image_file(path)
+    if suffix == ".zip":
+        return _extract_zip_archive(path)
+    if suffix == ".pdf":
+        return _extract_pdf(path)
+    if suffix == ".docx":
+        return _extract_docx(path)
+    if suffix == ".pptx":
+        return _extract_pptx(path)
+    if suffix == ".xls":
+        return _extract_xls(path)
+    if suffix == ".xlsx":
+        return _extract_xlsx(path)
+    if suffix in {".hwp", ".hwpx"}:
+        return _extract_hwp_hwpx(path)
+    raise ValueError(
+        f"Unsupported document format: {path.suffix or '(no extension)'}"
+    )

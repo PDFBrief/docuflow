@@ -27,6 +27,10 @@ from app.services.notices import normalize_notice
 from app.services.notice_store import storage_root, storage_path
 from app.services.paddle_ocr_service import PaddleOCRService
 from app.services.document_page_diff import reuse_source_version
+from app.services.document_page_embedding import ensure_version_page_embeddings
+from app.services.document_summary_embedding import (
+    process_version as process_summary_embedding,
+)
 from app.services.text_extractor import (
     ImageBlock,
     TableBlock,
@@ -406,6 +410,16 @@ def resolve_source_path(db, version_id, source_path):
     )
 
 
+def uploaded_document_embedding_completed(db, version):
+    artifacts = version.artifacts or {}
+    page_marker = artifacts.get("page_summary_embedding") or {}
+    summary_marker = artifacts.get("summary_embedding") or {}
+    return (
+        page_marker.get("status") in {"completed", "skipped"}
+        and summary_marker.get("status") == "completed"
+    )
+
+
 def process_uploaded_version(
     db,
     version_id,
@@ -441,6 +455,32 @@ def process_uploaded_version(
                 **(version.artifacts or {}),
                 "ocr_processing": "completed",
             }
+
+        try:
+            uuid.UUID(str(version.id))
+            page_result = ensure_version_page_embeddings(db, version.id)
+            page_status = page_result.get("status", "skipped")
+            if page_status in {"completed", "skipped"}:
+                version.artifacts = {
+                    **(version.artifacts or {}),
+                    "page_summary_embedding": {
+                        "status": page_status,
+                        "reason": page_result.get("reason"),
+                        "pages": page_result.get("pages", 0),
+                    },
+                }
+        except (TypeError, ValueError, AttributeError):
+            page_result = {"status": "skipped", "reason": "invalid_version_id"}
+
+        if not uploaded_document_embedding_completed(db, version):
+            try:
+                uuid.UUID(str(version.id))
+                summary_result = process_summary_embedding(db, version.id)
+                if summary_result.get("status") != "completed":
+                    raise RuntimeError("업로드 문서 요약 임베딩이 실패했습니다.")
+            except (TypeError, ValueError, AttributeError):
+                pass
+
         version.extraction_status = "completed"
         version.error_message = None
         db.flush()
