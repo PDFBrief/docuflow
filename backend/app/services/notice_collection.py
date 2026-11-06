@@ -34,10 +34,11 @@ from app.services.notices import (
 from app.services.notice_store import storage_path, storage_root
 from app.services.notice_file_identity import attachment_identity
 from app.services.paddle_ocr_service import shared_ocr_service
-from app.services.document_summary_embedding import (
-    process_version as process_summary_embedding,
+from app.services.document_processing import (
+    ensure_document_embeddings,
+    ensure_page_embeddings as _ensure_page_embeddings,
+    summary_embedding_completed,
 )
-from app.services.document_page_embedding import ensure_version_page_embeddings
 from app.services.preparations import process_uploaded_version
 from app.services.model_concurrency import worker_limit
 
@@ -64,9 +65,11 @@ def _log_event(level, event, **fields):
             continue
         parts.append(f"{key}={value}")
     # 오류 확인용 코드: 축약된 reason과 별도로 전체 원인 예외를 기록한다.
-    log.log(level, " | ".join(parts), exc_info=event in {
-        "document_extract_failed", "notice_file_failed"
-    })
+    log.log(
+        level,
+        " | ".join(parts),
+        exc_info=event in {"document_extract_failed", "notice_file_failed"},
+    )
 
 
 def due_date(now=None):
@@ -277,16 +280,20 @@ def upsert_notice(db, raw, fetched_at):
         enqueue_announcement(db, values)
     docs = []
     existing_roots = db.scalars(
-        select(Document).where(
+        select(Document)
+        .where(
             Document.announcement_id == notice.id,
             Document.source_type == "announcement",
             Document.deleted_at.is_(None),
             Document.parent_document_id.is_(None),
-        ).order_by(Document.created_at.desc(), Document.id)
+        )
+        .order_by(Document.created_at.desc(), Document.id)
     ).all()
     by_identity = {}
     for existing_doc in existing_roots:
-        by_identity.setdefault(attachment_identity(existing_doc.source_url), existing_doc)
+        by_identity.setdefault(
+            attachment_identity(existing_doc.source_url), existing_doc
+        )
     for file in notice.files:
         if not file.downloadUrl:
             continue
@@ -361,25 +368,6 @@ def current_notice_version(db, document):
 
 def stored_original_exists(version):
     return version is not None and storage_path(version.storage_key).is_file()
-
-
-def summary_embedding_completed(db, version):
-    from app.models import Embedding
-    from app.models.vectors import embedding_vectors
-    from app.services.document_summary_embedding import MODEL_ID
-
-    marker = (version.artifacts or {}).get("summary_embedding", {})
-    if marker.get("status") != "completed" or marker.get("model_id") != MODEL_ID:
-        return False
-    return (
-        db.scalar(
-            select(Embedding.id)
-            .join(embedding_vectors, embedding_vectors.c.embedding_id == Embedding.id)
-            .where(Embedding.version_id == version.id, Embedding.model_id == MODEL_ID)
-            .limit(1)
-        )
-        is not None
-    )
 
 
 def notice_document_completed(db, document, *, seen=None):
@@ -646,40 +634,6 @@ def extract_zip_children(
     return children
 
 
-def _ensure_page_embeddings(db, version, *, atomic=False):
-    """Commit page vectors separately so later failures preserve OCR/pages."""
-    version_id = version.id
-    if atomic:
-        return ensure_version_page_embeddings(db, version_id)
-    try:
-        result = ensure_version_page_embeddings(db, version_id)
-        if result["status"] == "completed":
-            # 오류 확인용 코드: SQL 실행 이후 실제 commit 실패도 별도로 기록한다.
-            with diagnostic_stage("database_commit"):
-                db.commit()
-            log.info(
-                "페이지 임베딩 저장 완료 | version=%s | pages=%s",
-                version_id,
-                result["pages"],
-            )
-        return result
-    except Exception as error:
-        db.rollback()
-        # Preserve the error outside the failed vector transaction for diagnosis.
-        version.artifacts = {
-            **(version.artifacts or {}),
-            "page_summary_embedding": {
-                "status": "failed",
-                "error": f"{type(error).__name__}: {error}",
-            },
-        }
-        # 오류 확인용 코드: SQL 실행 이후 실제 commit 실패도 별도로 기록한다.
-        with diagnostic_stage("database_commit"):
-            db.commit()
-        log.exception("페이지 임베딩 실패 | version=%s", version_id)
-        raise
-
-
 def _ensure_archive_page_embeddings(db, document, *, seen=None, atomic=False):
     """Backfill existing ZIP descendants without extracting the ZIP again."""
     seen = set() if seen is None else seen
@@ -774,34 +728,19 @@ def extract_notice_document(
                     resolved_path,
                     run_ocr=run_ocr,
                     strict_ocr=True,
+                    include_embeddings=False,
                     ocr_service=(
                         shared_ocr_service(language="korean") if run_ocr else None
                     ),
                 )
-                version.artifacts = {
-                    **(version.artifacts or {}),
-                    "summary_embedding": {"status": "pending"},
-                }
-                db.flush()
             # Preserve successful OCR even if the subsequent LLM/vector step fails.
             if not atomic:
                 # 오류 확인용 코드: SQL 실행 이후 실제 commit 실패도 별도로 기록한다.
                 with diagnostic_stage("database_commit"):
                     db.commit()
-        # Run even when a legacy whole-document vector already exists. Completed
-        # page vectors are checked against current block text/model names and reused.
-        _ensure_page_embeddings(db, version, atomic=atomic)
-        if not summary_embedding_completed(db, version):
-            with db.begin_nested():
-                result = process_summary_embedding(db, version.id)
-                if result.get("status") != "completed":
-                    raise DownloadError(
-                        "첨부파일에서 임베딩할 텍스트를 추출하지 못했습니다."
-                    )
-            if not atomic:
-                # 오류 확인용 코드: SQL 실행 이후 실제 commit 실패도 별도로 기록한다.
-                with diagnostic_stage("database_commit"):
-                    db.commit()
+        # Check pages even when a historical whole-document vector exists.
+        # The extraction entry point above never invokes these stages itself.
+        ensure_document_embeddings(db, version, atomic=atomic)
         _log_event(
             logging.INFO,
             "document_extract_done",

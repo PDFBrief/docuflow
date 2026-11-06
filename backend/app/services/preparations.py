@@ -436,8 +436,13 @@ def process_uploaded_version(
     strict_ocr: bool = False,
     ocr_language: str = "korean",
     ocr_service: PaddleOCRService | None = None,
+    include_embeddings: bool = True,
 ):
-    """Run extraction for a stored version and update the document version status."""
+    """Extract a version; user uploads also summarize/embed by default.
+
+    Notice collection passes include_embeddings=False and owns the embedding
+    pipeline separately, so OCR can be committed before model inference.
+    """
     version = db.get(DocumentVersion, version_id)
     if version is None:
         raise HTTPException(404, "문서 버전을 찾을 수 없습니다.")
@@ -448,6 +453,13 @@ def process_uploaded_version(
     version.error_message = None
     db.flush()
     try:
+        if not include_embeddings:
+            # Invalidate an older whole-document result before extraction, never
+            # after another function has already finished embedding this version.
+            version.artifacts = {
+                **(version.artifacts or {}),
+                "summary_embedding": {"status": "pending"},
+            }
         save_document_blocks(
             db,
             version_id,
@@ -463,30 +475,33 @@ def process_uploaded_version(
                 "ocr_processing": "completed",
             }
 
-        # 오류 확인용 코드: 실제 임베딩 오류가 UUID 오류로 무시되지 않게 분리한다.
-        try:
-            uuid.UUID(str(version.id))
-        except (TypeError, ValueError, AttributeError):
-            valid_version_id = False
-        else:
-            valid_version_id = True
+        if include_embeddings:
+            # 오류 확인용 코드: 실제 임베딩 오류가 UUID 오류로 무시되지 않게 분리한다.
+            try:
+                uuid.UUID(str(version.id))
+            except (TypeError, ValueError, AttributeError):
+                valid_version_id = False
+            else:
+                valid_version_id = True
 
-        if valid_version_id:
-            page_result = ensure_version_page_embeddings(db, version.id)
-            page_status = page_result.get("status", "skipped")
-            if page_status in {"completed", "skipped"}:
-                version.artifacts = {
-                    **(version.artifacts or {}),
-                    "page_summary_embedding": {
-                        "status": page_status,
-                        "reason": page_result.get("reason"),
-                        "pages": page_result.get("pages", 0),
-                    },
-                }
-        if valid_version_id and not uploaded_document_embedding_completed(db, version):
-            summary_result = process_summary_embedding(db, version.id)
-            if summary_result.get("status") != "completed":
-                raise RuntimeError("업로드 문서 요약 임베딩이 실패했습니다.")
+            if valid_version_id:
+                page_result = ensure_version_page_embeddings(db, version.id)
+                page_status = page_result.get("status", "skipped")
+                if page_status in {"completed", "skipped"}:
+                    version.artifacts = {
+                        **(version.artifacts or {}),
+                        "page_summary_embedding": {
+                            "status": page_status,
+                            "reason": page_result.get("reason"),
+                            "pages": page_result.get("pages", 0),
+                        },
+                    }
+            if valid_version_id and not uploaded_document_embedding_completed(
+                db, version
+            ):
+                summary_result = process_summary_embedding(db, version.id)
+                if summary_result.get("status") != "completed":
+                    raise RuntimeError("업로드 문서 요약 임베딩이 실패했습니다.")
 
         version.extraction_status = "completed"
         version.error_message = None
@@ -494,7 +509,9 @@ def process_uploaded_version(
         return True
     except Exception as exc:  # pragma: no cover - defensive pipeline handling
         # 오류 확인용 코드: 실패한 세션에 추가 flush 없이 최초 예외를 보존한다.
-        log.exception("문서 처리 실패 | version=%s | source=%s", version_id, resolved_path)
+        log.exception(
+            "문서 처리 실패 | version=%s | source=%s", version_id, resolved_path
+        )
         # A failed flush makes the session unusable until the caller rolls back.
         # Do not mask the original database error with PendingRollbackError.
         if db.is_active:
@@ -574,7 +591,9 @@ def save_document_blocks(
     if version is None:
         raise HTTPException(404, "문서 버전을 찾을 수 없습니다.")
     # 오류 확인용 코드: 이 단계의 실패 위치와 원래 예외를 기록한다.
-    with diagnostic_stage("document_parse", version_id=version_id, source_path=source_path):
+    with diagnostic_stage(
+        "document_parse", version_id=version_id, source_path=source_path
+    ):
         blocks = extract_document_content(source_path)
     if run_ocr and PaddleOCRService is None:
         raise RuntimeError(
@@ -636,7 +655,12 @@ def save_document_blocks(
                         content, confidence = cached
                     else:
                         # 오류 확인용 코드: 이 단계의 실패 위치와 원래 예외를 기록한다.
-                        with diagnostic_stage("image_ocr", version_id=version_id, block=block_index, image_path=block.image_path):
+                        with diagnostic_stage(
+                            "image_ocr",
+                            version_id=version_id,
+                            block=block_index,
+                            image_path=block.image_path,
+                        ):
                             result = service.ocr_file(block.image_path)
                             content, confidence = result.text.strip(), result.confidence
                         ocr_cache[image_hash] = (content, confidence)
@@ -645,7 +669,10 @@ def save_document_blocks(
                     # 오류 확인용 코드: OCR 내부 예외와 이미지 위치를 보존한다.
                     log.exception(
                         "이미지 OCR 실패 | version=%s | block=%s | image=%s | strict=%s",
-                        version_id, block_index, block.image_path, strict_ocr,
+                        version_id,
+                        block_index,
+                        block.image_path,
+                        strict_ocr,
                     )
                     if strict_ocr:
                         raise RuntimeError(
