@@ -32,7 +32,7 @@ class ResumeTests(unittest.TestCase):
         self.state = NS(downloaded_count=0, failed_count=0)
         self.db.scalars.return_value.all.return_value = []
         page_patch = patch(
-            "app.services.notice_collection.ensure_version_page_embeddings",
+            "app.services.document_processing.ensure_version_page_embeddings",
             return_value={"status": "skipped", "reason": "already_completed"},
         )
         self.page_embed = page_patch.start()
@@ -63,14 +63,14 @@ class ResumeTests(unittest.TestCase):
         with patch(
             "app.services.notice_collection.storage_path", return_value=path
         ), patch(
-            "app.services.notice_collection.summary_embedding_completed",
+            "app.services.document_processing.summary_embedding_completed",
             return_value=embedded,
         ), patch(
             "app.services.notice_collection.shared_ocr_service"
         ) as ocr_service, patch(
             "app.services.notice_collection.process_uploaded_version"
         ) as ocr, patch(
-            "app.services.notice_collection.process_summary_embedding",
+            "app.services.document_processing.process_summary_embedding",
             return_value={"status": "completed"},
         ) as embed:
             extract_notice_document(self.db, self.doc)
@@ -103,9 +103,9 @@ class ResumeTests(unittest.TestCase):
         with patch("app.services.notice_collection.storage_path") as path, patch(
             "app.services.notice_collection.process_uploaded_version"
         ) as ocr, patch(
-            "app.services.notice_collection.process_summary_embedding"
+            "app.services.document_processing.process_summary_embedding"
         ) as document_embed, self.assertLogs(
-            "app.services.notice_collection", level="ERROR"
+            "app.services.document_processing", level="ERROR"
         ):
             path.return_value.is_file.return_value = True
             with self.assertRaisesRegex(RuntimeError, "page embedding offline"):
@@ -132,7 +132,7 @@ class ResumeTests(unittest.TestCase):
         with patch("app.services.notice_collection.storage_path") as path, patch(
             "app.services.notice_collection.process_uploaded_version",
             side_effect=finish_ocr,
-        ), self.assertLogs("app.services.notice_collection", level="ERROR"):
+        ), self.assertLogs("app.services.document_processing", level="ERROR"):
             path.return_value.is_file.return_value = True
             with self.assertRaisesRegex(RuntimeError, "page failure"):
                 extract_notice_document(self.db, self.doc)
@@ -160,11 +160,23 @@ class ResumeTests(unittest.TestCase):
         self.version.extraction_status = "pending"
         self.version.artifacts = {}
         self.db.scalar.return_value = self.version
+
+        def finish_extraction(*args, **kwargs):
+            self.assertFalse(kwargs["include_embeddings"])
+            self.version.extraction_status = "completed"
+            self.version.artifacts = {
+                "ocr_processing": "completed",
+                "summary_embedding": {"status": "pending"},
+            }
+
         with patch("app.services.notice_collection.storage_path") as path, patch(
-            "app.services.notice_collection.summary_embedding_completed",
+            "app.services.document_processing.summary_embedding_completed",
             return_value=False,
-        ), patch("app.services.notice_collection.process_uploaded_version"), patch(
-            "app.services.notice_collection.process_summary_embedding",
+        ), patch(
+            "app.services.notice_collection.process_uploaded_version",
+            side_effect=finish_extraction,
+        ), patch(
+            "app.services.document_processing.process_summary_embedding",
             side_effect=RuntimeError("offline"),
         ):
             path.return_value.is_file.return_value = True
