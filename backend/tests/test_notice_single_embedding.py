@@ -14,6 +14,14 @@ from app.services.preparations import process_uploaded_version
 
 class SingleEmbeddingTests(unittest.TestCase):
     def setUp(self):
+        paragraph_patch = patch('app.services.document_processing.ensure_version_paragraph_embeddings',
+                                return_value={'status': 'skipped', 'reason': 'already_completed'})
+        self.paragraph_embed = paragraph_patch.start()
+        self.addCleanup(paragraph_patch.stop)
+        upload_patch = patch('app.services.preparations.ensure_version_paragraph_embeddings',
+                             return_value={'status': 'completed', 'paragraphs': 1})
+        upload_patch.start()
+        self.addCleanup(upload_patch.stop)
         self.version = NS(
             id=uuid4(),
             extraction_status="pending",

@@ -11,6 +11,7 @@ from app.services.document_summary_embedding import (
     process_version as process_summary_embedding,
 )
 from app.services.processing_diagnostics import diagnostic_stage
+from app.services.document_paragraph_embedding import ensure_version_paragraph_embeddings
 
 log = logging.getLogger(__name__)
 
@@ -76,15 +77,41 @@ def ensure_document_embeddings(db, version, *, atomic=False):
     """
     page_result = ensure_page_embeddings(db, version, atomic=atomic)
     if summary_embedding_completed(db, version):
-        return {
-            "pages": page_result,
-            "summary": {"status": "skipped", "reason": "already_completed"},
-        }
-    with db.begin_nested():
-        result = process_summary_embedding(db, version.id)
-        if result.get("status") != "completed":
-            raise RuntimeError("첨부파일에서 임베딩할 텍스트를 추출하지 못했습니다.")
-    if not atomic:
-        with diagnostic_stage("database_commit"):
+        result = {"status": "skipped", "reason": "already_completed"}
+    else:
+        with db.begin_nested():
+            result = process_summary_embedding(db, version.id)
+            if result.get("status") != "completed":
+                raise RuntimeError("첨부파일에서 임베딩할 텍스트를 추출하지 못했습니다.")
+        if not atomic:
+            with diagnostic_stage("database_commit"):
+                db.commit()
+    paragraphs = ensure_paragraph_embeddings(db, version, atomic=atomic)
+    return {"pages": page_result, "summary": result, "paragraphs": paragraphs}
+
+
+def ensure_paragraph_embeddings(db, version, *, atomic=False):
+    if atomic:
+        return ensure_version_paragraph_embeddings(db, version.id)
+    identifier = version.id
+    retrying_failed_paragraphs = (version.artifacts or {}).get('paragraph_embedding', {}).get('status') == 'failed'
+    try:
+        with db.begin_nested():
+            result = ensure_version_paragraph_embeddings(db, identifier)
+        if result.get('status') == 'completed':
+            if retrying_failed_paragraphs:
+                from app.models import Document
+                document = db.get(Document, version.document_id)
+                if (document is not None and document.source_type == 'announcement'
+                        and (document.download_error or '').startswith('첨부파일 OCR/임베딩 실패:')):
+                    document.download_error = None
             db.commit()
-    return {"pages": page_result, "summary": result}
+        return result
+    except Exception as error:
+        db.rollback()
+        version.artifacts = {**(version.artifacts or {}), 'paragraph_embedding': {
+            'status': 'failed', 'error': f'{type(error).__name__}: {error}',
+        }}
+        db.commit()
+        log.exception('단락 임베딩 실패 | version=%s', identifier)
+        raise

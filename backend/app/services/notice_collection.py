@@ -34,9 +34,9 @@ from app.services.notices import (
 from app.services.notice_store import storage_path, storage_root
 from app.services.notice_file_identity import attachment_identity
 from app.services.paddle_ocr_service import shared_ocr_service
+from app.services.document_paragraph_embedding import paragraph_embedding_completed
 from app.services.document_processing import (
     ensure_document_embeddings,
-    ensure_page_embeddings as _ensure_page_embeddings,
     summary_embedding_completed,
 )
 from app.services.preparations import process_uploaded_version
@@ -370,7 +370,7 @@ def stored_original_exists(version):
     return version is not None and storage_path(version.storage_key).is_file()
 
 
-def notice_document_completed(db, document, *, seen=None):
+def notice_document_completed(db, document, *, seen=None, extraction_only=False):
     seen = set() if seen is None else seen
     if (
         document.id in seen
@@ -391,12 +391,14 @@ def notice_document_completed(db, document, *, seen=None):
             )
         ).all()
         return bool(children) and all(
-            notice_document_completed(db, child, seen=seen | {document.id})
+            notice_document_completed(db, child, seen=seen | {document.id}, extraction_only=extraction_only)
             for child in children
         )
     return (version.artifacts or {}).get(
         "ocr_processing"
-    ) == "completed" and summary_embedding_completed(db, version)
+    ) == "completed" and (extraction_only or (
+        summary_embedding_completed(db, version) and paragraph_embedding_completed(db, version)
+    ))
 
 
 def _safe_archive_name(name: str) -> str:
@@ -634,8 +636,8 @@ def extract_zip_children(
     return children
 
 
-def _ensure_archive_page_embeddings(db, document, *, seen=None, atomic=False):
-    """Backfill existing ZIP descendants without extracting the ZIP again."""
+def _ensure_archive_embeddings(db, document, *, seen=None, atomic=False):
+    """Complete all embedding stages for extracted ZIP descendants."""
     seen = set() if seen is None else seen
     if document.id in seen:
         raise DownloadError("ZIP 문서 순환 참조를 발견했습니다.")
@@ -647,13 +649,13 @@ def _ensure_archive_page_embeddings(db, document, *, seen=None, atomic=False):
     ).all()
     for child in children:
         if child.name.lower().endswith(".zip"):
-            _ensure_archive_page_embeddings(
+            _ensure_archive_embeddings(
                 db, child, seen=seen | {document.id}, atomic=atomic
             )
         else:
             version = current_notice_version(db, child)
             if version is not None:
-                _ensure_page_embeddings(db, version, atomic=atomic)
+                ensure_document_embeddings(db, version, atomic=atomic)
 
 
 # 오류 확인용 코드: 단계별 식별자·소요 시간·원래 예외를 기록한다.
@@ -672,7 +674,7 @@ def extract_notice_document(
     )
     try:
         if document.name.lower().endswith(".zip"):
-            if version is not None or not notice_document_completed(db, document):
+            if version is not None or not notice_document_completed(db, document, extraction_only=True):
                 extract_zip_children(
                     db, document, run_ocr=run_ocr, atomic=atomic, version=version
                 )
@@ -697,7 +699,7 @@ def extract_notice_document(
                 name=document.name,
                 status="success",
             )
-            _ensure_archive_page_embeddings(db, document, atomic=atomic)
+            _ensure_archive_embeddings(db, document, atomic=atomic)
             return True
 
         version = (
@@ -991,6 +993,42 @@ def attachment_results(jobs, stop, workers):
             yield notice_id, doc_id, future.result()
 
 
+def backfill_notice_paragraphs(stop, *, exclude_announcement_ids=()):
+    """Refresh also covers old DB notices absent from the current upstream page.
+
+    Stored blocks only: never download, OCR, or repeat whole/page inference here.
+    One transaction per version lets the next refresh resume completed documents.
+    """
+    from app.models import DocumentBlock
+    from app.services.document_paragraph_embedding import completed_paragraph_version_ids
+    from app.services.document_processing import ensure_paragraph_embeddings
+    failures = {}
+    with Session(get_engine(), expire_on_commit=False) as db:
+        ready = completed_paragraph_version_ids(db)
+        query = select(DocumentVersion.id, Document.announcement_id).join(
+            Document, Document.id == DocumentVersion.document_id).where(
+            Document.source_type == 'announcement', Document.deleted_at.is_(None),
+            DocumentVersion.is_current.is_(True), DocumentVersion.extraction_status == 'completed',
+            DocumentVersion.artifacts['ocr_processing'].astext == 'completed',
+            ~Document.name.ilike('%.zip'),
+            select(DocumentBlock.id).where(DocumentBlock.version_id == DocumentVersion.id,
+                                            DocumentBlock.content != '').exists(),
+        )
+        if exclude_announcement_ids:
+            query = query.where(Document.announcement_id.not_in(list(exclude_announcement_ids)))
+        identifiers = [(identifier, notice) for identifier, notice in db.execute(query).all() if identifier not in ready]
+        db.commit()
+        for identifier, notice in identifiers:
+            if stop.is_set():
+                raise DownloadError('서버 종료로 단락 임베딩을 중단했습니다.')
+            version = db.get(DocumentVersion, identifier)
+            try:
+                ensure_paragraph_embeddings(db, version)
+            except Exception as error:
+                failures.setdefault(notice, []).append(f'paragraph={identifier} {type(error).__name__}')
+    return failures
+
+
 def collect_notices(
     *, scheduled=False, limit=None, stop=None, retry=False, download_files=True
 ):
@@ -1138,6 +1176,11 @@ def collect_notices(
                             db.commit()
                     if stop.is_set():
                         raise DownloadError("서버 종료로 수집을 중단했습니다.")
+                    if download_files:
+                        for identifier, reasons in backfill_notice_paragraphs(
+                            stop, exclude_announcement_ids=raw_notices
+                        ).items():
+                            failures.setdefault(identifier, []).extend(reasons)
                     state.status = "partial" if failures else "completed"
                     if scheduled:
                         state.last_scheduled_date = slot

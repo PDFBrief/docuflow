@@ -11,6 +11,7 @@ def metadata_for(connection):
     ).scalar():
         from app.models.vectors import vector_metadata
         import app.models.document_page_embeddings  # Register optional page vectors.
+        import app.models.document_paragraphs
 
         return [Base.metadata, vector_metadata]
     return Base.metadata

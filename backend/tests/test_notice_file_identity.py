@@ -34,6 +34,10 @@ class AttachmentIdentityTests(unittest.TestCase):
                  download_status="completed", download_error=None)
         version = NS(id="V", extraction_status="completed", storage_key="file.pdf",
                      artifacts={"ocr_processing": "completed", "summary_embedding": {"status": "completed"}})
+        from app.services.document_paragraph_embedding import settings
+        _, _, model, signature = settings()
+        version.artifacts['paragraph_embedding'] = {'status': 'completed', 'model': model,
+            'chunking_signature': signature, 'paragraphs': 1, 'model_id': 'test'}
         raw = {"pblancId": "N", "fileNm": "file.pdf", "flpthNm": url + "new"}
         def ready():
             return completed_notice_ids([NS(id="N", raw_payload=raw)], [(doc, version)], {"V"}, file_exists=lambda key: True)

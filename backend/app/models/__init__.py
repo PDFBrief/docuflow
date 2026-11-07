@@ -23,8 +23,11 @@ from app.models.agents import (
     AgentConversationMessage,
 )
 from app.models.drafts import Draft, DraftSection, DraftSectionSource, DraftRevision
+from app.models.document_paragraphs import DocumentParagraph, DocumentParagraphBlock
 
 __all__ = [
+    "DocumentParagraph",
+    "DocumentParagraphBlock",
     "AnnouncementEmbeddingJob",
     "NoticeSyncState",
     "User",

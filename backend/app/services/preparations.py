@@ -41,6 +41,9 @@ from app.services.text_extractor import (
     extract_document_content,
 )
 
+from app.services.document_paragraph_embedding import ensure_version_paragraph_embeddings
+from app.models.document_paragraphs import DocumentParagraph
+
 log = logging.getLogger(__name__)
 
 SUPPORTED = {
@@ -154,7 +157,11 @@ def preparation_views(db, owner_id, pairs):
         )
         .order_by(Document.created_at, Document.id)
     ).all()
+    from app.services.document_readiness import completed_embedding_version_ids
+    ready_versions = completed_embedding_version_ids(db) if rows else set()
     for doc, version, category in rows:
+        if version.id not in ready_versions or version.extraction_status != "completed":
+            continue
         documents.setdefault(doc.preparation_id, []).append(
             document_view(doc, version, category)
         )
@@ -348,7 +355,8 @@ def upload_document(db, owner_id, announcement_id, upload, relative_path):
                 index_elements=["version_id", "stage", "pipeline_version"]
             )
         )
-        if version.full_text is None or not version.full_text.strip():
+        extracted_now = version.full_text is None or not version.full_text.strip()
+        if extracted_now:
             process_uploaded_version(
                 db,
                 version.id,
@@ -358,6 +366,9 @@ def upload_document(db, owner_id, announcement_id, upload, relative_path):
                     else storage_path(version.storage_key)
                 ),
             )
+        if not extracted_now:
+            from app.services.document_processing import ensure_document_embeddings
+            ensure_document_embeddings(db, version, atomic=True)
         category = (
             db.scalar(
                 select(DocumentCategory.name).where(
@@ -491,6 +502,7 @@ def process_uploaded_version(
                     version.artifacts = {
                         **(version.artifacts or {}),
                         "page_summary_embedding": {
+                            **(version.artifacts or {}).get("page_summary_embedding", {}),
                             "status": page_status,
                             "reason": page_result.get("reason"),
                             "pages": page_result.get("pages", 0),
@@ -503,6 +515,8 @@ def process_uploaded_version(
                 if summary_result.get("status") != "completed":
                     raise RuntimeError("업로드 문서 요약 임베딩이 실패했습니다.")
 
+        if include_embeddings and valid_version_id:
+            ensure_version_paragraph_embeddings(db, version.id)
         version.extraction_status = "completed"
         version.error_message = None
         db.flush()
@@ -623,6 +637,9 @@ def save_document_blocks(
                 previous.content,
                 previous.confidence,
             )
+    db.execute(select(DocumentVersion.id).where(DocumentVersion.id == version_id).with_for_update())
+    db.execute(delete(DocumentParagraph).where(DocumentParagraph.version_id == version_id))
+    version.artifacts = {**(version.artifacts or {}), 'paragraph_embedding': {'status': 'pending'}}
     db.execute(delete(ChunkBlock).where(ChunkBlock.version_id == version_id))
     db.execute(delete(Chunk).where(Chunk.version_id == version_id))
     db.execute(delete(DocumentBlock).where(DocumentBlock.version_id == version_id))

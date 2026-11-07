@@ -12,6 +12,14 @@ from app.services.notice_collection import (
 
 class ResumeTests(unittest.TestCase):
     def setUp(self):
+        paragraph_patch = patch('app.services.document_processing.ensure_version_paragraph_embeddings',
+                                return_value={'status': 'skipped', 'reason': 'already_completed'})
+        self.paragraph_embed = paragraph_patch.start()
+        self.addCleanup(paragraph_patch.stop)
+        upload_patch = patch('app.services.preparations.ensure_version_paragraph_embeddings',
+                             return_value={'status': 'completed', 'paragraphs': 1})
+        upload_patch.start()
+        self.addCleanup(upload_patch.stop)
         self.db = Mock()
         self.db.begin_nested.side_effect = lambda: nullcontext()
         self.doc = NS(
@@ -140,21 +148,17 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(self.version.artifacts["ocr_processing"], "completed")
         self.assertEqual(self.db.commit.call_count, 2)
 
-    def test_completed_zip_backfills_pages_without_unpacking(self):
+    def test_completed_zip_backfills_all_embeddings_without_unpacking(self):
         self.doc.name = "files.zip"
+        self.version.artifacts["archive_processing"] = "completed"
         self.db.scalars.return_value.all.return_value = [NS(name="inside.pdf")]
-        with patch(
-            "app.services.notice_collection.notice_document_completed",
-            return_value=True,
-        ), patch(
-            "app.services.notice_collection.current_notice_version",
-            return_value=self.version,
-        ), patch(
-            "app.services.notice_collection.extract_zip_children"
-        ) as unpack:
+        with patch('app.services.notice_collection.notice_document_completed', return_value=True), \
+             patch('app.services.notice_collection.current_notice_version', return_value=self.version), \
+             patch('app.services.notice_collection.extract_zip_children') as unpack, \
+             patch('app.services.notice_collection.ensure_document_embeddings') as embeddings:
             extract_notice_document(self.db, self.doc)
         unpack.assert_not_called()
-        self.page_embed.assert_called_once_with(self.db, self.version.id)
+        embeddings.assert_called_once_with(self.db, self.version, atomic=False)
 
     def test_successful_ocr_is_committed_before_embedding_failure(self):
         self.version.extraction_status = "pending"
@@ -189,10 +193,12 @@ class ResumeTests(unittest.TestCase):
 
     def test_completed_zip_is_not_unpacked_again(self):
         self.doc.name = "files.zip"
+        self.version.artifacts["archive_processing"] = "completed"
         with patch(
             "app.services.notice_collection.notice_document_completed",
             return_value=True,
-        ), patch("app.services.notice_collection.extract_zip_children") as unpack:
+        ), patch('app.services.notice_collection.current_notice_version', return_value=self.version), patch(
+            "app.services.notice_collection.extract_zip_children") as unpack:
             self.assertTrue(extract_notice_document(self.db, self.doc))
         unpack.assert_not_called()
 
