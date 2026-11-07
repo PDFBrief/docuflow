@@ -59,11 +59,13 @@ def completed_notice_ids(
                 and (version.artifacts or {}).get("archive_processing") == "completed"
                 and all(ready(d, v, seen | {doc.id}) for d, v in nested)
             )
+        from app.services.document_paragraph_embedding import marker_ready
         marker = (version.artifacts or {}).get("summary_embedding", {})
         return (
             (version.artifacts or {}).get("ocr_processing") == "completed"
             and marker.get("status") == "completed"
             and version.id in embedded_versions
+            and marker_ready(version)
         )
 
     completed = set()
@@ -111,22 +113,8 @@ def read_notice_snapshot():
         attachments = [
             (doc, version) for doc, version in attachments if doc.id in reachable
         ]
-        embedded = set()
-        if db.scalar(text("SELECT to_regclass('embedding_vectors')")) is not None:
-            from app.models import Embedding
-            from app.models.vectors import embedding_vectors
-            from app.services.document_summary_embedding import MODEL_ID
-
-            embedded = set(
-                db.scalars(
-                    select(Embedding.version_id)
-                    .join(
-                        embedding_vectors,
-                        embedding_vectors.c.embedding_id == Embedding.id,
-                    )
-                    .where(Embedding.model_id == MODEL_ID)
-                ).all()
-            )
+        from app.services.document_readiness import completed_embedding_version_ids
+        embedded = completed_embedding_version_ids(db)
         ready_ids = completed_notice_ids(announcements, attachments, embedded)
         files = {}
         for doc, version in attachments:
