@@ -112,6 +112,24 @@ class TextExtractorTests(unittest.TestCase):
         self.assertTrue(save_document_blocks.call_args.kwargs["run_ocr"])
         self.assertEqual(save_document_blocks.call_args.args[1], "version-1")
 
+    @patch("app.services.text_extractor._extract_pdf")
+    @patch("app.services.text_extractor.convert_docx_to_pdf")
+    def test_docx_can_convert_to_pdf_before_extraction(
+        self,
+        convert_docx_to_pdf,
+        extract_pdf,
+    ):
+        with tempfile.TemporaryDirectory() as directory:
+            docx_path = Path(directory) / "converted.docx"
+            docx_path.write_bytes(b"ignored")
+            pdf_path = Path(directory) / "converted.pdf"
+            convert_docx_to_pdf.return_value = pdf_path
+            with patch.dict(os.environ, {"DOCX_PDF_CONVERSION": "true"}, clear=False):
+                extract_document_content(docx_path)
+
+        convert_docx_to_pdf.assert_called_once()
+        extract_pdf.assert_called_once_with(pdf_path)
+
     def test_resolves_image_paths_from_root_and_manifest_relative_hrefs(self):
         container = b"""<ocf:container xmlns:ocf="urn:oasis:names:tc:opendocument:xmlns:container">
   <ocf:rootfiles>
