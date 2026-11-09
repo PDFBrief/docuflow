@@ -8,8 +8,9 @@ __pycache__/
 .env.*
 !.env.example
 *.log
-
+.agents/
 .work/
+skills-lock.json
 
 # Downloaded announcement originals
 backend/storage/
