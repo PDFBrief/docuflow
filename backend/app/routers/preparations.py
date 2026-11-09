@@ -1,4 +1,5 @@
 from uuid import UUID
+import httpx
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse
@@ -90,10 +91,10 @@ async def upload(
     private(response)
     try:
         return await run_pipeline(db, upload_document, user_id, announcement_id, file, relative_path)
-    except (SQLAlchemyError, OSError):
+    except (SQLAlchemyError, OSError, httpx.HTTPError, RuntimeError, ValueError):
         await db.rollback()
         raise HTTPException(
-            503, "파일을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요."
+            503, "문서를 저장하거나 처리하지 못했습니다. 잠시 후 다시 시도해 주세요."
         ) from None
 
 

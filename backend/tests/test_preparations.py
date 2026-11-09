@@ -8,7 +8,9 @@ from sqlalchemy.orm import Session
 from fastapi.testclient import TestClient
 from app.main import app
 from app.database import get_engine
-from app.dependencies import get_db, get_current_user
+from app.dependencies import get_db, get_current_user, get_async_db, get_current_user_id
+from sqlalchemy.util.concurrency import greenlet_spawn
+from fastapi import HTTPException
 from app.models import (
     User,
     Announcement,
@@ -53,6 +55,41 @@ class PreparationStorageTests(unittest.TestCase):
         app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
             id=self.owner
         )
+
+        def user_id_override():
+            override = app.dependency_overrides.get(get_current_user)
+            if override is None:
+                raise HTTPException(401, "fixture session removed")
+            return override().id
+
+        async def async_db_override():
+            for db in db_override():
+                class Adapter:
+                    async def run_sync(self, function):
+                        return await greenlet_spawn(function, db)
+
+                    async def rollback(self):
+                        db.rollback()
+                yield Adapter()
+
+        app.dependency_overrides[get_current_user_id] = user_id_override
+        app.dependency_overrides[get_async_db] = async_db_override
+        # These tests cover storage/auth transactions. The async pipeline tests
+        # separately exercise real extraction state and all three vector stages.
+        def extracted(db, version_id, source_path):
+            version = db.get(DocumentVersion, version_id)
+            version.full_text = "storage fixture"
+            version.extraction_status = "completed"
+        for target, options in [
+            ("app.services.preparations.process_uploaded_version", {"side_effect": extracted}),
+            ("app.services.document_processing.ensure_document_embeddings", {"return_value": {}}),
+            ("app.services.document_readiness.completed_embedding_version_ids", {
+                "side_effect": lambda db: set(db.scalars(select(DocumentVersion.id)).all())
+            }),
+        ]:
+            stub = patch(target, **options)
+            stub.start()
+            self.addCleanup(stub.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.env = patch.dict(
             os.environ,

@@ -112,6 +112,29 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(limiter.acquire_async(), 1)
         limiter.release()
 
+    async def test_cancellation_waits_for_ocr_before_cleanup(self):
+        started, release = threading.Event(), threading.Event()
+        finished = []
+
+        def ocr():
+            started.set()
+            release.wait(2)
+            finished.append(True)
+
+        task = asyncio.create_task(run_pipeline(
+            AdaptedFixture(), lambda db: blocking_work(ocr)
+        ))
+        try:
+            self.assertTrue(await asyncio.to_thread(started.wait, 1))
+            task.cancel()
+            await asyncio.sleep(0.01)
+            self.assertFalse(task.done())
+        finally:
+            release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(finished, [True])
+
     async def test_attachment_tasks_are_bounded_and_cancelled_cleanly(self):
         from app.services.notice_collection import attachment_results_async
         active = peak = 0
@@ -143,6 +166,40 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
                 await task
         self.assertEqual(peak, 2)
         self.assertEqual(active, 0)
+
+    async def test_async_collector_keeps_other_files_after_one_failure(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace as NS
+        from unittest.mock import AsyncMock, MagicMock
+        from app.services.notice_collection import collect_notices
+        from app.services.pipeline_runtime import adapted_call
+
+        connection, db = MagicMock(), MagicMock()
+        connection.scalar.return_value = True
+        db.get.return_value = NS(last_scheduled_date=None)
+        db.begin_nested.side_effect = lambda: nullcontext()
+        visited = []
+
+        async def process(key, stop):
+            visited.append(key)
+            await asyncio.sleep(0)
+            return ("fixture_failure" if key == "b" else None), 1, 0
+
+        with patch("app.services.notice_collection.Session") as session, patch(
+            "app.services.notice_collection.fetch_notice_snapshot",
+            new=AsyncMock(return_value={"total": 1, "rows": ["notice"]}),
+        ), patch("app.services.notice_collection.normalize_notice", return_value=NS(
+            id="notice", files=[NS(downloadUrl="https://www.bizinfo.go.kr/file")]
+        )), patch("app.services.notice_collection.upsert_notice", return_value=[NS(id=key) for key in ("a", "b", "c")]), patch(
+            "app.services.notice_collection.process_attachment_job_async", side_effect=process
+        ), patch("app.services.notice_collection.backfill_notice_paragraphs_async", new=AsyncMock(return_value={})):
+            session.return_value.__enter__.return_value = db
+            result = await greenlet_spawn(lambda: adapted_call(
+                collect_notices, _connection=connection
+            ))
+        self.assertCountEqual(visited, ["a", "b", "c"])
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["downloaded"], 3)
 
 
 @unittest.skipUnless(os.getenv("RUN_DB_TESTS") == "1", "Requires local PostgreSQL")
@@ -223,6 +280,8 @@ class AsyncUploadDatabaseTests(unittest.IsolatedAsyncioTestCase):
         version = await self.db.scalar(select(DocumentVersion).join(Document).where(Document.owner_id == self.owner))
         for marker in ("page_summary_embedding", "summary_embedding", "paragraph_embedding"):
             self.assertEqual(version.artifacts[marker]["status"], "completed")
+        from app.services.document_readiness import completed_embedding_version_ids
+        self.assertIn(version.id, await self.db.run_sync(completed_embedding_version_ids))
         self.assertEqual(self.endpoints[:4], ["/api/generate", "/api/embed", "/api/generate", "/api/embed"])
         self.assertGreaterEqual(self.endpoints.count("/api/embed"), 3)
 

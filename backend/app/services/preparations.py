@@ -243,7 +243,7 @@ def upload_document(db, owner_id, announcement_id, upload, relative_path):
     name, relative, folders = validate_upload_path(upload.filename, relative_path)
     maximum = max(1, int(os.getenv("USER_UPLOAD_MAX_MB", "50"))) * 1024 * 1024
     incoming = storage_root() / "incoming"
-    incoming.mkdir(parents=True, exist_ok=True)
+    blocking_work(incoming.mkdir, parents=True, exist_ok=True)
     temporary, published = None, None
     staged = {}
     committed = False
@@ -390,15 +390,17 @@ def upload_document(db, owner_id, announcement_id, upload, relative_path):
         committed = True
         return result
     except BaseException:
-        db.rollback()
-        if published and not committed:
-            published.unlink(missing_ok=True)
+        try:
+            db.rollback()
+        finally:
+            if published and not committed:
+                blocking_work(published.unlink, missing_ok=True)
         raise
     finally:
         if temporary:
-            temporary.unlink(missing_ok=True)
+            blocking_work(temporary.unlink, missing_ok=True)
         elif staged.get("temporary"):
-            staged["temporary"].unlink(missing_ok=True)
+            blocking_work(staged["temporary"].unlink, missing_ok=True)
 
 
 def resolve_source_path(db, version_id, source_path):
