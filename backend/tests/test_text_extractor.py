@@ -130,6 +130,37 @@ class TextExtractorTests(unittest.TestCase):
         convert_docx_to_pdf.assert_called_once()
         extract_pdf.assert_called_once_with(pdf_path)
 
+    @patch("app.services.text_extractor._extract_hwp_hwpx")
+    @patch("app.services.text_extractor._extract_pdf")
+    @patch("app.services.document_conversion_adapter.normalize_to_pdf")
+    def test_hwp_conversion_service_is_used_before_extraction(
+        self,
+        normalize_to_pdf,
+        extract_pdf,
+        extract_hwp_hwpx,
+    ):
+        with tempfile.TemporaryDirectory() as directory:
+            hwp_path = Path(directory) / "notice.hwp"
+            hwp_path.write_bytes(b"placeholder")
+            pdf_path = Path(directory) / "notice.pdf"
+            normalize_to_pdf.return_value = pdf_path
+
+            with patch.dict(
+                os.environ,
+                {
+                    "HWP_CONVERSION_ENABLED": "true",
+                    "HWP_CONVERSION_SERVICE_URL": "http://conversion-service:8001",
+                },
+                clear=False,
+            ):
+                extract_document_content(hwp_path)
+
+        normalize_to_pdf.assert_called_once()
+        self.assertEqual(normalize_to_pdf.call_args.args[0], hwp_path)
+        self.assertIn("output_dir", normalize_to_pdf.call_args.kwargs)
+        extract_pdf.assert_called_once_with(pdf_path)
+        extract_hwp_hwpx.assert_not_called()
+
     def test_resolves_image_paths_from_root_and_manifest_relative_hrefs(self):
         container = b"""<ocf:container xmlns:ocf="urn:oasis:names:tc:opendocument:xmlns:container">
   <ocf:rootfiles>
@@ -430,7 +461,8 @@ BT /F1 12 Tf 20 145 Td (Trailing text) Tj ET""")
             table.cell(1, 1).text = "B2"
             doc.save(docx_path)
 
-            docx_blocks = extract_document_content(docx_path)
+            with patch.dict(os.environ, {"DOCX_PDF_CONVERSION": "false"}):
+                docx_blocks = extract_document_content(docx_path)
             self.assertEqual(docx_blocks[0].text, "Intro")
             self.assertIsInstance(docx_blocks[1], ImageBlock)
             self.assertEqual(docx_blocks[2].rows, (("A1", "B1"), ("A2", "B2")))

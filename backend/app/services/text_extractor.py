@@ -1070,6 +1070,17 @@ def extract_document_content(source: str | Path) -> list[DocumentBlock]:
     if suffix == ".xlsx":
         return _extract_xlsx(path)
     if suffix in {".hwp", ".hwpx"}:
+        if os.getenv("HWP_CONVERSION_ENABLED", "false").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            from app.services.document_conversion_adapter import normalize_to_pdf
+
+            with tempfile.TemporaryDirectory(prefix="hwp-pdf-") as temp_dir:
+                pdf_path = normalize_to_pdf(path, output_dir=temp_dir)
+                return _extract_pdf(pdf_path)
         return _extract_hwp_hwpx(path)
     raise ValueError(
         f"Unsupported document format: {path.suffix or '(no extension)'}"
