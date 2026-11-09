@@ -12,6 +12,7 @@ pwdlib[argon2]==0.3.1
 python-dotenv==1.2.4
 python-multipart==0.0.32
 httpx==0.28.1
+langgraph==1.2.20
 pydantic==2.14.1
 sentence-transformers==5.7.0
 transformers==5.21.0
