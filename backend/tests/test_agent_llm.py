@@ -12,6 +12,8 @@ if __package__ in (None, ""):
 
 from app.services.llm.agent import AgentLLM, AgentMessage, is_greeting_only
 from app.core.config import embedding_device, is_vultr_gpu, ollama_gpu_layers
+from app.services.llm.tools import AgentTool, get_agent_tools
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 
 class ModelRuntimeTests(unittest.TestCase):
@@ -56,6 +58,7 @@ class AgentLLMTests(unittest.TestCase):
                 AgentMessage(role="assistant", content="과거 공고 분석"),
                 AgentMessage(role="user", content="ㅎㅇ")], context="비교용 공고 본문")
         self.assertEqual(len(captured[0]["messages"]), 2)
+        self.assertNotIn("tools", captured[0])
         self.assertEqual(captured[0]["messages"][-1]["content"], "ㅎㅇ")
         self.assertNotIn("공고 본문", json.dumps(captured[0], ensure_ascii=False))
         self.assertNotIn("과거 공고 분석", json.dumps(captured[0], ensure_ascii=False))
@@ -104,6 +107,72 @@ class AgentLLMTests(unittest.TestCase):
     def test_empty_history_rejected(self):
         with self.assertRaises(ValueError):
             AgentLLM("qwen3:1.7b", "http://localhost:11434", 2048, 0, 30, 512).chat([])
+
+
+class AgentToolLoopTests(unittest.TestCase):
+    """Protocol fixtures only; these handlers are not registered in the app."""
+
+    class Input(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        value: int
+
+    def run_chat(self, responses, handler, *, limit=4):
+        self.requests = []
+
+        def respond(request):
+            self.requests.append(json.loads(request.content))
+            return httpx.Response(200, json={"done": True, "message": responses.pop(0)})
+
+        real_client = httpx.Client
+        tool = AgentTool("fixture", "Protocol fixture", self.Input, handler)
+        with patch("app.services.llm.agent.httpx.Client", side_effect=lambda **kwargs:
+                   real_client(**kwargs, transport=httpx.MockTransport(respond))):
+            return AgentLLM("model", "http://localhost:11434", 2048, 0, 30, 512).chat(
+                [AgentMessage(role="user", content="Use the registered function")],
+                tools=(tool,), max_tool_calls=limit)
+
+    def call(self, arguments=None, name="fixture"):
+        return {"role": "assistant", "content": "", "tool_calls": [
+            {"function": {"name": name, "arguments": arguments if arguments is not None else {"value": 2}}}
+        ]}
+
+    def test_result_is_returned_to_model_before_final_answer(self):
+        seen = []
+        def handler(args):
+            seen.append(args.value)
+            return "fixture-result"
+        answer = self.run_chat([
+            self.call(), {"role": "assistant", "content": "final answer"}
+        ], handler)
+        self.assertEqual(answer, "final answer")
+        self.assertEqual(seen, [2])
+        self.assertEqual(self.requests[0]["tools"][0]["function"]["name"], "fixture")
+        self.assertEqual(self.requests[1]["messages"][-1], {
+            "role": "tool", "tool_name": "fixture", "content": "fixture-result"})
+
+    def test_unknown_tool_and_invalid_inputs_never_execute(self):
+        from unittest.mock import Mock
+        for call, error in [
+            (self.call(name="unknown"), RuntimeError),
+            (self.call({"value": "2"}), ValidationError),
+            (self.call({"value": 2, "extra": True}), ValidationError),
+        ]:
+            with self.subTest(call=call):
+                handler = Mock()
+                with self.assertRaises(error):
+                    self.run_chat([call], handler)
+                handler.assert_not_called()
+
+    def test_tool_loop_stops_at_total_call_limit(self):
+        from unittest.mock import Mock
+        handler = Mock(return_value="ok")
+        with self.assertRaisesRegex(RuntimeError, "limit exceeded"):
+            self.run_chat([self.call(), self.call()], handler, limit=1)
+        handler.assert_called_once()
+
+    def test_default_registry_is_empty(self):
+        from uuid import uuid4
+        self.assertEqual(get_agent_tools(user_id=uuid4(), announcement_id="notice"), ())
 
 
 if __name__ == "__main__":
