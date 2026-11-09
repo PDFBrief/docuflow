@@ -153,10 +153,10 @@ def download_notice_file(document_id: UUID):
 
 @router.post("/refresh", status_code=202, dependencies=[Depends(validate_auth_origin)])
 def refresh_notices(response: Response, background_tasks: BackgroundTasks):
-    from app.services.notice_collection import collect_notices
+    from app.services.notice_collection import collect_notices_async
 
     response.headers["Cache-Control"] = "no-store"
     # Respond before doing any download/OCR/LLM work. The collector owns the DB
     # advisory lock and commits each finished stage for polling list requests.
-    background_tasks.add_task(collect_notices, download_files=True)
+    background_tasks.add_task(collect_notices_async, download_files=True)
     return {"status": "accepted"}

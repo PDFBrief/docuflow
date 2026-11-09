@@ -41,6 +41,10 @@ from app.services.text_extractor import (
     extract_document_content,
 )
 
+from app.services.document_paragraph_embedding import ensure_version_paragraph_embeddings
+from app.models.document_paragraphs import DocumentParagraph
+from app.services.pipeline_runtime import blocking_work
+
 log = logging.getLogger(__name__)
 
 SUPPORTED = {
@@ -154,7 +158,11 @@ def preparation_views(db, owner_id, pairs):
         )
         .order_by(Document.created_at, Document.id)
     ).all()
+    from app.services.document_readiness import completed_embedding_version_ids
+    ready_versions = completed_embedding_version_ids(db) if rows else set()
     for doc, version, category in rows:
+        if version.id not in ready_versions or version.extraction_status != "completed":
+            continue
         documents.setdefault(doc.preparation_id, []).append(
             document_view(doc, version, category)
         )
@@ -235,23 +243,29 @@ def upload_document(db, owner_id, announcement_id, upload, relative_path):
     name, relative, folders = validate_upload_path(upload.filename, relative_path)
     maximum = max(1, int(os.getenv("USER_UPLOAD_MAX_MB", "50"))) * 1024 * 1024
     incoming = storage_root() / "incoming"
-    incoming.mkdir(parents=True, exist_ok=True)
+    blocking_work(incoming.mkdir, parents=True, exist_ok=True)
     temporary, published = None, None
+    staged = {}
     committed = False
     try:
-        digest, size = hashlib.sha256(), 0
-        with tempfile.NamedTemporaryFile(
-            dir=incoming, prefix="upload-", suffix=".part", delete=False
-        ) as out:
-            temporary = Path(out.name)
-            while chunk := upload.file.read(1024 * 1024):
-                size += len(chunk)
-                if size > maximum:
-                    raise HTTPException(
-                        413, f"파일 크기는 {maximum // 1048576}MB 이하여야 합니다."
-                    )
-                digest.update(chunk)
-                out.write(chunk)
+        def stage_file():
+            digest, size = hashlib.sha256(), 0
+            with tempfile.NamedTemporaryFile(
+                dir=incoming, prefix="upload-", suffix=".part", delete=False
+            ) as out:
+                staged["temporary"] = Path(out.name)
+                while chunk := upload.file.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > maximum:
+                        raise HTTPException(
+                            413, f"파일 크기는 {maximum // 1048576}MB 이하여야 합니다."
+                        )
+                    digest.update(chunk)
+                    out.write(chunk)
+            return digest, size
+
+        digest, size = blocking_work(stage_file)
+        temporary = staged["temporary"]
         if not size:
             raise HTTPException(422, "빈 파일은 업로드할 수 없습니다.")
         preparation, _ = ensure_preparation(
@@ -348,7 +362,8 @@ def upload_document(db, owner_id, announcement_id, upload, relative_path):
                 index_elements=["version_id", "stage", "pipeline_version"]
             )
         )
-        if version.full_text is None or not version.full_text.strip():
+        extracted_now = version.full_text is None or not version.full_text.strip()
+        if extracted_now:
             process_uploaded_version(
                 db,
                 version.id,
@@ -358,6 +373,9 @@ def upload_document(db, owner_id, announcement_id, upload, relative_path):
                     else storage_path(version.storage_key)
                 ),
             )
+        if not extracted_now:
+            from app.services.document_processing import ensure_document_embeddings
+            ensure_document_embeddings(db, version, atomic=True)
         category = (
             db.scalar(
                 select(DocumentCategory.name).where(
@@ -371,14 +389,18 @@ def upload_document(db, owner_id, announcement_id, upload, relative_path):
         db.commit()
         committed = True
         return result
-    except Exception:
-        db.rollback()
-        if published and not committed:
-            published.unlink(missing_ok=True)
+    except BaseException:
+        try:
+            db.rollback()
+        finally:
+            if published and not committed:
+                blocking_work(published.unlink, missing_ok=True)
         raise
     finally:
         if temporary:
-            temporary.unlink(missing_ok=True)
+            blocking_work(temporary.unlink, missing_ok=True)
+        elif staged.get("temporary"):
+            blocking_work(staged["temporary"].unlink, missing_ok=True)
 
 
 def resolve_source_path(db, version_id, source_path):
@@ -491,6 +513,7 @@ def process_uploaded_version(
                     version.artifacts = {
                         **(version.artifacts or {}),
                         "page_summary_embedding": {
+                            **(version.artifacts or {}).get("page_summary_embedding", {}),
                             "status": page_status,
                             "reason": page_result.get("reason"),
                             "pages": page_result.get("pages", 0),
@@ -503,6 +526,8 @@ def process_uploaded_version(
                 if summary_result.get("status") != "completed":
                     raise RuntimeError("업로드 문서 요약 임베딩이 실패했습니다.")
 
+        if include_embeddings and valid_version_id:
+            ensure_version_paragraph_embeddings(db, version.id)
         version.extraction_status = "completed"
         version.error_message = None
         db.flush()
@@ -594,7 +619,7 @@ def save_document_blocks(
     with diagnostic_stage(
         "document_parse", version_id=version_id, source_path=source_path
     ):
-        blocks = extract_document_content(source_path)
+        blocks = blocking_work(extract_document_content, source_path)
     if run_ocr and PaddleOCRService is None:
         raise RuntimeError(
             "PaddleOCR is not installed. Install paddleocr and the matching paddlepaddle package before OCR-enabled extraction."
@@ -606,7 +631,7 @@ def save_document_blocks(
     )
     # Keep OCR text for identical image bytes, even when the page moved.
     ocr_cache = {}
-    signature = service.cache_signature() if service is not None else None
+    signature = blocking_work(service.cache_signature) if service is not None else None
     reuse_ids = [version_id]
     previous_version = reuse_source_version(db, version)
     if previous_version is not None:
@@ -623,6 +648,9 @@ def save_document_blocks(
                 previous.content,
                 previous.confidence,
             )
+    db.execute(select(DocumentVersion.id).where(DocumentVersion.id == version_id).with_for_update())
+    db.execute(delete(DocumentParagraph).where(DocumentParagraph.version_id == version_id))
+    version.artifacts = {**(version.artifacts or {}), 'paragraph_embedding': {'status': 'pending'}}
     db.execute(delete(ChunkBlock).where(ChunkBlock.version_id == version_id))
     db.execute(delete(Chunk).where(Chunk.version_id == version_id))
     db.execute(delete(DocumentBlock).where(DocumentBlock.version_id == version_id))
@@ -646,10 +674,10 @@ def save_document_blocks(
             extraction_method = "ocr" if service is not None else "direct"
             if service is not None:
                 try:
-                    with Path(block.image_path).open("rb") as image_file:
-                        image_hash = hashlib.file_digest(
-                            image_file, "sha256"
-                        ).hexdigest()
+                    def image_digest():
+                        with Path(block.image_path).open("rb") as image_file:
+                            return hashlib.file_digest(image_file, "sha256").hexdigest()
+                    image_hash = blocking_work(image_digest)
                     cached = ocr_cache.get(image_hash)
                     if cached is not None:
                         content, confidence = cached
@@ -661,7 +689,7 @@ def save_document_blocks(
                             block=block_index,
                             image_path=block.image_path,
                         ):
-                            result = service.ocr_file(block.image_path)
+                            result = blocking_work(service.ocr_file, block.image_path)
                             content, confidence = result.text.strip(), result.confidence
                         ocr_cache[image_hash] = (content, confidence)
                     locator.update(image_sha256=image_hash, ocr_signature=signature)

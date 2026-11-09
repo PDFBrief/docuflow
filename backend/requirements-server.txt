@@ -4,14 +4,17 @@
 # cu118 build uses separate cu11 packages; both engines still run on the GPU.
 fastapi==0.162.0
 uvicorn==0.54.0
-SQLAlchemy==2.1.6
+SQLAlchemy[asyncio]==2.1.6
 alembic==1.20.1
 psycopg[binary]==3.3.6
+asyncpg==0.32.0
+greenlet==3.5.6
 pgvector==0.5.1
 pwdlib[argon2]==0.3.1
 python-dotenv==1.2.4
 python-multipart==0.0.32
 httpx==0.28.1
+langgraph==1.2.20
 pydantic==2.14.1
 sentence-transformers==5.7.0
 transformers==5.21.0

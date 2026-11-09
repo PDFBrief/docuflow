@@ -3,6 +3,7 @@
 from app.services.processing_diagnostics import diagnostic_stage, diagnosed
 
 import asyncio
+from contextlib import nullcontext
 import hashlib
 import json
 import logging
@@ -22,7 +23,10 @@ import httpx
 from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
-from app.database import get_engine
+from app.database import get_engine, get_async_engine, get_async_session_factory
+from app.services.pipeline_runtime import (
+    is_async_pipeline, await_io, blocking_work, adapted_call, run_pipeline,
+)
 from app.models import Announcement, Document, DocumentVersion, NoticeSyncState
 from app.services.notices import (
     KST,
@@ -34,9 +38,9 @@ from app.services.notices import (
 from app.services.notice_store import storage_path, storage_root
 from app.services.notice_file_identity import attachment_identity
 from app.services.paddle_ocr_service import shared_ocr_service
+from app.services.document_paragraph_embedding import paragraph_embedding_completed
 from app.services.document_processing import (
     ensure_document_embeddings,
-    ensure_page_embeddings as _ensure_page_embeddings,
     summary_embedding_completed,
 )
 from app.services.preparations import process_uploaded_version
@@ -160,6 +164,12 @@ def _download_extension(
 # 오류 확인용 코드: 단계별 식별자·소요 시간·원래 예외를 기록한다.
 @diagnosed("download")
 def download_original(client, url, stop=None, *, filename: str | None = None):
+    # Only bytes/files cross the worker boundary; DB sessions remain on the
+    # async driver. This worker ends before any LLM or embedding request starts.
+    return blocking_work(_download_original, client, url, stop, filename=filename)
+
+
+def _download_original(client, url, stop=None, *, filename: str | None = None):
     """Stream to temp, hash, atomically publish while preserving the original file extension."""
     maximum = max(1, int(os.getenv("NOTICE_MAX_FILE_MB", "50"))) * 1024 * 1024
     storage_root().mkdir(parents=True, exist_ok=True)
@@ -370,7 +380,7 @@ def stored_original_exists(version):
     return version is not None and storage_path(version.storage_key).is_file()
 
 
-def notice_document_completed(db, document, *, seen=None):
+def notice_document_completed(db, document, *, seen=None, extraction_only=False):
     seen = set() if seen is None else seen
     if (
         document.id in seen
@@ -391,12 +401,14 @@ def notice_document_completed(db, document, *, seen=None):
             )
         ).all()
         return bool(children) and all(
-            notice_document_completed(db, child, seen=seen | {document.id})
+            notice_document_completed(db, child, seen=seen | {document.id}, extraction_only=extraction_only)
             for child in children
         )
     return (version.artifacts or {}).get(
         "ocr_processing"
-    ) == "completed" and summary_embedding_completed(db, version)
+    ) == "completed" and (extraction_only or (
+        summary_embedding_completed(db, version) and paragraph_embedding_completed(db, version)
+    ))
 
 
 def _safe_archive_name(name: str) -> str:
@@ -454,11 +466,11 @@ def _archive_child_document(
             None,
         )
         if child is not None:
-            sha = hashlib.sha256(entry_bytes).hexdigest()
+            sha = blocking_work(hashlib.sha256, entry_bytes).hexdigest()
             key = f"announcements/{sha[:2]}/{sha}{suffix}"
             path = storage_path(key)
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(entry_bytes)
+            blocking_work(path.write_bytes, entry_bytes)
             downloaded = dict(
                 sha256=sha,
                 storage_key=key,
@@ -484,7 +496,7 @@ def _archive_child_document(
     )
     target = storage_path(storage_key)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(entry_bytes)
+    blocking_work(target.write_bytes, entry_bytes)
 
     unique_source_url = (
         f"{zip_document.source_url}#{archive_name}"
@@ -508,7 +520,7 @@ def _archive_child_document(
     version = DocumentVersion(
         document_id=child.id,
         version_number=1,
-        sha256=hashlib.sha256(entry_bytes).hexdigest(),
+        sha256=blocking_work(hashlib.sha256, entry_bytes).hexdigest(),
         storage_key=storage_key,
         mime_type=mimetypes.guess_type(name)[0] or "application/octet-stream",
         byte_size=len(entry_bytes),
@@ -571,7 +583,7 @@ def extract_zip_children(
 
     children = []
     try:
-        with ZipFile(archive_path) as archive:
+        with blocking_work(ZipFile, archive_path) as archive:
             for info in archive.infolist():
                 if info.is_dir():
                     continue
@@ -580,7 +592,7 @@ def extract_zip_children(
                     continue
                 if name.endswith("/"):
                     continue
-                entry_bytes = archive.read(info.filename)
+                entry_bytes = blocking_work(archive.read, info.filename)
                 if not entry_bytes:
                     raise DownloadError("ZIP에 빈 첨부파일이 있습니다.")
                 child = _archive_child_document(
@@ -634,8 +646,8 @@ def extract_zip_children(
     return children
 
 
-def _ensure_archive_page_embeddings(db, document, *, seen=None, atomic=False):
-    """Backfill existing ZIP descendants without extracting the ZIP again."""
+def _ensure_archive_embeddings(db, document, *, seen=None, atomic=False):
+    """Complete all embedding stages for extracted ZIP descendants."""
     seen = set() if seen is None else seen
     if document.id in seen:
         raise DownloadError("ZIP 문서 순환 참조를 발견했습니다.")
@@ -647,13 +659,13 @@ def _ensure_archive_page_embeddings(db, document, *, seen=None, atomic=False):
     ).all()
     for child in children:
         if child.name.lower().endswith(".zip"):
-            _ensure_archive_page_embeddings(
+            _ensure_archive_embeddings(
                 db, child, seen=seen | {document.id}, atomic=atomic
             )
         else:
             version = current_notice_version(db, child)
             if version is not None:
-                _ensure_page_embeddings(db, version, atomic=atomic)
+                ensure_document_embeddings(db, version, atomic=atomic)
 
 
 # 오류 확인용 코드: 단계별 식별자·소요 시간·원래 예외를 기록한다.
@@ -672,7 +684,7 @@ def extract_notice_document(
     )
     try:
         if document.name.lower().endswith(".zip"):
-            if version is not None or not notice_document_completed(db, document):
+            if version is not None or not notice_document_completed(db, document, extraction_only=True):
                 extract_zip_children(
                     db, document, run_ocr=run_ocr, atomic=atomic, version=version
                 )
@@ -697,7 +709,7 @@ def extract_notice_document(
                 name=document.name,
                 status="success",
             )
-            _ensure_archive_page_embeddings(db, document, atomic=atomic)
+            _ensure_archive_embeddings(db, document, atomic=atomic)
             return True
 
         version = (
@@ -947,12 +959,12 @@ def log_collection_report(total, downloaded, failed_downloads, failures):
     )
 
 
-def process_attachment_job(document_id, stop):
+def process_attachment_job(document_id, stop, *, _db=None):
     """Each file owns its session/client; never share ORM objects across threads."""
     counters = SimpleNamespace(downloaded_count=0, failed_count=0)
     if stop.is_set():
         return "cancelled", 0, 0
-    with Session(get_engine(), expire_on_commit=False) as db:
+    with (nullcontext(_db) if _db is not None else Session(get_engine(), expire_on_commit=False)) as db:
         try:
             doc = db.get(Document, document_id)
             if doc is None or doc.deleted_at is not None:
@@ -975,6 +987,18 @@ def process_attachment_job(document_id, stop):
 
 def attachment_results(jobs, stop, workers):
     """CPU executes inline; GPU workers exchange identifiers and results only."""
+    if is_async_pipeline():
+        results = attachment_results_async(jobs, stop, workers)
+        try:
+            while True:
+                try:
+                    item = await_io(anext(results))
+                except StopAsyncIteration:
+                    break
+                yield item
+        finally:
+            await_io(results.aclose())
+        return
     if workers == 1:
         for doc_id, notice_id in jobs.items():
             yield notice_id, doc_id, process_attachment_job(doc_id, stop)
@@ -991,11 +1015,48 @@ def attachment_results(jobs, stop, workers):
             yield notice_id, doc_id, future.result()
 
 
+def backfill_notice_paragraphs(stop, *, exclude_announcement_ids=(), _db=None):
+    """Refresh also covers old DB notices absent from the current upstream page.
+
+    Stored blocks only: never download, OCR, or repeat whole/page inference here.
+    One transaction per version lets the next refresh resume completed documents.
+    """
+    from app.models import DocumentBlock
+    from app.services.document_paragraph_embedding import completed_paragraph_version_ids
+    from app.services.document_processing import ensure_paragraph_embeddings
+    failures = {}
+    with (nullcontext(_db) if _db is not None else Session(get_engine(), expire_on_commit=False)) as db:
+        ready = completed_paragraph_version_ids(db)
+        query = select(DocumentVersion.id, Document.announcement_id).join(
+            Document, Document.id == DocumentVersion.document_id).where(
+            Document.source_type == 'announcement', Document.deleted_at.is_(None),
+            DocumentVersion.is_current.is_(True), DocumentVersion.extraction_status == 'completed',
+            DocumentVersion.artifacts['ocr_processing'].astext == 'completed',
+            ~Document.name.ilike('%.zip'),
+            select(DocumentBlock.id).where(DocumentBlock.version_id == DocumentVersion.id,
+                                            DocumentBlock.content != '').exists(),
+        )
+        if exclude_announcement_ids:
+            query = query.where(Document.announcement_id.not_in(list(exclude_announcement_ids)))
+        identifiers = [(identifier, notice) for identifier, notice in db.execute(query).all() if identifier not in ready]
+        db.commit()
+        for identifier, notice in identifiers:
+            if stop.is_set():
+                raise DownloadError('서버 종료로 단락 임베딩을 중단했습니다.')
+            version = db.get(DocumentVersion, identifier)
+            try:
+                ensure_paragraph_embeddings(db, version)
+            except Exception as error:
+                failures.setdefault(notice, []).append(f'paragraph={identifier} {type(error).__name__}')
+    return failures
+
+
 def collect_notices(
-    *, scheduled=False, limit=None, stop=None, retry=False, download_files=True
+    *, scheduled=False, limit=None, stop=None, retry=False, download_files=True,
+    _connection=None,
 ):
     stop = stop or threading.Event()
-    with get_engine().connect() as connection:
+    with (nullcontext(_connection) if _connection is not None else get_engine().connect()) as connection:
         acquired = connection.scalar(
             text("SELECT pg_try_advisory_lock(:id)"), {"id": LOCK_ID}
         )
@@ -1046,9 +1107,8 @@ def collect_notices(
                     download_files=download_files,
                 )
                 try:
-                    snapshot = asyncio.run(
-                        fetch_notice_snapshot(force=True, limit=limit)
-                    )
+                    fetch = fetch_notice_snapshot(force=True, limit=limit)
+                    snapshot = await_io(fetch) if is_async_pipeline() else asyncio.run(fetch)
                     state.upstream_total = snapshot["total"]
                     # Deduplicate upstream rows so all counters refer to distinct notices.
                     raw_notices = {
@@ -1138,6 +1198,17 @@ def collect_notices(
                             db.commit()
                     if stop.is_set():
                         raise DownloadError("서버 종료로 수집을 중단했습니다.")
+                    if download_files:
+                        if is_async_pipeline():
+                            backfilled = await_io(backfill_notice_paragraphs_async(
+                                stop, exclude_announcement_ids=raw_notices
+                            ))
+                        else:
+                            backfilled = backfill_notice_paragraphs(
+                                stop, exclude_announcement_ids=raw_notices
+                            )
+                        for identifier, reasons in backfilled.items():
+                            failures.setdefault(identifier, []).extend(reasons)
                     state.status = "partial" if failures else "completed"
                     if scheduled:
                         state.last_scheduled_date = slot
@@ -1192,6 +1263,64 @@ def collect_notices(
             connection.commit()
 
 
+async def process_attachment_job_async(document_id, stop):
+    """Every file owns an async session; model waits never occupy a thread."""
+    if stop.is_set():
+        return "cancelled", 0, 0
+    async with get_async_session_factory()() as db:
+        return await run_pipeline(
+            db, lambda sync_db: process_attachment_job(document_id, stop, _db=sync_db)
+        )
+
+
+async def attachment_results_async(jobs, stop, workers):
+    """Bound task creation as well as inference; close all sessions on exit."""
+    iterator = iter(jobs.items())
+    pending = set()
+
+    async def run(document_id, notice_id):
+        result = await process_attachment_job_async(document_id, stop)
+        return notice_id, document_id, result
+
+    def start_next():
+        item = next(iterator, None)
+        if item is not None:
+            document_id, notice_id = item
+            pending.add(asyncio.create_task(run(document_id, notice_id)))
+
+    for _ in range(workers):
+        start_next()
+    try:
+        while pending:
+            done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            # Keep even completed tasks in pending until their result is read so
+            # an exception/cancellation still gathers and closes every task.
+            for task in done:
+                result = task.result()
+                pending.remove(task)
+                yield result
+                start_next()
+    finally:
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+async def backfill_notice_paragraphs_async(stop, *, exclude_announcement_ids=()):
+    async with get_async_session_factory()() as db:
+        return await run_pipeline(db, lambda sync_db: backfill_notice_paragraphs(
+            stop, exclude_announcement_ids=exclude_announcement_ids, _db=sync_db
+        ))
+
+
+async def collect_notices_async(**kwargs):
+    """Async entry point shared by refresh, scheduler and the CLI."""
+    async with get_async_engine().connect() as connection:
+        return await connection.run_sync(lambda sync_connection: adapted_call(
+            collect_notices, _connection=sync_connection, **kwargs
+        ))
+
+
 def needs_collection():
     with Session(get_engine()) as db:
         state = db.get(NoticeSyncState, "bizinfo")
@@ -1209,9 +1338,7 @@ async def scheduler(stop):
     while not stop.is_set():
         try:
             if loop.time() >= retry_after and await asyncio.to_thread(needs_collection):
-                result = await asyncio.to_thread(
-                    collect_notices, scheduled=True, stop=stop, retry=True
-                )
+                result = await collect_notices_async(scheduled=True, stop=stop, retry=True)
                 retry_after = loop.time() + (
                     900 if result["status"] == "failed" else 30
                 )

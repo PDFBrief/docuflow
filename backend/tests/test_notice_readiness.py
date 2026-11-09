@@ -30,6 +30,10 @@ def attachment(identifier, parent=None, name="file.pdf"):
             "summary_embedding": {"status": "completed"},
         },
     )
+    from app.services.document_paragraph_embedding import settings
+    _, _, model, signature = settings()
+    version.artifacts['paragraph_embedding'] = {'status': 'completed', 'model': model,
+        'chunking_signature': signature, 'paragraphs': 1, 'model_id': 'test'}
     return doc, version
 
 
@@ -60,6 +64,13 @@ class ReadinessTests(unittest.TestCase):
         rows = [attachment("a")]
         self.assertEqual(self.ready(rows, exists=lambda key: False), set())
         rows[0][0].download_error = "failed"
+        self.assertEqual(self.ready(rows), set())
+
+    def test_missing_or_failed_paragraphs_hide_notice(self):
+        rows = [attachment('a')]
+        rows[0][1].artifacts.pop('paragraph_embedding')
+        self.assertEqual(self.ready(rows), set())
+        rows[0][1].artifacts['paragraph_embedding'] = {'status': 'failed'}
         self.assertEqual(self.ready(rows), set())
 
     def test_zip_requires_every_descendant_and_archive_completion(self):

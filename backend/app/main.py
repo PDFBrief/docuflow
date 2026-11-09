@@ -42,6 +42,8 @@ async def lifespan(app):
             await task
         if embedding_task:
             await embedding_task
+        from app.database import dispose_async_engine
+        await dispose_async_engine()
 
 
 app = FastAPI(title="AutoDocument API", version="0.1.0", lifespan=lifespan)
