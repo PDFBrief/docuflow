@@ -11,7 +11,7 @@ class NoticeRefreshTests(unittest.TestCase):
 
         tasks = BackgroundTasks()
         response = Response()
-        with patch("app.services.notice_collection.collect_notices") as collector:
+        with patch("app.services.notice_collection.collect_notices_async") as collector:
             result = refresh_notices(response, tasks)
             self.assertEqual(result, {"status": "accepted"})
             collector.assert_not_called()
@@ -20,22 +20,22 @@ class NoticeRefreshTests(unittest.TestCase):
             import asyncio
 
             asyncio.run(tasks())
-            collector.assert_called_once_with(download_files=True)
+            collector.assert_awaited_once_with(download_files=True)
 
     def test_refresh_returns_accepted_and_disables_caching(self):
         with patch(
-            "app.services.notice_collection.collect_notices",
+            "app.services.notice_collection.collect_notices_async",
             return_value={"status": "completed"},
         ) as collector:
             response = TestClient(app).post("/api/notices/refresh")
             self.assertEqual(response.status_code, 202)
             self.assertEqual(response.json()["status"], "accepted")
             self.assertEqual(response.headers["cache-control"], "no-store")
-            collector.assert_called_once_with(download_files=True)
+            collector.assert_awaited_once_with(download_files=True)
 
     def test_already_running_collection_is_accepted(self):
         with patch(
-            "app.services.notice_collection.collect_notices",
+            "app.services.notice_collection.collect_notices_async",
             return_value={"status": "skipped", "reason": "already_running"},
         ):
             self.assertEqual(
@@ -43,7 +43,7 @@ class NoticeRefreshTests(unittest.TestCase):
             )
 
     def test_cross_origin_is_rejected(self):
-        with patch("app.services.notice_collection.collect_notices") as collector:
+        with patch("app.services.notice_collection.collect_notices_async") as collector:
             self.assertEqual(
                 TestClient(app)
                 .post(

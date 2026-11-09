@@ -27,11 +27,12 @@ async def _blocking_work(function, args, kwargs):
     task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
     try:
         return await asyncio.shield(task)
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as cancellation:
         try:
             await task
-        finally:
-            raise
+        except BaseException:
+            pass
+        raise cancellation
 
 
 def blocking_work(function, *args, **kwargs):

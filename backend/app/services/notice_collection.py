@@ -466,11 +466,11 @@ def _archive_child_document(
             None,
         )
         if child is not None:
-            sha = hashlib.sha256(entry_bytes).hexdigest()
+            sha = blocking_work(hashlib.sha256, entry_bytes).hexdigest()
             key = f"announcements/{sha[:2]}/{sha}{suffix}"
             path = storage_path(key)
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(entry_bytes)
+            blocking_work(path.write_bytes, entry_bytes)
             downloaded = dict(
                 sha256=sha,
                 storage_key=key,
@@ -496,7 +496,7 @@ def _archive_child_document(
     )
     target = storage_path(storage_key)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(entry_bytes)
+    blocking_work(target.write_bytes, entry_bytes)
 
     unique_source_url = (
         f"{zip_document.source_url}#{archive_name}"
@@ -520,7 +520,7 @@ def _archive_child_document(
     version = DocumentVersion(
         document_id=child.id,
         version_number=1,
-        sha256=hashlib.sha256(entry_bytes).hexdigest(),
+        sha256=blocking_work(hashlib.sha256, entry_bytes).hexdigest(),
         storage_key=storage_key,
         mime_type=mimetypes.guess_type(name)[0] or "application/octet-stream",
         byte_size=len(entry_bytes),

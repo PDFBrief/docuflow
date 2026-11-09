@@ -15,6 +15,7 @@ from app.models.document_paragraphs import DocumentParagraph, DocumentParagraphB
 from app.services.document_paragraph_chunking import CHUNKING_VERSION, chunk_page
 from app.services.summary_embedding import embed_summary
 from app.services.processing_diagnostics import diagnostic_stage, diagnosed
+from app.services.pipeline_runtime import blocking_work
 
 
 def digest(value):
@@ -78,8 +79,12 @@ def block_records(blocks):
 
 
 def plan_paragraphs(version_id, blocks):
+    # Copy loaded fields on the owning ORM thread before CPU chunking elsewhere.
+    return blocking_work(plan_paragraph_records, version_id, block_records(blocks))
+
+
+def plan_paragraph_records(version_id, records):
     size, overlap, _, signature = settings()
-    records = block_records(blocks)
     fingerprint = digest(json.dumps(records, ensure_ascii=False, sort_keys=True, default=str))
     pages = {}
     for record in records:

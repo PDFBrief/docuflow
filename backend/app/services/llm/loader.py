@@ -65,19 +65,19 @@ class Ollama:
 
     def _summary_payload(self, text):
         return {
-                "model": self.model,
-                "system": SYSTEM_PROMPT,
-                "prompt": text,
-                "stream": False,
-                "think": False,
-                "keep_alive": self.keep_alive,
-                "options": {
-                    "num_ctx": self.context,
-                    "num_gpu": self.gpu_layers,
-                    "num_predict": 512,
-                    "temperature": 0.2,
-                },
-            }
+            "model": self.model,
+            "system": SYSTEM_PROMPT,
+            "prompt": text,
+            "stream": False,
+            "think": False,
+            "keep_alive": self.keep_alive,
+            "options": {
+                "num_ctx": self.context,
+                "num_gpu": self.gpu_layers,
+                "num_predict": 512,
+                "temperature": 0.2,
+            },
+        }
 
     @staticmethod
     def _summary_result(data):
