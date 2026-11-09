@@ -1,6 +1,9 @@
 """Process-wide limits shared by document processing threads."""
 
-from contextlib import contextmanager
+import asyncio
+from collections import deque
+from concurrent.futures import Future
+from contextlib import contextmanager, asynccontextmanager
 from functools import lru_cache
 import os
 import threading
@@ -18,12 +21,72 @@ def worker_limit(name: str, default: int) -> int:
     return value
 
 
+class InferenceLimiter:
+    """One FIFO capacity budget for both async tasks and legacy sync callers."""
+
+    def __init__(self, limit):
+        self._available = limit
+        self._limit = limit
+        self._lock = threading.Lock()
+        self._waiters = deque()
+
+    def _request(self):
+        future = Future()
+        with self._lock:
+            if self._available:
+                self._available -= 1
+                future.set_running_or_notify_cancel()
+                future.set_result(None)
+            else:
+                self._waiters.append(future)
+        return future
+
+    def acquire(self):
+        self._request().result()
+
+    async def acquire_async(self):
+        future = self._request()
+        try:
+            await asyncio.wrap_future(future)
+        except BaseException:
+            # If already granted, return the permit even when cancellation won
+            # the race against delivery to the awaiting task.
+            if not future.cancel():
+                self.release()
+            raise
+
+    def release(self):
+        with self._lock:
+            while self._waiters:
+                future = self._waiters.popleft()
+                if future.set_running_or_notify_cancel():
+                    future.set_result(None)
+                    return
+            if self._available >= self._limit:
+                raise ValueError("Inference permit released twice.")
+            self._available += 1
+
+
 @lru_cache(maxsize=32)
 def _semaphore(name: str, limit: int):
-    return threading.BoundedSemaphore(limit)
+    return InferenceLimiter(limit)
 
 
 @contextmanager
 def inference_slot(name: str, default: int):
-    with _semaphore(name, worker_limit(name, default)):
+    limiter = _semaphore(name, worker_limit(name, default))
+    limiter.acquire()
+    try:
         yield
+    finally:
+        limiter.release()
+
+
+@asynccontextmanager
+async def async_inference_slot(name: str, default: int):
+    limiter = _semaphore(name, worker_limit(name, default))
+    await limiter.acquire_async()
+    try:
+        yield
+    finally:
+        limiter.release()

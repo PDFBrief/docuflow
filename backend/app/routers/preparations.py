@@ -5,8 +5,10 @@ from fastapi.responses import FileResponse
 from sqlalchemy import select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.auth import validate_auth_origin
-from app.dependencies import get_db, get_current_user
+from app.dependencies import get_db, get_current_user, get_async_db, get_current_user_id
+from app.services.pipeline_runtime import run_pipeline
 from app.models import (
     User,
     Preparation,
@@ -77,19 +79,19 @@ def save_preparation(
     response_model=StoredDocument,
     dependencies=[Depends(validate_auth_origin)],
 )
-def upload(
+async def upload(
     announcement_id: str,
     response: Response,
     file: UploadFile = File(...),
     relative_path: str | None = Form(None),
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    user_id: UUID = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_async_db),
 ):
     private(response)
     try:
-        return upload_document(db, user.id, announcement_id, file, relative_path)
+        return await run_pipeline(db, upload_document, user_id, announcement_id, file, relative_path)
     except (SQLAlchemyError, OSError):
-        db.rollback()
+        await db.rollback()
         raise HTTPException(
             503, "파일을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요."
         ) from None
