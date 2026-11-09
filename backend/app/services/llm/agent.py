@@ -182,7 +182,7 @@ def get_agent_llm() -> AgentLLM:
     """Build a client without loading the model or modifying summary settings."""
     load_dotenv(BACKEND_ROOT / ".env", override=False)
     llm = AgentLLM(
-        model=os.getenv("AGENT_MODEL_NAME", "qwen3:1.7b").strip(),
+        model=os.getenv("AGENT_MODEL_NAME", "qwen3:4b").strip(),
         base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/"),
         context=int(os.getenv("AGENT_CONTEXT_SIZE", "2048")),
         gpu_layers=ollama_gpu_layers("AGENT_GPU_LAYERS"),

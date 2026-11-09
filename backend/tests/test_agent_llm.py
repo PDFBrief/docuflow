@@ -12,7 +12,9 @@ if __package__ in (None, ""):
 
 from app.services.llm.agent import AgentLLM, AgentMessage, is_greeting_only
 from app.core.config import embedding_device, is_vultr_gpu, ollama_gpu_layers
-from app.services.llm.tools import AgentTool, get_agent_tools
+from app.services.llm.tools import (
+    AgentTool, HealthCheckInput, check_ollama_health, get_agent_tools,
+)
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 
@@ -170,9 +172,42 @@ class AgentToolLoopTests(unittest.TestCase):
             self.run_chat([self.call(), self.call()], handler, limit=1)
         handler.assert_called_once()
 
-    def test_default_registry_is_empty(self):
+    def test_registry_includes_ollama_health_check(self):
         from uuid import uuid4
-        self.assertEqual(get_agent_tools(user_id=uuid4(), announcement_id="notice"), ())
+        tools = get_agent_tools(user_id=uuid4(), announcement_id="notice")
+        self.assertEqual([tool.name for tool in tools], ["check_ollama_health"])
+
+    def test_health_check_reports_ollama_and_configured_model(self):
+        real_client = httpx.Client
+        with patch.dict(os.environ, {
+            "OLLAMA_BASE_URL": "http://localhost:11434", "AGENT_MODEL_NAME": "qwen3:4b",
+        }, clear=True), patch(
+            "app.services.llm.tools.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json={"models": [{"name": "qwen3:4b"}]})
+            )),
+        ):
+            result = check_ollama_health(HealthCheckInput())
+            self.assertIn("healthy", result)
+            self.assertIn("qwen3:4b", result)
+
+    def test_health_check_reports_missing_model_and_unavailable_ollama(self):
+        real_client = httpx.Client
+        with patch.dict(os.environ, {
+            "OLLAMA_BASE_URL": "http://localhost:11434", "AGENT_MODEL_NAME": "qwen3:4b",
+        }, clear=True), patch(
+            "app.services.llm.tools.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json={"models": []})
+            )),
+        ):
+            self.assertIn("not installed", check_ollama_health(HealthCheckInput()))
+        with patch.dict(os.environ, {
+            "OLLAMA_BASE_URL": "http://localhost:11434", "AGENT_MODEL_NAME": "qwen3:4b",
+        }, clear=True), patch(
+            "app.services.llm.tools.httpx.Client", side_effect=httpx.ConnectError("offline")
+        ):
+            self.assertIn("unavailable", check_ollama_health(HealthCheckInput()))
 
 
 if __name__ == "__main__":
