@@ -5,7 +5,8 @@ from dataclasses import dataclass
 import httpx
 from dotenv import load_dotenv
 from app.core.config import BACKEND_ROOT, ollama_gpu_layers
-from app.services.model_concurrency import inference_slot
+from app.services.model_concurrency import inference_slot, async_inference_slot
+from app.services.pipeline_runtime import is_async_pipeline, await_io, blocking_work
 
 SYSTEM_PROMPT = (
     "당신은 한국어 문서 요약 도우미입니다. 제공된 문서에 있는 사실만 사용하여 한국어로 요약하세요. "
@@ -27,6 +28,8 @@ class Ollama:
     # 오류 확인용 코드: 연결·시간 초과·JSON 응답 오류까지 기록한다.
     @diagnosed("summary_request")
     def _post(self, payload):
+        if is_async_pipeline():
+            return await_io(self._apost(payload))
         with inference_slot("LLM_MAX_CONCURRENCY", 5), httpx.Client(
             base_url=self.base_url, timeout=self.timeout, trust_env=False
         ) as client:
@@ -43,9 +46,25 @@ class Ollama:
             raise RuntimeError(str(data["error"]))
         return data
 
-    def summarize(self, text: str) -> str:
-        data = self._post(
-            {
+    async def _apost(self, payload):
+        async with async_inference_slot("LLM_MAX_CONCURRENCY", 5):
+            async with httpx.AsyncClient(
+                base_url=self.base_url, timeout=self.timeout, trust_env=False
+            ) as client:
+                response = await client.post("/api/generate", json=payload)
+                if response.is_error:
+                    logging.getLogger(__name__).error(
+                        "Ollama request failed | endpoint=/api/generate | model=%s | status=%s | response=%s",
+                        self.model, response.status_code, response.text[:2000],
+                    )
+                response.raise_for_status()
+                data = response.json()
+        if data.get("error"):
+            raise RuntimeError(str(data["error"]))
+        return data
+
+    def _summary_payload(self, text):
+        return {
                 "model": self.model,
                 "system": SYSTEM_PROMPT,
                 "prompt": text,
@@ -59,7 +78,9 @@ class Ollama:
                     "temperature": 0.2,
                 },
             }
-        )
+
+    @staticmethod
+    def _summary_result(data):
         answer = data.get("response")
         if (
             data.get("done") is not True
@@ -69,6 +90,13 @@ class Ollama:
             raise RuntimeError("Ollama returned an empty summary.")
         return answer.strip()
 
+    def summarize(self, text: str) -> str:
+        return self._summary_result(self._post(self._summary_payload(text)))
+
+    async def asummarize(self, text: str) -> str:
+        with diagnostic_stage("summary_request", model=self.model, endpoint="/api/generate"):
+            return self._summary_result(await self._apost(self._summary_payload(text)))
+
     def unload(self):
         self._post(
             {"model": self.model, "prompt": "", "stream": False, "keep_alive": 0}
@@ -76,7 +104,7 @@ class Ollama:
 
 
 def get_llm():
-    load_dotenv(BACKEND_ROOT / ".env", override=False)
+    blocking_work(load_dotenv, BACKEND_ROOT / ".env", override=False)
     llm = Ollama(
         os.getenv("LLM_MODEL_NAME", "qwen3:1.7b"),
         os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/"),
