@@ -11,6 +11,8 @@ import os
 import posixpath
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import tempfile
 from typing import Any, Literal, TypeAlias
 from urllib.parse import unquote
@@ -329,6 +331,103 @@ def _extract_pdf(source: Path) -> list[DocumentBlock]:
                 continue
 
     return blocks
+
+
+def _find_libreoffice_binary() -> str | None:
+    candidates: list[str] = []
+    if os.name == "nt":
+        candidates.extend(
+            [
+                r"C:\Program Files\LibreOffice\program\soffice.exe",
+                r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+            ]
+        )
+    else:
+        candidates.extend(["/usr/bin/soffice", "/usr/local/bin/soffice"])
+    for candidate in candidates:
+        if candidate and os.path.exists(candidate):
+            return candidate
+    return shutil.which("soffice") or shutil.which("soffice.exe")
+
+
+def _find_word_binary() -> str | None:
+    if os.name != "nt":
+        return None
+    candidates = [
+        r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE",
+        r"C:\Program Files\Microsoft Office\root\Office15\WINWORD.EXE",
+        r"C:\Program Files\Microsoft Office\root\Office14\WINWORD.EXE",
+        r"C:\Program Files (x86)\Microsoft Office\root\Office16\WINWORD.EXE",
+    ]
+    for candidate in candidates:
+        if os.path.exists(candidate):
+            return candidate
+    return shutil.which("winword") or shutil.which("WINWORD.EXE")
+
+
+def convert_docx_to_pdf(docx_path: str | Path, *, output_dir: str | Path | None = None) -> Path:
+    """Convert a DOCX file to PDF using LibreOffice when available."""
+    source = Path(docx_path)
+    if not source.exists():
+        raise FileNotFoundError(f"DOCX file not found: {source}")
+
+    out_dir = Path(output_dir) if output_dir is not None else source.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    soffice = _find_libreoffice_binary()
+    if soffice:
+        result = subprocess.run(
+            [
+                soffice,
+                "--headless",
+                "--invisible",
+                "--nologo",
+                "--nodefault",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                str(out_dir),
+                str(source),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            stderr = (result.stderr or result.stdout or "").strip()
+            raise RuntimeError(
+                f"LibreOffice DOCX->PDF conversion failed for {source.name}: {stderr}"
+            )
+        pdf_path = out_dir / f"{source.stem}.pdf"
+        if not pdf_path.exists():
+            raise RuntimeError(
+                f"LibreOffice conversion completed but no PDF was produced: {pdf_path}"
+            )
+        return pdf_path
+
+    if os.name == "nt":
+        winword = _find_word_binary()
+        if winword:
+            pdf_path = out_dir / f"{source.stem}.pdf"
+            # Word can save as PDF through a batch invocation; use the document's
+            # built-in PDF output when available. This is best-effort because the
+            # exact Office startup flags vary by version.
+            result = subprocess.run(
+                [
+                    winword,
+                    "/n",
+                    str(source),
+                    "/mFileSaveAsPDF",
+                    str(pdf_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode == 0 and pdf_path.exists():
+                return pdf_path
+
+    raise RuntimeError(
+        "DOCX->PDF conversion requires LibreOffice (Windows/Linux) or Word (Windows)."
+    )
 
 
 def _extract_docx(path: Path) -> list[DocumentBlock]:
@@ -942,6 +1041,27 @@ def extract_document_content(source: str | Path) -> list[DocumentBlock]:
     if suffix == ".pdf":
         return _extract_pdf(path)
     if suffix == ".docx":
+        if os.getenv("DOCX_PDF_CONVERSION", "false").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            temp_dir = Path(tempfile.mkdtemp(prefix="docx-pdf-"))
+            try:
+                pdf_path = convert_docx_to_pdf(path, output_dir=temp_dir)
+                return _extract_pdf(pdf_path)
+            except Exception as exc:
+                log.warning(
+                    "DOCX->PDF conversion failed for '%s'; falling back to native DOCX extraction: %s",
+                    path,
+                    exc,
+                )
+            finally:
+                for candidate in list(temp_dir.iterdir()):
+                    candidate.unlink(missing_ok=True)
+                if temp_dir.exists() and not any(temp_dir.iterdir()):
+                    temp_dir.rmdir()
         return _extract_docx(path)
     if suffix == ".pptx":
         return _extract_pptx(path)
@@ -950,6 +1070,17 @@ def extract_document_content(source: str | Path) -> list[DocumentBlock]:
     if suffix == ".xlsx":
         return _extract_xlsx(path)
     if suffix in {".hwp", ".hwpx"}:
+        if os.getenv("HWP_CONVERSION_ENABLED", "false").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            from app.services.document_conversion_adapter import normalize_to_pdf
+
+            with tempfile.TemporaryDirectory(prefix="hwp-pdf-") as temp_dir:
+                pdf_path = normalize_to_pdf(path, output_dir=temp_dir)
+                return _extract_pdf(pdf_path)
         return _extract_hwp_hwpx(path)
     raise ValueError(
         f"Unsupported document format: {path.suffix or '(no extension)'}"
