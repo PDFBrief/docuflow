@@ -36,6 +36,7 @@ def _convert_docx_to_pdf(input_path: Path, output_dir: Path) -> Path:
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=300,
     )
     if result.returncode != 0:
@@ -60,7 +61,13 @@ def _convert_hwp_to_pdf(input_path: Path, output_dir: Path) -> Path:
     if font_dir:
         cmd.extend(["--font-dir", font_dir])
 
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    result = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        encoding="utf-8",
+    )
     if result.returncode != 0:
         raise RuntimeError(
             result.stderr or result.stdout or "HWP/HWPX conversion failed"
