@@ -1,6 +1,5 @@
 """New API/worker tested against an isolated transactional PostgreSQL schema."""
-
-import copy, hashlib, json, os, tempfile, unittest
+import copy,hashlib,json,os,tempfile,unittest
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,245 +7,76 @@ from uuid import uuid4
 from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import select, text, func
+from sqlalchemy import select,text,func
 from sqlalchemy.orm import Session
-from sqlalchemy.schema import CreateTable, CreateIndex
+from sqlalchemy.schema import CreateTable,CreateIndex
 from app.database import get_engine
-from app.dependencies import get_db, get_current_user
+from app.dependencies import get_db,get_current_user
 from app.routers.company_information import router
-from app.models import (
-    User,
-    Folder,
-    Announcement,
-    Preparation,
-    DocumentCategory,
-    Document,
-    DocumentVersion,
-    DocumentParagraph,
-)
-from app.models.company_information import (
-    CompanyInformationDocument as A,
-    CompanyInformationUnit as Unit,
-)
+from app.models import User,Folder,Announcement,Preparation,DocumentCategory,Document,DocumentVersion,DocumentParagraph
+from app.models.company_information import CompanyInformationDocument as A,CompanyInformationUnit as Unit
 from app.services import company_information_service as svc
 from app.services.company_information_worker import work_once
 
 
-@unittest.skipUnless(os.getenv("RUN_DB_TESTS") == "1", "PostgreSQL opt-in")
+@unittest.skipUnless(os.getenv('RUN_DB_TESTS')=='1','PostgreSQL opt-in')
 class APITests(unittest.TestCase):
     def setUp(self):
-        self.conn = get_engine().connect()
-        self.tx = self.conn.begin()
-        schema = "company_test_" + uuid4().hex
-        self.conn.execute(text("CREATE SCHEMA " + schema))
-        self.conn.execute(text("SET LOCAL search_path TO " + schema + ",public"))
-        for model in (
-            User,
-            Folder,
-            Announcement,
-            Preparation,
-            DocumentCategory,
-            Document,
-            DocumentVersion,
-            DocumentParagraph,
-        ):
-            self.conn.execute(CreateTable(model.__table__))
-        self.conn.exec_driver_sql(
-            (
-                Path(__file__).parents[1]
-                / "alembic/sql/0010_company_information.up.sql"
-            ).read_text(encoding="utf-8")
-        )
-        self.factory = lambda: Session(
-            bind=self.conn,
-            join_transaction_mode="create_savepoint",
-            expire_on_commit=False,
-        )
-        self.pid = uuid4()
-        self.owner, self.other, self.prep, self.did, self.vid = [
-            uuid4() for _ in range(5)
-        ]
-        self.notice = "TEST_" + uuid4().hex
+        self.conn=get_engine().connect();self.tx=self.conn.begin()
+        schema='company_test_'+uuid4().hex
+        self.conn.execute(text('CREATE SCHEMA '+schema));self.conn.execute(text('SET LOCAL search_path TO '+schema+',public'))
+        for model in (User,Folder,Announcement,Preparation,DocumentCategory,Document,DocumentVersion,DocumentParagraph):self.conn.execute(CreateTable(model.__table__))
+        self.conn.exec_driver_sql((Path(__file__).parents[1]/'alembic/sql/0010_company_information.up.sql').read_text(encoding='utf-8'))
+        self.factory=lambda:Session(bind=self.conn,join_transaction_mode='create_savepoint',expire_on_commit=False)
+        self.pid=uuid4()
+        self.owner,self.other,self.prep,self.did,self.vid=[uuid4() for _ in range(5)];self.notice='TEST_'+uuid4().hex
         with self.factory() as db:
-            db.add_all(
-                [
-                    User(id=self.owner, username="owner", password_hash="test"),
-                    User(id=self.other, username="other", password_hash="test"),
-                ]
-            )
-            db.flush()
-            root = Folder(id=uuid4(), owner_id=self.owner, name="root")
-            db.add(root)
-            db.flush()
-            folder = Folder(
-                id=uuid4(), owner_id=self.owner, parent_id=root.id, name="prep"
-            )
-            db.add(folder)
-            db.flush()
-            db.add(Announcement(id=self.notice, title="Notice"))
-            db.flush()
-            db.add(
-                Preparation(
-                    id=self.prep,
-                    owner_id=self.owner,
-                    announcement_id=self.notice,
-                    folder_id=folder.id,
-                )
-            )
-            db.flush()
-            db.add(
-                Document(
-                    id=self.did,
-                    owner_id=self.owner,
-                    preparation_id=self.prep,
-                    folder_id=folder.id,
-                    source_type="user_upload",
-                    name="source",
-                    relative_path="source.pdf",
-                )
-            )
-            db.flush()
-            db.add(
-                DocumentVersion(
-                    id=self.vid,
-                    document_id=self.did,
-                    version_number=1,
-                    sha256="a" * 64,
-                    storage_key="source.pdf",
-                    mime_type="application/pdf",
-                    byte_size=12,
-                    is_current=True,
-                    extraction_status="completed",
-                )
-            )
-            db.flush()
-            original = "Company plans a pilot; this is not completed performance."
-            db.add(
-                DocumentParagraph(
-                    id=self.pid,
-                    version_id=self.vid,
-                    paragraph_index=0,
-                    page_number=1,
-                    content=original,
-                    embedding_text=original,
-                    input_hash=hashlib.sha256(original.encode()).hexdigest(),
-                    chunking_signature="a" * 64,
-                )
-            )
-            db.commit()
-        self.state = {
-            "company": [
-                dict(
-                    document_id=str(self.did),
-                    version_id=str(self.vid),
-                    sha256="a" * 64,
-                    name="source",
-                    ready=True,
-                )
-            ],
-            "notice": [
-                dict(
-                    document_id=str(uuid4()),
-                    version_id=str(uuid4()),
-                    sha256="b" * 64,
-                    name="notice",
-                    ready=True,
-                )
-            ],
-            "recipe": "fixture",
-        }
-
-        def snapshot(db, prep, **kwargs):
-            value = copy.deepcopy(self.state)
-            return (
-                value,
-                hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest(),
-            )
-
-        self.stub = patch.object(svc, "snapshot", side_effect=snapshot)
-        self.stub.start()
-        self.app = FastAPI()
-        self.app.include_router(router)
-
+            db.add_all([User(id=self.owner,username='owner',password_hash='test'),User(id=self.other,username='other',password_hash='test')]);db.flush()
+            root=Folder(id=uuid4(),owner_id=self.owner,name='root');db.add(root);db.flush()
+            folder=Folder(id=uuid4(),owner_id=self.owner,parent_id=root.id,name='prep');db.add(folder);db.flush()
+            db.add(Announcement(id=self.notice,title='Notice'));db.flush()
+            db.add(Preparation(id=self.prep,owner_id=self.owner,announcement_id=self.notice,folder_id=folder.id));db.flush()
+            db.add(Document(id=self.did,owner_id=self.owner,preparation_id=self.prep,folder_id=folder.id,source_type='user_upload',name='source',relative_path='source.pdf'));db.flush()
+            db.add(DocumentVersion(id=self.vid,document_id=self.did,version_number=1,sha256='a'*64,storage_key='source.pdf',mime_type='application/pdf',byte_size=12,is_current=True,extraction_status='completed'));db.flush()
+            original='Company plans a pilot; this is not completed performance.'
+            db.add(DocumentParagraph(id=self.pid,version_id=self.vid,paragraph_index=0,page_number=1,content=original,embedding_text=original,input_hash=hashlib.sha256(original.encode()).hexdigest(),chunking_signature='a'*64));db.commit()
+        self.state={'company':[dict(document_id=str(self.did),version_id=str(self.vid),sha256='a'*64,name='source',ready=True)],
+                    'notice':[dict(document_id=str(uuid4()),version_id=str(uuid4()),sha256='b'*64,name='notice',ready=True)],'recipe':'fixture'}
+        def snapshot(db,prep,**kwargs):
+            value=copy.deepcopy(self.state);return value,hashlib.sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
+        self.stub=patch.object(svc,'snapshot',side_effect=snapshot);self.stub.start()
+        self.app=FastAPI();self.app.include_router(router)
         def dependency():
-            with self.factory() as db:
-                yield db
-
-        self.active = self.owner
-        self.app.dependency_overrides[get_db] = dependency
-        self.app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
-            id=self.active
-        )
-        self.client = TestClient(self.app)
-        self.url = f"/api/preparations/{self.notice}/company-information"
+            with self.factory() as db:yield db
+        self.active=self.owner
+        self.app.dependency_overrides[get_db]=dependency
+        self.app.dependency_overrides[get_current_user]=lambda:SimpleNamespace(id=self.active)
+        self.client=TestClient(self.app);self.url=f'/api/preparations/{self.notice}/company-information'
 
     def tearDown(self):
-        self.client.close()
-        self.stub.stop()
-        self.tx.rollback()
-        self.conn.close()
+        self.client.close();self.stub.stop();self.tx.rollback();self.conn.close()
 
-    def payload(self, ready=True):
-        body = "Company plans a pilot; this is not completed performance."
-        unit = dict(
-            owner_id=str(self.owner),
-            body=body,
-            context=body,
-            embedding_text=body,
-            input_hash=hashlib.sha256(body.encode()).hexdigest(),
-            embedding_model="fixture",
-            dimensions=2,
-            embedding=[1.0, 0.0],
-            source_ids=["s"],
-            requirement_links=[{"topic": "plan"}],
-        )
-        evidence = {
-            "s": dict(
-                owner_id=str(self.owner),
-                version_id=str(self.vid),
-                document_id=str(self.did),
-                paragraph_id=str(self.pid),
-                text=body,
-                context=body,
-            )
-        }
-        record = dict(
-            status="supported" if ready else "validation_incomplete",
-            requirement={"title": "Plan"},
-            scan_complete=False,
-            parts=[],
-        )
-        return {
-            "units": [unit],
-            "selection_validation": {
-                "requirements": [record],
-                "extraction_incomplete": False,
-            },
-        }, evidence
+    def payload(self,ready=True):
+        body='Company plans a pilot; this is not completed performance.'
+        unit=dict(owner_id=str(self.owner),body=body,context=body,embedding_text=body,input_hash=hashlib.sha256(body.encode()).hexdigest(),embedding_model='fixture',dimensions=2,embedding=[1.,0.],source_ids=['s'],requirement_links=[{'topic':'plan'}])
+        evidence={'s':dict(owner_id=str(self.owner),version_id=str(self.vid),document_id=str(self.did),paragraph_id=str(self.pid),text=body,context=body)}
+        record=dict(status='supported' if ready else 'validation_incomplete',requirement={'title':'Plan'},scan_complete=False,parts=[])
+        return {'units':[unit],'selection_validation':{'requirements':[record],'extraction_incomplete':False}},evidence
 
     def claimed(self):
-        self.assertEqual(self.client.post(self.url).status_code, 202)
-        with self.factory() as db:
-            task = svc.claim(db)
-            db.commit()
-            return task
+        self.assertEqual(self.client.post(self.url).status_code,202)
+        with self.factory() as db:task=svc.claim(db);db.commit();return task
 
     def ready(self):
-        job, token = self.claimed()
-        payload, evidence = self.payload()
-        with self.factory() as db:
-            self.assertTrue(svc.publish(db, job, token, payload, evidence))
-            db.commit()
+        job,token=self.claimed();payload,evidence=self.payload()
+        with self.factory() as db:self.assertTrue(svc.publish(db,job,token,payload,evidence));db.commit()
         return job
 
     def test_enqueue_is_idempotent_while_active(self):
-        first = self.client.post(self.url)
-        second = self.client.post(self.url)
-        self.assertEqual(first.status_code, 202)
-        self.assertEqual(first.json()["id"], second.json()["id"])
-        self.assertFalse(first.json()["readyForDraft"])
-        with self.factory() as db:
-            self.assertEqual(db.scalar(select(func.count()).select_from(A)), 1)
+        first=self.client.post(self.url);second=self.client.post(self.url)
+        self.assertEqual(first.status_code,202);self.assertEqual(first.json()['id'],second.json()['id'])
+        self.assertFalse(first.json()['readyForDraft'])
+        with self.factory() as db:self.assertEqual(db.scalar(select(func.count()).select_from(A)),1)
 
     def test_vector_persist_and_search_with_provenance(self):
         job=self.ready();self.assertTrue(self.client.get(self.url).json()['readyForDraft'])
@@ -258,48 +88,30 @@ class APITests(unittest.TestCase):
         self.assertEqual(self.client.post(self.url+'/search',json={'embedding':[1.,0.],'model':'wrong'}).status_code,422)
 
     def test_cross_owner_access_is_denied(self):
-        self.ready()
-        self.active = self.other
-        self.assertEqual(self.client.get(self.url).status_code, 404)
-        self.assertEqual(self.client.post(self.url).status_code, 404)
-        self.assertEqual(
-            self.client.post(
-                self.url + "/search", json={"embedding": [1.0, 0.0], "model": "fixture"}
-            ).status_code,
-            404,
-        )
+        self.ready();self.active=self.other
+        self.assertEqual(self.client.get(self.url).status_code,404)
+        self.assertEqual(self.client.post(self.url).status_code,404)
+        self.assertEqual(self.client.post(self.url+'/search',json={'embedding':[1.,0.],'model':'fixture'}).status_code,404)
 
     def test_processing_blocks_request(self):
-        self.state["company"][0]["ready"] = False
-        self.assertEqual(self.client.post(self.url).status_code, 409)
-        with self.factory() as db:
-            self.assertEqual(db.scalar(select(func.count()).select_from(A)), 0)
+        self.state['company'][0]['ready']=False
+        self.assertEqual(self.client.post(self.url).status_code,409)
+        with self.factory() as db:self.assertEqual(db.scalar(select(func.count()).select_from(A)),0)
 
     def test_stale_data_blocks_search_but_retains_previous_version(self):
-        old = self.ready()
-        self.state["company"][0]["sha256"] = "c" * 64
-        state = self.client.get(self.url).json()
-        self.assertTrue(state["stale"])
-        self.assertFalse(state["readyForDraft"])
-        self.assertEqual(
-            self.client.post(
-                self.url + "/search", json={"embedding": [1.0, 0.0], "model": "fixture"}
-            ).status_code,
-            409,
-        )
-        self.assertEqual(self.client.post(self.url).json()["version"], 2)
-        with self.factory() as db:
-            self.assertEqual(db.get(A, old).status, "ready")
+        old=self.ready();self.state['company'][0]['sha256']='c'*64
+        state=self.client.get(self.url).json();self.assertTrue(state['stale']);self.assertFalse(state['readyForDraft'])
+        self.assertEqual(self.client.post(self.url+'/search',json={'embedding':[1.,0.],'model':'fixture'}).status_code,409)
+        self.assertEqual(self.client.post(self.url).json()['version'],2)
+        with self.factory() as db:self.assertEqual(db.get(A,old).status,'ready')
 
     def test_snapshot_changed_during_build_cannot_publish(self):
-        job, token = self.claimed()
-        self.state["company"][0]["sha256"] = "d" * 64
-        payload, evidence = self.payload()
+        job,token=self.claimed();self.state['company'][0]['sha256']='d'*64
+        payload,evidence=self.payload()
         with self.factory() as db:
-            self.assertFalse(svc.publish(db, job, token, payload, evidence))
-            db.commit()
-            self.assertEqual(db.get(A, job).status, "superseded")
-            self.assertEqual(db.scalar(select(func.count()).select_from(Unit)), 0)
+            self.assertFalse(svc.publish(db,job,token,payload,evidence));db.commit()
+            self.assertEqual(db.get(A,job).status,'superseded')
+            self.assertEqual(db.scalar(select(func.count()).select_from(Unit)),0)
 
     def test_unvalidated_A_never_enables_draft(self):
         job,token=self.claimed();payload,evidence=self.payload(False)
@@ -319,226 +131,129 @@ class APITests(unittest.TestCase):
         self.assertEqual(state['progress']['percent'],20)
 
     def test_confirmed_missing_information_can_be_ready_with_explicit_gaps(self):
-        job, token = self.claimed()
-        payload, evidence = self.payload()
-        record = payload["selection_validation"]["requirements"][0]
-        record.update(
-            status="partial",
-            scan_complete=True,
-            parts=[{"part": "unavailable supporting document", "status": "not_found"}],
-        )
-        with self.factory() as db:
-            svc.publish(db, job, token, payload, evidence)
-            db.commit()
-        state = self.client.get(self.url).json()
-        self.assertTrue(state["readyForDraft"])
-        self.assertEqual(len(state["missingInformation"]), 1)
+        job,token=self.claimed();payload,evidence=self.payload()
+        record=payload['selection_validation']['requirements'][0]
+        record.update(status='partial',scan_complete=True,parts=[{'part':'unavailable supporting document','status':'not_found'}])
+        with self.factory() as db:svc.publish(db,job,token,payload,evidence);db.commit()
+        state=self.client.get(self.url).json()
+        self.assertTrue(state['readyForDraft'])
+        self.assertEqual(len(state['missingInformation']),1)
 
     def test_click_after_input_change_supersedes_the_running_snapshot(self):
-        old, token = self.claimed()
-        self.state["company"][0]["sha256"] = "e" * 64
-        new = self.client.post(self.url).json()
-        self.assertEqual(new["version"], 2)
-        payload, evidence = self.payload()
+        old,token=self.claimed();self.state['company'][0]['sha256']='e'*64
+        new=self.client.post(self.url).json()
+        self.assertEqual(new['version'],2)
+        payload,evidence=self.payload()
         with self.factory() as db:
-            self.assertFalse(svc.publish(db, old, token, payload, evidence))
-            self.assertEqual(db.get(A, old).status, "superseded")
+            self.assertFalse(svc.publish(db,old,token,payload,evidence))
+            self.assertEqual(db.get(A,old).status,'superseded')
 
     def test_failure_and_retry(self):
         self.client.post(self.url)
-
-        def fail(*args):
-            raise RuntimeError("fixture")
-
-        self.assertTrue(work_once(self.factory, fail))
-        self.assertEqual(self.client.get(self.url).json()["status"], "failed")
-        self.assertEqual(self.client.post(self.url).json()["version"], 2)
+        def fail(*args):raise RuntimeError('fixture')
+        self.assertTrue(work_once(self.factory,fail))
+        self.assertEqual(self.client.get(self.url).json()['status'],'failed')
+        self.assertEqual(self.client.post(self.url).json()['version'],2)
 
     def test_expired_lease_cannot_be_published_by_old_worker(self):
-        job, old = self.claimed()
+        job,old=self.claimed()
         with self.factory() as db:
-            db.get(A, job).lease_expires_at = svc.now() - timedelta(seconds=1)
-            db.commit()
-            job2, new = svc.claim(db)
-            db.commit()
-            self.assertEqual(job, job2)
-            self.assertNotEqual(old, new)
-            payload, evidence = self.payload()
-            self.assertFalse(svc.publish(db, job, old, payload, evidence))
+            db.get(A,job).lease_expires_at=svc.now()-timedelta(seconds=1);db.commit()
+            job2,new=svc.claim(db);db.commit();self.assertEqual(job,job2);self.assertNotEqual(old,new)
+            payload,evidence=self.payload();self.assertFalse(svc.publish(db,job,old,payload,evidence))
 
     def test_foreign_rewritten_or_hash_mismatched_data_is_rejected(self):
-        job, token = self.claimed()
-        for kind in ["owner", "rewrite", "hash", "input"]:
-            payload, evidence = self.payload()
-            if kind == "owner":
-                evidence["s"]["owner_id"] = str(self.other)
-            if kind == "rewrite":
-                payload["units"][0]["body"] = "Invented eligibility"
-            if kind == "hash":
-                payload["units"][0]["input_hash"] = "0" * 64
-            if kind == "input":
-                payload["units"][0]["embedding_text"] = "Unrelated text"
-                payload["units"][0]["input_hash"] = hashlib.sha256(
-                    b"Unrelated text"
-                ).hexdigest()
+        job,token=self.claimed()
+        for kind in ['owner','rewrite','hash','input']:
+            payload,evidence=self.payload()
+            if kind=='owner':evidence['s']['owner_id']=str(self.other)
+            if kind=='rewrite':payload['units'][0]['body']='Invented eligibility'
+            if kind=='hash':payload['units'][0]['input_hash']='0'*64
+            if kind=='input':
+                payload['units'][0]['embedding_text']='Unrelated text'
+                payload['units'][0]['input_hash']=hashlib.sha256(b'Unrelated text').hexdigest()
             with self.factory() as db:
-                with self.assertRaises(ValueError):
-                    svc.publish(db, job, token, payload, evidence)
+                with self.assertRaises(ValueError):svc.publish(db,job,token,payload,evidence)
                 db.rollback()
 
     def test_process_adapter_to_ready(self):
-        self.client.post(self.url)
-        payload, evidence = self.payload()
-        report = {
-            "document_id": self.did,
-            "announcement_id": self.notice,
-            "document_matches": [],
-            "paragraph_matches": [],
-        }
-
-        def build(reports, corpus, args, **kwargs):
-            args.output.mkdir(parents=True, exist_ok=True)
-            (args.output / "company_information.json").write_text(
-                json.dumps(payload), encoding="utf-8"
-            )
-            (args.output / "evidence.json").write_text(
-                json.dumps({"sources": evidence}), encoding="utf-8"
-            )
-
-        with tempfile.TemporaryDirectory() as folder, patch(
-            "app.services.notice_store.storage_root", return_value=Path(folder)
-        ), patch(
-            "app.services.company_information.retrieval.hierarchical_compare",
-            return_value=report,
-        ), patch(
-            "app.services.company_information.builder.load_corpus", return_value=[]
-        ), patch(
-            "app.services.company_information.builder.load_notice_corpus",
-            return_value=[],
-        ):
-
-            def process(identifier, token, factory):
-                svc.process_job(identifier, token, factory, builder=build)
-
-            self.assertTrue(work_once(self.factory, process))
-        self.assertTrue(self.client.get(self.url).json()["readyForDraft"])
+        self.client.post(self.url);payload,evidence=self.payload()
+        report={'document_id':self.did,'announcement_id':self.notice,'document_matches':[],'paragraph_matches':[]}
+        def build(reports,corpus,args,**kwargs):
+            args.output.mkdir(parents=True,exist_ok=True)
+            (args.output/'company_information.json').write_text(json.dumps(payload),encoding='utf-8')
+            (args.output/'evidence.json').write_text(json.dumps({'sources':evidence}),encoding='utf-8')
+        with tempfile.TemporaryDirectory() as folder,patch('app.services.notice_store.storage_root',return_value=Path(folder)),patch('app.services.company_information.retrieval.hierarchical_compare',return_value=report),patch('app.services.company_information.builder.load_corpus',return_value=[]),patch('app.services.company_information.builder.load_notice_corpus',return_value=[]):
+            def process(identifier,token,factory):svc.process_job(identifier,token,factory,builder=build)
+            self.assertTrue(work_once(self.factory,process))
+        self.assertTrue(self.client.get(self.url).json()['readyForDraft'])
 
     def test_shared_source_pipeline_runs_through_worker_to_real_vector_storage(self):
         self.client.post(self.url)
-        payload, _ = self.payload()
-        body = payload["units"][0]["body"]
-        notice = dict(
-            id="n1",
-            version_id=self.state["notice"][0]["version_id"],
-            announcement_id=self.notice,
-            document="Notice",
-            page=1,
-            text="Provide the company pilot plan.",
-        )
-        paragraph = dict(
-            owner_id=str(self.owner),
-            company_paragraph_id=str(self.pid),
-            company_name="source",
-            company_page=1,
-            company_content=body,
-            company_input=body,
-            notice_content=notice["text"],
-            notice_paragraph_id="n1",
-            notice_version_id=notice["version_id"],
-            notice_name="Notice",
-            notice_page=1,
-        )
-        report = dict(
-            document_id=self.did,
-            announcement_id=self.notice,
-            document_matches=[],
-            paragraph_matches=[],
-        )
-        corpus = [
-            dict(
-                document_id=str(self.did),
-                owner_id=str(self.owner),
-                name="source",
-                paragraph_id=str(self.pid),
-                version_id=str(self.vid),
-                page_number=1,
-                paragraph_index=0,
-                content=body,
-                embedding_text=body,
-                model_name="fixture",
-                dimensions=2,
-                vector=[1.0, 0.0],
-            )
-        ]
-
-        def generate(stage, request, schema, args):
-            if stage == "outline":
-                return {
-                    "sections": [
-                        dict(
-                            title="Pilot plan",
-                            query="Company pilot plan",
-                            notice_ids=["n1"],
-                            requirement_quote=notice["text"],
-                        )
-                    ]
-                }
-            if stage == "rerank":
-                return {
-                    "judgments": [
-                        dict(
-                            source_id=str(self.pid),
-                            relevance="direct",
-                            reason="Pilot plan evidence",
-                        )
-                    ]
-                }
-            if stage == "requirement_check":
-                return dict(
-                    valid=True,
-                    question="What is the company pilot plan?",
-                    reason="Company information required",
-                    required_parts=["P1"],
-                )
-            if stage == "coverage_check":
-                return {
-                    "answers": [
-                        dict(
-                            part=notice["text"],
-                            status="supported",
-                            source_id=str(self.pid),
-                            quote=body,
-                            reason="Original plan",
-                        )
-                    ]
-                }
-            self.fail("Unexpected generation stage " + stage)
-
-        with tempfile.TemporaryDirectory() as folder, patch(
-            "app.services.notice_store.storage_root", return_value=Path(folder)
-        ), patch(
-            "app.services.company_information.retrieval.hierarchical_compare",
-            return_value=report,
-        ), patch(
-            "app.services.company_information.builder.load_corpus", return_value=corpus
-        ), patch(
-            "app.services.company_information.builder.load_notice_corpus",
-            return_value=[notice],
-        ), patch(
-            "app.services.company_information.builder.model_request",
-            side_effect=generate,
-        ), patch(
-            "app.services.summary_embedding.embed_summary",
-            return_value={"model": "fixture", "dimensions": 2, "embedding": [1.0, 0.0]},
-        ):
+        payload,_=self.payload();body=payload['units'][0]['body']
+        notice=dict(id='n1',version_id=self.state['notice'][0]['version_id'],announcement_id=self.notice,
+                    document='Notice',page=1,text='Provide the company pilot plan.')
+        paragraph=dict(owner_id=str(self.owner),company_paragraph_id=str(self.pid),company_name='source',company_page=1,
+                       company_content=body,company_input=body,notice_content=notice['text'],notice_paragraph_id='n1',
+                       notice_version_id=notice['version_id'],notice_name='Notice',notice_page=1)
+        report=dict(document_id=self.did,announcement_id=self.notice,document_matches=[],paragraph_matches=[])
+        corpus=[dict(document_id=str(self.did),owner_id=str(self.owner),name='source',paragraph_id=str(self.pid),version_id=str(self.vid),
+                     page_number=1,paragraph_index=0,content=body,embedding_text=body,model_name='fixture',dimensions=2,vector=[1.,0.])]
+        stages=[]
+        def generate(stage,request,schema,args):
+            stages.append(stage)
+            if stage=='outline':return {'sections':[dict(category='company_information',title='Pilot plan',query='Company pilot plan',notice_ids=['n1'],requirement_quote=request['quote_options'][0]['id'])]}
+            if stage=='rerank':return {'judgments':[dict(source_id=str(self.pid),relevance='direct',reason='Pilot plan evidence')]}
+            if stage=='requirement_check':return dict(answer_kind='company_fact',valid=True,question='What is the company pilot plan?',reason='Company information required',required_parts=['P1'])
+            if stage=='coverage_check':return {'answers':[dict(part=notice['text'],status='supported',source_id=str(self.pid),quote=request['quote_options'][0]['id'],reason='Original plan')]}
+            if stage=='evidence_check':return dict(answers_question=True,all_parts_supported=True,context_preserved=True,reason='Confirmed plan')
+            self.fail('Unexpected generation stage '+stage)
+        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'COMPANY_INFORMATION_VALIDATION_CALLS':'1'}),patch('app.services.notice_store.storage_root',return_value=Path(folder)), \
+             patch('app.services.company_information.retrieval.hierarchical_compare',return_value=report), \
+             patch('app.services.company_information.builder.load_corpus',return_value=corpus), \
+             patch('app.services.company_information.builder.load_notice_corpus',return_value=[notice]), \
+             patch('app.services.company_information.builder.model_request',side_effect=generate), \
+             patch('app.services.summary_embedding.embed_summary',return_value={'model':'fixture','dimensions':2,'embedding':[1.,0.]}):
+            for _ in range(2):
+                self.assertTrue(work_once(self.factory))
+                self.assertEqual(self.client.get(self.url).json()['status'],'queued')
             self.assertTrue(work_once(self.factory))
-        state = self.client.get(self.url).json()
-        self.assertTrue(state["readyForDraft"], state)
-        result = self.client.post(
-            self.url + "/search", json={"embedding": [1.0, 0.0], "model": "fixture"}
-        )
-        self.assertEqual(result.json()["items"][0]["content"], body)
+        self.assertEqual(stages.count('requirement_check'),1)
+        self.assertEqual(stages.count('coverage_check'),1)
+        self.assertEqual(stages.count('evidence_check'),1)
+        state=self.client.get(self.url).json()
+        self.assertTrue(state['readyForDraft'],state)
+        result=self.client.post(self.url+'/search',json={'embedding':[1.,0.],'model':'fixture'})
+        self.assertEqual(result.json()['items'][0]['content'],body)
 
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_budget_exhaustion_requeues_same_job_then_publishes_without_new_click(self):
+        from app.services.company_information.validation import ValidationPending
+        self.client.post(self.url);calls=[]
+        def processor(identifier,token,factory):
+            calls.append(identifier)
+            if len(calls)==1:
+                error=ValidationPending('next slice');error.checkpoint_entries=2;raise error
+            payload,evidence=self.payload()
+            with factory() as db:svc.publish(db,identifier,token,payload,evidence);db.commit()
+        self.assertTrue(work_once(self.factory,processor))
+        state=self.client.get(self.url).json()
+        self.assertEqual(state['status'],'queued');self.assertIsNone(state['error'])
+        self.assertFalse(state['readyForDraft'])
+        self.assertTrue(work_once(self.factory,processor))
+        self.assertEqual(calls[0],calls[1])
+        self.assertTrue(self.client.get(self.url).json()['readyForDraft'])
+
+    def test_no_progress_does_not_loop_forever(self):
+        from app.services.company_information.validation import ValidationPending
+        self.client.post(self.url)
+        def processor(*args):
+            error=ValidationPending('no progress');error.checkpoint_entries=0;raise error
+        for _ in range(3):self.assertTrue(work_once(self.factory,processor))
+        state=self.client.get(self.url).json()
+        self.assertEqual(state['status'],'needs_review')
+        self.assertIn('세 차례',state['error']);self.assertFalse(state['readyForDraft'])
+        self.assertFalse(work_once(self.factory,processor))
+
+
+if __name__=='__main__':unittest.main()
