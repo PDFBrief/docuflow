@@ -3,7 +3,7 @@
 Planned graph:
   authorize_and_inventory
     -> choose_form | ask_for_form | wait_for_form | fail
-  choose_form -> company_summary
+  choose_form -> load_selected_form -> company_summary
     -> announcement_sources | extract_form_fields
   announcement_sources -> extract_form_fields -> retrieve_applicant_evidence
     -> generate_grounded_sections -> persist_complete | persist_partial
@@ -52,6 +52,16 @@ class FormCandidate(TypedDict):
     embedding: Readiness
 
 
+class FormBlock(TypedDict):
+    block_id: UUID
+    block_index: int
+    block_type: str
+    page_number: int | None
+    content: str
+    table_data: object | None
+    source_locator: dict
+
+
 class DraftSectionState(TypedDict, total=False):
     field_key: str
     field_label: str
@@ -75,6 +85,9 @@ class DraftWorkflowState(TypedDict, total=False):
     announcement_documents: list[FormCandidate]
     selected_form: FormCandidate
     form_document_id: UUID | None
+    form_load_status: Literal["selection_required", "pending", "failed", "ready"]
+    form_load_message: str
+    form_blocks: list[FormBlock]
 
     # Company-information document A; the content units are loaded in a later node.
     company_summary_status: Literal[
@@ -97,6 +110,34 @@ class DraftWorkflowState(TypedDict, total=False):
     result: ToolResult
 
 
+def _require_current_scope(db, context: AgentContext):
+    """Check the conversation and preparation using server-owned identifiers."""
+    from app.models import AgentConversation, Preparation
+
+    conversation = db.scalar(
+        select(AgentConversation.id).where(
+            AgentConversation.id == context.conversation_id,
+            AgentConversation.owner_id == context.user_id,
+            AgentConversation.announcement_id == context.announcement_id,
+        )
+    )
+    if conversation is None:
+        raise ToolFailure(
+            "permission_denied", "현재 대화의 사용자 또는 공고 범위를 확인할 수 없습니다."
+        )
+
+    preparation = db.scalar(
+        select(Preparation).where(
+            Preparation.owner_id == context.user_id,
+            Preparation.announcement_id == context.announcement_id,
+            Preparation.status != "archived",
+        )
+    )
+    if preparation is None:
+        raise ToolFailure("not_found", "현재 공고의 준비 공간을 찾을 수 없습니다.")
+    return preparation
+
+
 def authorize_and_inventory_node(state: DraftWorkflowState) -> dict:
     """Load scoped document candidates and current company-summary status.
 
@@ -105,11 +146,9 @@ def authorize_and_inventory_node(state: DraftWorkflowState) -> dict:
     """
     from app.database import get_session_factory
     from app.models import (
-        AgentConversation,
         Document,
         DocumentCategory,
         DocumentVersion,
-        Preparation,
     )
     from app.services.company_information_service import status_view
     from app.services.document_readiness import completed_embedding_version_ids
@@ -117,29 +156,8 @@ def authorize_and_inventory_node(state: DraftWorkflowState) -> dict:
     # 사용자와 공고 범위는 모델 입력이 아니라 서버가 전달한 context를 씁니다.
     context = state["context"]
     with get_session_factory()() as db:
-        # 현재 대화가 이 사용자·공고에 속하는지 먼저 확인합니다.
-        conversation = db.scalar(
-            select(AgentConversation.id).where(
-                AgentConversation.id == context.conversation_id,
-                AgentConversation.owner_id == context.user_id,
-                AgentConversation.announcement_id == context.announcement_id,
-            )
-        )
-        if conversation is None:
-            raise ToolFailure(
-                "permission_denied", "현재 대화의 사용자 또는 공고 범위를 확인할 수 없습니다."
-            )
-
-        # 보관(archived) 처리되지 않은 해당 공고의 준비 건을 찾습니다.
-        preparation = db.scalar(
-            select(Preparation).where(
-                Preparation.owner_id == context.user_id,
-                Preparation.announcement_id == context.announcement_id,
-                Preparation.status != "archived",
-            )
-        )
-        if preparation is None:
-            raise ToolFailure("not_found", "현재 공고의 준비 공간을 찾을 수 없습니다.")
+        # 대화와 준비 건이 현재 사용자·공고 범위에 있는지 확인합니다.
+        preparation = _require_current_scope(db, context)
         preparation_id = preparation.id
 
         # 사용자 문서는 이 준비 건에 한정하고, 공고 문서는 현재 공고에 한정합니다.
@@ -240,10 +258,137 @@ def authorize_and_inventory_node(state: DraftWorkflowState) -> dict:
     }
 
 
+def load_selected_form_node(state: DraftWorkflowState) -> dict:
+    """Re-authorize the selected current form version and load ordered blocks."""
+    from app.database import get_session_factory
+    from app.models import Document, DocumentBlock, DocumentCategory, DocumentVersion
+    from app.services.document_readiness import completed_embedding_version_ids
+
+    # 다음 호출에서 전달된 ID도 반드시 DB에서 다시 범위를 검증합니다.
+    document_id = state.get("form_document_id")
+    if document_id is None:
+        return {
+            "form_load_status": "selection_required",
+            "form_load_message": "사용할 신청서를 먼저 선택해 주세요.",
+            "form_blocks": [],
+        }
+
+    context = state["context"]
+    with get_session_factory()() as db:
+        preparation = _require_current_scope(db, context)
+        # 사용자 업로드는 현재 준비 건에서, 공고 파일은 현재 공고에서만 찾습니다.
+        row = db.execute(
+            select(Document, DocumentVersion, DocumentCategory.name)
+            .outerjoin(
+                DocumentVersion,
+                (DocumentVersion.document_id == Document.id)
+                & DocumentVersion.is_current.is_(True),
+            )
+            .outerjoin(DocumentCategory, DocumentCategory.id == Document.category_id)
+            .where(
+                Document.id == document_id,
+                Document.deleted_at.is_(None),
+                or_(
+                    (Document.source_type == "user_upload")
+                    & (Document.owner_id == context.user_id)
+                    & (Document.preparation_id == preparation.id),
+                    (Document.source_type == "announcement")
+                    & (Document.announcement_id == context.announcement_id),
+                ),
+            )
+        ).first()
+        if row is None:
+            raise ToolFailure(
+                "permission_denied",
+                "선택한 문서를 현재 공고 준비 공간에서 사용할 수 없습니다.",
+            )
+
+        document, version, category = row
+        if document.name.lower().endswith(".zip"):
+            return {
+                "form_load_status": "failed",
+                "form_load_message": "압축 파일 안의 문서를 선택해 주세요.",
+                "form_blocks": [],
+            }
+        if version is None:
+            failed = document.download_status == "failed"
+            return {
+                "form_load_status": "failed" if failed else "pending",
+                "form_load_message": (
+                    "신청서 파일을 내려받지 못했습니다. 다른 파일을 선택해 주세요."
+                    if failed
+                    else "신청서 파일을 준비하고 있습니다. 잠시 후 다시 시도해 주세요."
+                ),
+                "form_blocks": [],
+            }
+        if version.extraction_status == "failed":
+            return {
+                "form_load_status": "failed",
+                "form_load_message": "신청서에서 글자를 읽지 못했습니다. 다른 파일을 선택해 주세요.",
+                "form_blocks": [],
+            }
+        if version.extraction_status != "completed":
+            return {
+                "form_load_status": "pending",
+                "form_load_message": "신청서의 텍스트를 추출하고 있습니다. 잠시 후 다시 시도해 주세요.",
+                "form_blocks": [],
+            }
+
+        # DB의 준비도 판정으로 현재 버전의 임베딩 완료 여부를 다시 확인합니다.
+        if version.id not in completed_embedding_version_ids(db):
+            return {
+                "form_load_status": "pending",
+                "form_load_message": "신청서 검색용 임베딩을 준비하고 있습니다. 잠시 후 다시 시도해 주세요.",
+                "form_blocks": [],
+            }
+
+        blocks = db.scalars(
+            select(DocumentBlock)
+            .where(DocumentBlock.version_id == version.id)
+            .order_by(DocumentBlock.block_index)
+        ).all()
+        if not blocks:
+            return {
+                "form_load_status": "failed",
+                "form_load_message": "신청서에서 읽을 수 있는 항목을 찾지 못했습니다.",
+                "form_blocks": [],
+            }
+
+        # 이후 항목 추출 노드가 출처 위치를 보존하도록 원문 블록 순서와 ID를 전달합니다.
+        selected_form: FormCandidate = {
+            "document_id": document.id,
+            "version_id": version.id,
+            "source_type": document.source_type,
+            "name": document.name,
+            "category": category,
+            "extraction": "ready",
+            "embedding": "ready",
+        }
+        form_blocks: list[FormBlock] = [
+            {
+                "block_id": block.id,
+                "block_index": block.block_index,
+                "block_type": block.block_type,
+                "page_number": block.page_number,
+                "content": block.content,
+                "table_data": block.table_data,
+                "source_locator": block.source_locator or {},
+            }
+            for block in blocks
+        ]
+
+    return {
+        "selected_form": selected_form,
+        "form_load_status": "ready",
+        "form_load_message": "",
+        "form_blocks": form_blocks,
+    }
+
+
 def route_after_form_inventory(
     state: DraftWorkflowState,
 ) -> Literal[
-    "ask_for_form", "ask_for_form_selection", "wait_for_form", "load_company_summary"
+    "ask_for_form", "ask_for_form_selection", "wait_for_form", "load_selected_form"
 ]:
     """Select one in-scope, processed form or stop for a user decision."""
     candidates = state.get("form_candidates", [])
@@ -271,7 +416,21 @@ def route_after_form_inventory(
         return "ask_for_form"
     if selected["extraction"] != "ready" or selected["embedding"] != "ready":
         return "wait_for_form"
-    return "load_company_summary"
+    return "load_selected_form"
+
+
+def route_after_form_load(
+    state: DraftWorkflowState,
+) -> Literal["ask_for_form_selection", "wait_for_form", "ask_for_form", "load_company_summary"]:
+    """Send ready text blocks onward; ask again or wait when unavailable."""
+    status = state.get("form_load_status")
+    if status == "ready":
+        return "load_company_summary"
+    if status == "pending":
+        return "wait_for_form"
+    if status == "failed":
+        return "ask_for_form"
+    return "ask_for_form_selection"
 
 
 def route_after_company_summary(
