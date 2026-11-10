@@ -61,4 +61,7 @@ __all__ = [
     "DraftRevision",
 ]
 
-from app.models.company_information import CompanyInformationDocument, CompanyInformationUnit
+from app.models.company_information import (
+    CompanyInformationDocument,
+    CompanyInformationUnit,
+)

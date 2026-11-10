@@ -1,38 +1,67 @@
 """Company information APIs for preparation UI and downstream draft agents."""
-from fastapi import APIRouter,Depends,Response
-from pydantic import BaseModel,Field,ConfigDict
+
+from fastapi import APIRouter, Depends, Response
+from pydantic import BaseModel, Field, ConfigDict
 from sqlalchemy.orm import Session
 from app.core.auth import validate_auth_origin
-from app.dependencies import get_current_user,get_db
+from app.dependencies import get_current_user, get_db
 from app.services import company_information_service as service
 
-router=APIRouter(prefix='/api/preparations',tags=['company-information'])
+router = APIRouter(prefix="/api/preparations", tags=["company-information"])
 
 
 def private(response):
-    response.headers['Cache-Control']='no-store';response.headers['Vary']='Cookie'
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Vary"] = "Cookie"
 
 
-@router.post('/{announcement_id}/company-information',status_code=202,dependencies=[Depends(validate_auth_origin)])
-def prepare(announcement_id:str,response:Response,user=Depends(get_current_user),db:Session=Depends(get_db)):
+@router.post(
+    "/{announcement_id}/company-information",
+    status_code=202,
+    dependencies=[Depends(validate_auth_origin)],
+)
+def prepare(
+    announcement_id: str,
+    response: Response,
+    user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     private(response)
-    service.enqueue(db,user.id,announcement_id);db.commit()
-    return service.status_view(db,user.id,announcement_id)
+    service.enqueue(db, user.id, announcement_id)
+    db.commit()
+    return service.status_view(db, user.id, announcement_id)
 
 
-@router.get('/{announcement_id}/company-information')
-def status(announcement_id:str,response:Response,user=Depends(get_current_user),db:Session=Depends(get_db)):
-    private(response);return service.status_view(db,user.id,announcement_id)
+@router.get("/{announcement_id}/company-information")
+def status(
+    announcement_id: str,
+    response: Response,
+    user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    private(response)
+    return service.status_view(db, user.id, announcement_id)
 
 
 class SearchRequest(BaseModel):
-    model_config=ConfigDict(allow_inf_nan=False)
-    embedding:list[float]=Field(min_length=1,max_length=16000)
-    model:str=Field(min_length=1,max_length=100)
-    limit:int=Field(default=5,ge=1,le=20)
+    model_config = ConfigDict(allow_inf_nan=False)
+    embedding: list[float] = Field(min_length=1, max_length=16000)
+    model: str = Field(min_length=1, max_length=100)
+    limit: int = Field(default=5, ge=1, le=20)
 
 
-@router.post('/{announcement_id}/company-information/search',dependencies=[Depends(validate_auth_origin)])
-def search(announcement_id:str,request:SearchRequest,response:Response,user=Depends(get_current_user),db:Session=Depends(get_db)):
+@router.post(
+    "/{announcement_id}/company-information/search",
+    dependencies=[Depends(validate_auth_origin)],
+)
+def search(
+    announcement_id: str,
+    request: SearchRequest,
+    response: Response,
+    user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     private(response)
-    return service.search_units(db,user.id,announcement_id,request.embedding,request.model,request.limit)
+    return service.search_units(
+        db, user.id, announcement_id, request.embedding, request.model, request.limit
+    )

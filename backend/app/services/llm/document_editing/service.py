@@ -1,0 +1,202 @@
+"""Scoped edits with optimistic concurrency and transactional revision history."""
+import hashlib
+import json
+from typing import Literal
+from uuid import uuid4
+
+import httpx
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select, update, func
+
+from app.database import get_session_factory
+from app.models.announcements import Preparation
+from app.models.drafts import Draft, DraftSection, DraftRevision
+from app.services.llm.contracts import AgentContext, ToolFailure, ToolResult
+from .prompts import REWRITE_SYSTEM_PROMPT
+from .schemas import EditDraftInput
+
+
+class RewriteResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["success", "needs_input"]
+    text: str = Field(max_length=8000)
+    reason: str = Field(max_length=1000)
+
+
+def rewrite_text(arguments, section):
+    # Import lazily: agent -> registry -> editing must not form an import cycle.
+    from app.services.llm.agent import get_agent_llm
+
+    llm = get_agent_llm()
+    offset = resolve_offset(section.content, arguments.target)
+    if offset is None:
+        raise ToolFailure("revision_conflict", "수정 대상 원문을 다시 확인해주세요.")
+    payload = json.dumps({
+        "original_text": arguments.target.original_text,
+        "instruction": arguments.instruction,
+        "section_context": section.content[max(0, offset - 400):offset + len(arguments.target.original_text) + 400],
+        "writing_rules": section.writing_rules,
+    }, ensure_ascii=False)
+    # TODO: UTF-8 바이트 수와 llm.context(토큰 수)는 서로 다른 단위다.
+    # 한글 원문·주변 문맥·지침의 바이트 수가 커지면 모델이 처리 가능한 요청도
+    # 여기서 잘못 거부할 수 있다. 또한 스키마와 응답 토큰 예산도 반영하지 않는다.
+    # 모델별 토크나이저로 전체 입력과 응답 예산을 계산하는 검사로 교체해야 한다.
+    if len((REWRITE_SYSTEM_PROMPT + payload).encode("utf-8")) > llm.context:
+        raise ToolFailure("invalid_arguments", "수정 범위가 모델 문맥보다 큽니다. 더 짧은 문구를 선택해주세요.")
+    try:
+        with httpx.Client(base_url=llm.base_url, timeout=llm.timeout, trust_env=False) as client:
+            response = client.post("/api/chat", json={
+                "model": llm.model,
+                "messages": [
+                    {"role": "system", "content": REWRITE_SYSTEM_PROMPT},
+                    {"role": "user", "content": payload},
+                ],
+                "format": RewriteResult.model_json_schema(),
+                "stream": False, "think": False, "keep_alive": 0,
+                "options": {"num_ctx": llm.context, "num_gpu": llm.gpu_layers,
+                            "num_predict": llm.max_output_tokens, "temperature": 0.2},
+            })
+            response.raise_for_status()
+            body = response.json()
+        if (not isinstance(body, dict) or body.get("error") or body.get("done") is not True
+                or body.get("done_reason") == "length"):
+            raise ValueError("Incomplete rewrite")
+        message = body.get("message")
+        if not isinstance(message, dict) or message.get("role") != "assistant" or message.get("tool_calls"):
+            raise ValueError("Invalid rewrite message")
+        result = RewriteResult.model_validate_json(message.get("content", ""))
+    except (httpx.HTTPError, ValueError, TypeError) as error:
+        raise ToolFailure("unavailable", "수정안을 완성하지 못했습니다. 다시 시도해주세요.", retryable=True) from error
+    if result.status == "needs_input":
+        return ToolResult(status="needs_input", missing_information=[result.reason or "수정에 필요한 정보를 알려주세요."])
+    if not result.text.strip():
+        raise ToolFailure("unavailable", "빈 수정안은 저장할 수 없습니다.", retryable=True)
+    return result.text
+
+
+def resolve_offset(content, target):
+    """Resolve exact text only; an explicit offset disambiguates repeated text."""
+    if target.start_offset is not None:
+        start = target.start_offset
+        if content[start:start + len(target.original_text)] == target.original_text:
+            return start
+        return None
+    start = content.find(target.original_text)
+    if start < 0 or content.find(target.original_text, start + 1) >= 0:
+        return None
+    return start
+
+
+def scoped_draft(db, context, draft_id):
+    draft = db.scalar(select(Draft).join(Preparation, Preparation.id == Draft.preparation_id).where(
+        Draft.id == draft_id, Draft.owner_id == context.user_id,
+        Preparation.owner_id == context.user_id,
+        Preparation.announcement_id == context.announcement_id,
+    ))
+    if draft is None:
+        raise ToolFailure("not_found", "현재 공고에서 수정 가능한 초안을 찾지 못했습니다.")
+    return draft
+
+
+def snapshot(draft, sections):
+    return {"draft_id": str(draft.id), "title": draft.title, "status": draft.status,
+            "revision": draft.revision, "sections": [
+                {"section_id": str(s.id), "field_key": s.field_key,
+                 "field_label": s.field_label, "position": s.position,
+                 "content": s.content, "status": s.status, "revision": s.revision,
+                 "writing_rules": s.writing_rules, "missing_information": s.missing_information}
+                for s in sections]}
+
+
+def edit_draft(context: AgentContext, arguments: EditDraftInput, *, session_factory=None, rewrite=None):
+    factory = session_factory or get_session_factory()
+    fingerprint = hashlib.sha256(arguments.model_dump_json().encode()).hexdigest()
+    # Do not hold a DB transaction or row lock while waiting for model inference.
+    with factory() as db:
+        draft = scoped_draft(db, context, arguments.draft_id)
+        previous = db.scalar(select(DraftRevision).where(
+            DraftRevision.draft_id == draft.id,
+            DraftRevision.revision == arguments.expected_revision + 1,
+        ))
+        if previous:
+            metadata = previous.snapshot.get("edit", {})
+            if (metadata.get("request_id") == str(context.request_id)
+                    and metadata.get("input_hash") == fingerprint):
+                return ToolResult.model_validate(metadata["result"])
+        if draft.revision != arguments.expected_revision:
+            raise ToolFailure("revision_conflict", "초안이 변경되었습니다. 최신 버전을 확인한 뒤 다시 요청해주세요.")
+        if draft.status not in ("editing", "review"):
+            raise ToolFailure("permission_denied", "승인 또는 내보내기가 완료된 초안은 편집 상태로 전환한 뒤 수정해주세요.")
+        section = db.scalar(select(DraftSection).where(
+            DraftSection.id == arguments.target.section_id, DraftSection.draft_id == draft.id))
+        if section is None:
+            raise ToolFailure("not_found", "이 초안에서 수정할 항목을 찾지 못했습니다.")
+        offset = resolve_offset(section.content, arguments.target)
+        if offset is None:
+            return ToolResult(status="needs_input", missing_information=[
+                "대상 문구가 없거나 여러 곳에 있습니다. 최신 항목에서 수정할 문구와 정확한 위치를 선택해주세요."],
+                data={"draft_id": str(draft.id), "revision": draft.revision,
+                      "section_id": str(section.id)})
+        original_content = section.content
+        section_revision = section.revision
+        db.expunge(section)
+
+    if arguments.action == "rewrite":
+        replacement = (rewrite or rewrite_text)(arguments, section)
+        if isinstance(replacement, ToolResult):
+            return replacement
+        if not isinstance(replacement, str) or not replacement.strip() or len(replacement) > 8000:
+            raise ToolFailure("unavailable", "유효한 수정안을 생성하지 못했습니다.")
+    else:
+        replacement = arguments.replacement if arguments.action != "delete" else ""
+    old = arguments.target.original_text
+    inserted = old + replacement if arguments.action == "insert_after" else replacement
+    new_content = original_content[:offset] + inserted + original_content[offset + len(old):]
+    limit = section.writing_rules.get("max_characters")
+    if isinstance(limit, int) and limit > 0 and len(new_content) > limit:
+        return ToolResult(status="needs_input", missing_information=[
+            f"수정 결과가 항목의 {limit}자 제한을 초과합니다. 내용을 줄여주세요."])
+    if new_content == original_content:
+        return ToolResult(status="success", data={"operation": "edit_draft", "changed": False,
+            "draft_id": str(arguments.draft_id), "revision": arguments.expected_revision})
+
+    with factory() as db, db.begin():
+        draft = scoped_draft(db, context, arguments.draft_id)
+        # CAS protects against concurrent writers, even if they do not use row locks.
+        changed = db.execute(update(Draft).where(
+            Draft.id == draft.id, Draft.revision == arguments.expected_revision,
+            Draft.status.in_(("editing", "review")),
+        ).values(revision=arguments.expected_revision + 1, status="editing", updated_at=func.now())
+            .execution_options(synchronize_session=False))
+        if changed.rowcount != 1:
+            raise ToolFailure("revision_conflict", "편집 중 초안이 변경되었습니다. 최신 버전으로 다시 요청해주세요.")
+        sections = list(db.scalars(select(DraftSection).where(
+            DraftSection.draft_id == draft.id).order_by(DraftSection.position, DraftSection.id).with_for_update()))
+        current = next((s for s in sections if s.id == arguments.target.section_id), None)
+        if current is None or current.content != original_content or current.revision != section_revision:
+            raise ToolFailure("revision_conflict", "편집 중 항목이 변경되었습니다. 최신 내용을 확인해주세요.")
+        before = snapshot(draft, sections)
+        old_snapshot = db.scalar(select(DraftRevision).where(
+            DraftRevision.draft_id == draft.id, DraftRevision.revision == arguments.expected_revision))
+        if old_snapshot is None:
+            db.add(DraftRevision(id=uuid4(), draft_id=draft.id, revision=arguments.expected_revision,
+                                edited_by=context.user_id, snapshot=before))
+        current.content = new_content
+        current.revision += 1
+        current.status = "user_edited"
+        current.updated_at = func.now()
+        db.refresh(draft)
+        result = ToolResult(status="success", data={
+            "operation": "edit_draft", "changed": True, "draft_id": str(draft.id),
+            "previous_revision": arguments.expected_revision, "revision": draft.revision,
+            "changes": [{"section_id": str(current.id), "action": arguments.action,
+                         "before": old, "after": inserted}],
+        })
+        if len(result.model_dump_json()) > 20000:
+            raise ToolFailure("result_too_large", "수정 결과가 너무 큽니다. 더 짧은 문구를 선택해주세요.")
+        after = snapshot(draft, sections)
+        after["edit"] = {"request_id": str(context.request_id), "input_hash": fingerprint,
+                         "result": result.model_dump(mode="json")}
+        db.add(DraftRevision(id=uuid4(), draft_id=draft.id, revision=draft.revision,
+                            edited_by=context.user_id, snapshot=after))
+    return result

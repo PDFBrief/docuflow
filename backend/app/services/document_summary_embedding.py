@@ -85,7 +85,10 @@ def process_version(db, version_id):
             )
             .on_conflict_do_update(
                 index_elements=[embedding_vectors.c.embedding_id],
-                set_={"dimensions": result["dimensions"], "embedding": result["embedding"]},
+                set_={
+                    "dimensions": result["dimensions"],
+                    "embedding": result["embedding"],
+                },
             )
         )
         version = db.get(DocumentVersion, version_id)

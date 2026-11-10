@@ -38,7 +38,9 @@ class Ollama:
             if response.is_error:
                 logging.getLogger(__name__).error(
                     "Ollama request failed | endpoint=/api/generate | model=%s | status=%s | response=%s",
-                    self.model, response.status_code, response.text[:2000],
+                    self.model,
+                    response.status_code,
+                    response.text[:2000],
                 )
             response.raise_for_status()
             data = response.json()
@@ -55,7 +57,9 @@ class Ollama:
                 if response.is_error:
                     logging.getLogger(__name__).error(
                         "Ollama request failed | endpoint=/api/generate | model=%s | status=%s | response=%s",
-                        self.model, response.status_code, response.text[:2000],
+                        self.model,
+                        response.status_code,
+                        response.text[:2000],
                     )
                 response.raise_for_status()
                 data = response.json()
@@ -94,7 +98,9 @@ class Ollama:
         return self._summary_result(self._post(self._summary_payload(text)))
 
     async def asummarize(self, text: str) -> str:
-        with diagnostic_stage("summary_request", model=self.model, endpoint="/api/generate"):
+        with diagnostic_stage(
+            "summary_request", model=self.model, endpoint="/api/generate"
+        ):
             return self._summary_result(await self._apost(self._summary_payload(text)))
 
     def unload(self):

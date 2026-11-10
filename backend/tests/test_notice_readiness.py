@@ -31,9 +31,15 @@ def attachment(identifier, parent=None, name="file.pdf"):
         },
     )
     from app.services.document_paragraph_embedding import settings
+
     _, _, model, signature = settings()
-    version.artifacts['paragraph_embedding'] = {'status': 'completed', 'model': model,
-        'chunking_signature': signature, 'paragraphs': 1, 'model_id': 'test'}
+    version.artifacts["paragraph_embedding"] = {
+        "status": "completed",
+        "model": model,
+        "chunking_signature": signature,
+        "paragraphs": 1,
+        "model_id": "test",
+    }
     return doc, version
 
 
@@ -67,10 +73,10 @@ class ReadinessTests(unittest.TestCase):
         self.assertEqual(self.ready(rows), set())
 
     def test_missing_or_failed_paragraphs_hide_notice(self):
-        rows = [attachment('a')]
-        rows[0][1].artifacts.pop('paragraph_embedding')
+        rows = [attachment("a")]
+        rows[0][1].artifacts.pop("paragraph_embedding")
         self.assertEqual(self.ready(rows), set())
-        rows[0][1].artifacts['paragraph_embedding'] = {'status': 'failed'}
+        rows[0][1].artifacts["paragraph_embedding"] = {"status": "failed"}
         self.assertEqual(self.ready(rows), set())
 
     def test_zip_requires_every_descendant_and_archive_completion(self):
@@ -148,6 +154,7 @@ class ProcessingReportTests(unittest.TestCase):
             None, None, None, 0, 0, "image", "image.png", Path("image.png"), "image/png"
         )
         from io import BytesIO
+
         with patch("pathlib.Path.open", return_value=BytesIO(b"image")), patch(
             "app.services.preparations.extract_document_content", return_value=[image]
         ):

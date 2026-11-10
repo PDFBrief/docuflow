@@ -21,7 +21,11 @@ def reuse_source_version(db, version):
     if not identifier:
         return None
     previous = db.get(DocumentVersion, UUID(identifier))
-    if previous is None or previous.document_id != version.document_id or previous.id == version.id:
+    if (
+        previous is None
+        or previous.document_id != version.document_id
+        or previous.id == version.id
+    ):
         raise ValueError("Invalid previous document version.")
     return previous
 
@@ -29,7 +33,8 @@ def reuse_source_version(db, version):
 def pipeline_signature():
     # Bump the recipe if summarization options/formatting change.
     settings = {
-        "recipe": 1, "system": SYSTEM_PROMPT,
+        "recipe": 1,
+        "system": SYSTEM_PROMPT,
         "context": os.getenv("LLM_CONTEXT_SIZE", "2048"),
         "summary_model": os.getenv("LLM_MODEL_NAME", "qwen3:1.7b"),
         "embedding_model": os.getenv("SUMMARY_EMBEDDING_MODEL", "bge-m3:latest"),
@@ -41,7 +46,10 @@ def pipeline_signature():
 def match_pages(pages, saved, summary_model, embedding_model):
     candidates = defaultdict(deque)
     for row in saved:
-        if row["summary_model"] == summary_model and row["embedding_model"] == embedding_model:
+        if (
+            row["summary_model"] == summary_model
+            and row["embedding_model"] == embedding_model
+        ):
             candidates[row["content_hash"]].append(row)
     reused, pending = {}, []
     for page in pages:

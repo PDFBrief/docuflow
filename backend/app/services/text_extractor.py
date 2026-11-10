@@ -365,7 +365,9 @@ def _find_word_binary() -> str | None:
     return shutil.which("winword") or shutil.which("WINWORD.EXE")
 
 
-def convert_docx_to_pdf(docx_path: str | Path, *, output_dir: str | Path | None = None) -> Path:
+def convert_docx_to_pdf(
+    docx_path: str | Path, *, output_dir: str | Path | None = None
+) -> Path:
     """Convert a DOCX file to PDF using LibreOffice when available."""
     source = Path(docx_path)
     if not source.exists():
@@ -1082,6 +1084,4 @@ def extract_document_content(source: str | Path) -> list[DocumentBlock]:
                 pdf_path = normalize_to_pdf(path, output_dir=temp_dir)
                 return _extract_pdf(pdf_path)
         return _extract_hwp_hwpx(path)
-    raise ValueError(
-        f"Unsupported document format: {path.suffix or '(no extension)'}"
-    )
+    raise ValueError(f"Unsupported document format: {path.suffix or '(no extension)'}")

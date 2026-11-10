@@ -64,28 +64,43 @@ class PreparationStorageTests(unittest.TestCase):
 
         async def async_db_override():
             for db in db_override():
+
                 class Adapter:
                     async def run_sync(self, function):
                         return await greenlet_spawn(function, db)
 
                     async def rollback(self):
                         db.rollback()
+
                 yield Adapter()
 
         app.dependency_overrides[get_current_user_id] = user_id_override
         app.dependency_overrides[get_async_db] = async_db_override
+
         # These tests cover storage/auth transactions. The async pipeline tests
         # separately exercise real extraction state and all three vector stages.
         def extracted(db, version_id, source_path):
             version = db.get(DocumentVersion, version_id)
             version.full_text = "storage fixture"
             version.extraction_status = "completed"
+
         for target, options in [
-            ("app.services.preparations.process_uploaded_version", {"side_effect": extracted}),
-            ("app.services.document_processing.ensure_document_embeddings", {"return_value": {}}),
-            ("app.services.document_readiness.completed_embedding_version_ids", {
-                "side_effect": lambda db: set(db.scalars(select(DocumentVersion.id)).all())
-            }),
+            (
+                "app.services.preparations.process_uploaded_version",
+                {"side_effect": extracted},
+            ),
+            (
+                "app.services.document_processing.ensure_document_embeddings",
+                {"return_value": {}},
+            ),
+            (
+                "app.services.document_readiness.completed_embedding_version_ids",
+                {
+                    "side_effect": lambda db: set(
+                        db.scalars(select(DocumentVersion.id)).all()
+                    )
+                },
+            ),
         ]:
             stub = patch(target, **options)
             stub.start()

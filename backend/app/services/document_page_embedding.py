@@ -203,7 +203,12 @@ def process_version_pages(
         )
         started = time.perf_counter()
         # 오류 확인용 코드: 이 단계의 실패 위치와 원래 예외를 기록한다.
-        with diagnostic_stage("page_summary", version_id=version_id, page=page.page_number, model=llm.model):
+        with diagnostic_stage(
+            "page_summary",
+            version_id=version_id,
+            page=page.page_number,
+            model=llm.model,
+        ):
             summary = llm.summarize(page.text)
             if not isinstance(summary, str) or not summary.strip():
                 raise ValueError(f"Empty LLM summary for page {page.page_number}.")
@@ -236,7 +241,9 @@ def process_version_pages(
         )
         started = time.perf_counter()
         # 오류 확인용 코드: 이 단계의 실패 위치와 원래 예외를 기록한다.
-        with diagnostic_stage("page_embedding", version_id=version_id, page=page.page_number):
+        with diagnostic_stage(
+            "page_embedding", version_id=version_id, page=page.page_number
+        ):
             result = embed(summary)
             _validate_embedding(result)
         values.append(
@@ -293,7 +300,9 @@ def process_version_pages(
                     "status": "completed",
                     "page_numbers": [page.page_number for page in pages],
                     "summary_model": values[0]["summary_model"],
-                    "embedding_models": sorted({row["embedding_model"] for row in values}),
+                    "embedding_models": sorted(
+                        {row["embedding_model"] for row in values}
+                    ),
                     "pipeline_signature": signature,
                     "reused_pages": len(reused),
                     "computed_pages": len(pending),
