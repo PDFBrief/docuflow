@@ -26,6 +26,8 @@ from app.models.drafts import Draft, DraftSection, DraftSectionSource, DraftRevi
 from app.models.document_paragraphs import DocumentParagraph, DocumentParagraphBlock
 
 __all__ = [
+    "CompanyInformationDocument",
+    "CompanyInformationUnit",
     "DocumentParagraph",
     "DocumentParagraphBlock",
     "AnnouncementEmbeddingJob",
@@ -58,3 +60,5 @@ __all__ = [
     "DraftSectionSource",
     "DraftRevision",
 ]
+
+from app.models.company_information import CompanyInformationDocument, CompanyInformationUnit

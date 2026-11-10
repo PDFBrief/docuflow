@@ -15,6 +15,7 @@ from app.routers.admin import router as admin_router
 from app.routers.chat import router as chat_router
 from app.routers.preparations import router as preparations_router
 from app.routers.ocr import router as ocr_router
+from app.routers.company_information import router as company_information_router
 
 
 @asynccontextmanager
@@ -22,6 +23,10 @@ async def lifespan(app):
     stop = threading.Event()
     task = None
     embedding_task = None
+    company_task = None
+    if os.getenv("COMPANY_INFORMATION_ENABLED", "true").lower() in ("1","true","yes"):
+        from app.services.announcement_worker_process import supervise
+        company_task = asyncio.create_task(supervise(stop, module="app.services.company_information_worker"))
     if os.getenv("ANNOUNCEMENT_EMBEDDING_ENABLED", "true").lower() in (
         "1",
         "true",
@@ -42,6 +47,8 @@ async def lifespan(app):
             await task
         if embedding_task:
             await embedding_task
+        if company_task:
+            await company_task
         from app.database import dispose_async_engine
         await dispose_async_engine()
 
@@ -53,6 +60,7 @@ app.include_router(admin_router)
 app.include_router(chat_router)
 app.include_router(preparations_router)
 app.include_router(ocr_router)
+app.include_router(company_information_router)
 
 
 class HealthResponse(BaseModel):

@@ -31,3 +31,22 @@ export function deleteDocument(downloadUrl: string, signal: AbortSignal) {
 export function deletePreparation(noticeId: string, signal: AbortSignal) {
   return request<void>('/api/preparations/' + encodeURIComponent(noticeId), { method: 'DELETE', signal })
 }
+
+export type CompanyInformationStatus = {
+  id?: string
+  version?: number
+  status: 'not_created' | 'queued' | 'running' | 'ready' | 'needs_review' | 'failed' | 'superseded'
+  readyForDraft: boolean
+  availableDocumentId?: string | null
+  stale: boolean
+  unitCount: number
+  missingInformation?: unknown[]
+  error?: string | null
+  stage?: string | null
+}
+export function fetchCompanyInformation(noticeId: string, signal: AbortSignal) {
+  return request<CompanyInformationStatus>(`/api/preparations/${encodeURIComponent(noticeId)}/company-information`, { signal })
+}
+export function prepareCompanyInformation(noticeId: string, signal: AbortSignal) {
+  return request<CompanyInformationStatus>(`/api/preparations/${encodeURIComponent(noticeId)}/company-information`, { method: 'POST', signal })
+}
