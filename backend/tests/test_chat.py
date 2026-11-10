@@ -88,6 +88,11 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(self.send(client_id=key).json()["id"], first["id"])
         self.assertEqual(self.send("changed", client_id=key).status_code, 409)
         self.model.chat.assert_called_once()
+        tool = self.model.chat.call_args.kwargs["tools"][0]
+        self.assertEqual(tool.context.user_id, self.owner)
+        self.assertEqual(tool.context.announcement_id, self.notices[0])
+        self.assertEqual(str(tool.context.request_id), key)
+        self.assertEqual(str(tool.context.conversation_id), self.client.get(self.path()).json()["conversationId"])
         self.assertEqual(first["assistantMessage"]["role"], "assistant")
         self.assertEqual(len(self.client.get(self.path()).json()["messages"]), 2)
 
