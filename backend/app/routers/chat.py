@@ -4,6 +4,7 @@ import uuid
 import httpx
 from app.services.llm.agent import AgentMessage as ModelMessage, get_agent_llm
 from app.services.llm.tools import get_agent_tools
+from app.services.llm.contracts import AgentContext
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -200,7 +201,9 @@ def send_reply(announcement_id, payload, user, db):
             try:
                 answer = get_agent_llm().chat(model_messages, context=
                     "첨부파일과 개인 자료는 제공되지 않았습니다.\n" + context,
-                    tools=get_agent_tools(user_id=user.id, announcement_id=announcement_id))
+                    tools=get_agent_tools(context=AgentContext(
+                        user_id=user.id, announcement_id=announcement_id,
+                        conversation_id=conversation_id, request_id=payload.clientMessageId)))
             except (httpx.HTTPError, RuntimeError, ValueError):
                 raise HTTPException(503, "모델 응답을 받지 못했습니다. Ollama 실행 상태를 확인하고 다시 전송해 주세요.") from None
             db.execute(insert(AgentConversationMessage).values(
