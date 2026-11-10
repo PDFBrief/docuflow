@@ -213,7 +213,7 @@ class AgentLLM:
                     "calls_used": state.get("calls_used", 0) + len(calls),
                 }
 
-수저            def route_after_model(state: AgentState) -> Literal["tools", "done"]:
+            def route_after_model(state: AgentState) -> Literal["tools", "done"]:
                 return "tools" if state["response"].get("tool_calls") else "done"
 
             graph = (
