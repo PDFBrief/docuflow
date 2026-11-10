@@ -46,15 +46,22 @@ def read_pdf(version_id=None):
         if version_id is None:
             return [dict(row) for row in candidates]
 
-        selected = next((row for row in candidates if row['id'] == version_id), None)
+        selected = next((row for row in candidates if row["id"] == version_id), None)
         if selected is None:
             raise ValueError("해당 버전의 현재 PDF 또는 추출된 텍스트가 없습니다.")
-        blocks = connection.execute(text("""
+        blocks = (
+            connection.execute(
+                text("""
             SELECT block_index, page_number, block_type, content
             FROM document_blocks
             WHERE version_id = :version_id
             ORDER BY block_index
-        """), {'version_id': version_id}).mappings().all()
+        """),
+                {"version_id": version_id},
+            )
+            .mappings()
+            .all()
+        )
         return dict(selected), [dict(block) for block in blocks]
 
 
@@ -66,25 +73,25 @@ def summarize(llm, label, content):
     print(f"{label}: 완료 ({seconds:.2f}초)", flush=True)
     print(summary, flush=True)
     return {
-        'input': content,
-        'input_characters': len(content),
-        'summary': summary,
-        'seconds': round(seconds, 3),
+        "input": content,
+        "input_characters": len(content),
+        "summary": summary,
+        "seconds": round(seconds, 3),
     }
 
 
 def write_report(report, output):
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.with_suffix('.json').write_text(
+    output.with_suffix(".json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2, default=str),
-        encoding='utf-8',
+        encoding="utf-8",
     )
-    pages = ''.join(
+    pages = "".join(
         f"<h3>{page['page_number']}페이지 · {page['input_characters']:,}자 · "
         f"{page['seconds']:.3f}초</h3><pre>{escape(page['summary'])}</pre>"
-        for page in report['per_page']
+        for page in report["per_page"]
     )
-    whole = report['whole_document']
+    whole = report["whole_document"]
     html = f"""<!doctype html>
 <html lang="ko"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -112,15 +119,15 @@ pre {{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;line-height:1.7}}
 <section><h2>전체 블록을 인덱스 순서로 합친 요약</h2>
 <p>{whole['input_characters']:,}자 · {whole['seconds']:.3f}초</p>
 <pre>{escape(whole['summary'])}</pre></section></div></html>"""
-    output.write_text(html, encoding='utf-8')
+    output.write_text(html, encoding="utf-8")
 
 
 def main():
-    sys.stdout.reconfigure(encoding='utf-8')
+    sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--list', action='store_true', help='PDF 후보 목록만 출력')
-    parser.add_argument('--version-id', type=UUID, help='document_versions.id')
-    parser.add_argument('--output', type=Path, help='결과 HTML 경로 (JSON도 함께 저장)')
+    parser.add_argument("--list", action="store_true", help="PDF 후보 목록만 출력")
+    parser.add_argument("--version-id", type=UUID, help="document_versions.id")
+    parser.add_argument("--output", type=Path, help="결과 HTML 경로 (JSON도 함께 저장)")
     args = parser.parse_args()
 
     if args.list:
@@ -133,51 +140,57 @@ def main():
 
     version_id = args.version_id
     if version_id is None:
-        candidates = [row for row in read_pdf() if row['pages'] >= 2]
+        candidates = [row for row in read_pdf() if row["pages"] >= 2]
         if not candidates:
-            raise ValueError('텍스트가 있는 페이지가 두 개 이상인 PDF가 없습니다.')
-        version_id = candidates[0]['id']
+            raise ValueError("텍스트가 있는 페이지가 두 개 이상인 PDF가 없습니다.")
+        version_id = candidates[0]["id"]
     document, blocks = read_pdf(version_id)
-    nonempty = [block for block in blocks if block['content'] and block['content'].strip()]
-    if any(block['page_number'] is None for block in nonempty):
-        raise ValueError('페이지 번호가 없는 PDF 블록이 있어 비교할 수 없습니다.')
+    nonempty = [
+        block for block in blocks if block["content"] and block["content"].strip()
+    ]
+    if any(block["page_number"] is None for block in nonempty):
+        raise ValueError("페이지 번호가 없는 PDF 블록이 있어 비교할 수 없습니다.")
     by_page = defaultdict(list)
     for block in nonempty:
-        by_page[block['page_number']].append(block['content'].strip())
+        by_page[block["page_number"]].append(block["content"].strip())
 
     print(f"문서: {document['name']} / version_id={version_id}", flush=True)
-    print('DB 변경 없음. 기존 블록을 읽어 LLM 요약만 실행합니다.', flush=True)
+    print("DB 변경 없음. 기존 블록을 읽어 LLM 요약만 실행합니다.", flush=True)
     llm = get_llm()
     try:
         per_page = []
         for page_number, contents in sorted(by_page.items()):
-            result = summarize(llm, f'{page_number}페이지', '\n\n'.join(contents))
-            per_page.append({'page_number': page_number, **result})
+            result = summarize(llm, f"{page_number}페이지", "\n\n".join(contents))
+            per_page.append({"page_number": page_number, **result})
         # Match document_summary_embedding.process_version's exact input recipe.
         whole = summarize(
-            llm, '전체 문서', '\n\n'.join(block['content'].strip() for block in nonempty)
+            llm,
+            "전체 문서",
+            "\n\n".join(block["content"].strip() for block in nonempty),
         )
     finally:
         llm.unload()
 
     report = {
-        'document': document,
-        'model': llm.model,
-        'context': llm.context,
-        'per_page': per_page,
-        'per_page_seconds': round(sum(page['seconds'] for page in per_page), 3),
-        'whole_document': whole,
+        "document": document,
+        "model": llm.model,
+        "context": llm.context,
+        "per_page": per_page,
+        "per_page_seconds": round(sum(page["seconds"] for page in per_page), 3),
+        "whole_document": whole,
     }
     output = args.output or (
-        BACKEND_ROOT / 'storage' / 'summary_comparisons'
+        BACKEND_ROOT
+        / "storage"
+        / "summary_comparisons"
         / f"{datetime.now():%Y%m%d_%H%M%S}_{version_id}.html"
     )
-    if output.suffix.lower() != '.html':
-        output = output.with_suffix('.html')
+    if output.suffix.lower() != ".html":
+        output = output.with_suffix(".html")
     write_report(report, output)
-    print(f'비교 결과: {output.resolve()}', flush=True)
+    print(f"비교 결과: {output.resolve()}", flush=True)
     print(f'원문 및 결과 JSON: {output.with_suffix(".json").resolve()}', flush=True)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

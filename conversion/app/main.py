@@ -62,7 +62,9 @@ def _convert_hwp_to_pdf(input_path: Path, output_dir: Path) -> Path:
 
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if result.returncode != 0:
-        raise RuntimeError(result.stderr or result.stdout or "HWP/HWPX conversion failed")
+        raise RuntimeError(
+            result.stderr or result.stdout or "HWP/HWPX conversion failed"
+        )
 
     if not out_pdf.exists():
         raise RuntimeError(f"HWP/HWPX conversion produced no PDF: {out_pdf}")

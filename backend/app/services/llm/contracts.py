@@ -36,8 +36,14 @@ class ToolSource(BaseModel):
 
 
 ErrorCode = Literal[
-    "invalid_arguments", "permission_denied", "not_found", "revision_conflict",
-    "unavailable", "internal_error", "result_too_large", "batch_rejected",
+    "invalid_arguments",
+    "permission_denied",
+    "not_found",
+    "revision_conflict",
+    "unavailable",
+    "internal_error",
+    "result_too_large",
+    "batch_rejected",
 ]
 
 
@@ -68,9 +74,14 @@ class ToolResult(BaseModel):
 
     @classmethod
     def failure(cls, code: ErrorCode, message: str, *, retryable: bool = False):
-        return cls(status="error", error=ToolError(
-            code=code, message=message, retryable=retryable,
-        ))
+        return cls(
+            status="error",
+            error=ToolError(
+                code=code,
+                message=message,
+                retryable=retryable,
+            ),
+        )
 
 
 class ToolFailure(Exception):

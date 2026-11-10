@@ -43,7 +43,11 @@ def get_async_engine():
         options["ssl"] = url.query["sslmode"]
         url = url.difference_update_query(["sslmode"])
     return create_async_engine(
-        url, connect_args=options, pool_pre_ping=True, pool_size=5, max_overflow=5,
+        url,
+        connect_args=options,
+        pool_pre_ping=True,
+        pool_size=5,
+        max_overflow=5,
         hide_parameters=True,
     )
 

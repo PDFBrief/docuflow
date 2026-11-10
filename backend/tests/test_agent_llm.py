@@ -13,7 +13,10 @@ if __package__ in (None, ""):
 from app.services.llm.agent import AgentLLM, AgentMessage, is_greeting_only
 from app.core.config import embedding_device, is_vultr_gpu, ollama_gpu_layers
 from app.services.llm.tools import (
-    AgentTool, HealthCheckInput, check_ollama_health, get_agent_tools,
+    AgentTool,
+    HealthCheckInput,
+    check_ollama_health,
+    get_agent_tools,
 )
 from pydantic import BaseModel, ConfigDict, ValidationError
 from uuid import uuid4
@@ -22,10 +25,16 @@ from app.services.llm.contracts import AgentContext, ToolResult, ToolFailure, To
 
 class ModelRuntimeTests(unittest.TestCase):
     def test_local_keeps_each_existing_gpu_setting(self):
-        with patch.dict(os.environ, {
-            "LLM_GPU_LAYERS": "12", "AGENT_GPU_LAYERS": "7",
-            "SUMMARY_EMBEDDING_GPU_LAYERS": "3", "VULTR_LLM_GPU_LAYERS": "99",
-        }, clear=True):
+        with patch.dict(
+            os.environ,
+            {
+                "LLM_GPU_LAYERS": "12",
+                "AGENT_GPU_LAYERS": "7",
+                "SUMMARY_EMBEDDING_GPU_LAYERS": "3",
+                "VULTR_LLM_GPU_LAYERS": "99",
+            },
+            clear=True,
+        ):
             self.assertFalse(is_vultr_gpu())
             self.assertEqual(embedding_device(), "cpu")
             self.assertEqual(ollama_gpu_layers("LLM_GPU_LAYERS"), 12)
@@ -37,10 +46,15 @@ class ModelRuntimeTests(unittest.TestCase):
             self.assertEqual(ollama_gpu_layers("LLM_GPU_LAYERS"), 0)
 
     def test_vultr_uses_cuda_and_separate_layer_overrides(self):
-        with patch.dict(os.environ, {
-            "MODEL_RUNTIME": "vultr-gpu", "LLM_GPU_LAYERS": "0",
-            "VULTR_AGENT_GPU_LAYERS": "20",
-        }, clear=True):
+        with patch.dict(
+            os.environ,
+            {
+                "MODEL_RUNTIME": "vultr-gpu",
+                "LLM_GPU_LAYERS": "0",
+                "VULTR_AGENT_GPU_LAYERS": "20",
+            },
+            clear=True,
+        ):
             self.assertEqual(embedding_device(), "cuda:0")
             self.assertEqual(ollama_gpu_layers("LLM_GPU_LAYERS"), 99)
             self.assertEqual(ollama_gpu_layers("AGENT_GPU_LAYERS"), 20)
@@ -50,17 +64,32 @@ class ModelRuntimeTests(unittest.TestCase):
 class AgentLLMTests(unittest.TestCase):
     def test_greeting_excludes_notice_and_old_report_from_model_request(self):
         captured = []
+
         def handle(request):
             captured.append(json.loads(request.content))
-            return httpx.Response(200, json={"done": True, "message": {
-                "role": "assistant", "content": "안녕하세요."}})
+            return httpx.Response(
+                200,
+                json={
+                    "done": True,
+                    "message": {"role": "assistant", "content": "안녕하세요."},
+                },
+            )
+
         real_client = httpx.Client
-        with patch("app.services.llm.agent.httpx.Client", side_effect=lambda **kwargs:
-                   real_client(**kwargs, transport=httpx.MockTransport(handle))):
-            AgentLLM("qwen3:1.7b", "http://localhost:11434", 2048, 0, 30, 512).chat([
-                AgentMessage(role="user", content="요약해줘"),
-                AgentMessage(role="assistant", content="과거 공고 분석"),
-                AgentMessage(role="user", content="ㅎㅇ")], context="비교용 공고 본문")
+        with patch(
+            "app.services.llm.agent.httpx.Client",
+            side_effect=lambda **kwargs: real_client(
+                **kwargs, transport=httpx.MockTransport(handle)
+            ),
+        ):
+            AgentLLM("qwen3:1.7b", "http://localhost:11434", 2048, 0, 30, 512).chat(
+                [
+                    AgentMessage(role="user", content="요약해줘"),
+                    AgentMessage(role="assistant", content="과거 공고 분석"),
+                    AgentMessage(role="user", content="ㅎㅇ"),
+                ],
+                context="비교용 공고 본문",
+            )
         self.assertEqual(len(captured[0]["messages"]), 2)
         self.assertNotIn("tools", captured[0])
         self.assertEqual(captured[0]["messages"][-1]["content"], "ㅎㅇ")
@@ -90,13 +119,23 @@ class AgentLLMTests(unittest.TestCase):
             return client.chat([AgentMessage(role="user", content="안녕하세요")])
 
     def test_answer(self):
-        self.assertEqual(self.call_with({
-            "done": True, "message": {"role": "assistant", "content": " 안녕하세요 "}
-        }), "안녕하세요")
+        self.assertEqual(
+            self.call_with(
+                {
+                    "done": True,
+                    "message": {"role": "assistant", "content": " 안녕하세요 "},
+                }
+            ),
+            "안녕하세요",
+        )
 
     def test_invalid_response(self):
-        for body in [[], {"error": "failure"}, {"done": False},
-                     {"done": True, "message": {"role": "assistant", "content": " "}}]:
+        for body in [
+            [],
+            {"error": "failure"},
+            {"done": False},
+            {"done": True, "message": {"role": "assistant", "content": " "}},
+        ]:
             with self.subTest(body=body), self.assertRaises(RuntimeError):
                 self.call_with(body)
 
@@ -121,8 +160,12 @@ class AgentToolLoopTests(unittest.TestCase):
         value: int
 
     def context(self):
-        return AgentContext(user_id=uuid4(), announcement_id="notice",
-                            conversation_id=uuid4(), request_id=uuid4())
+        return AgentContext(
+            user_id=uuid4(),
+            announcement_id="notice",
+            conversation_id=uuid4(),
+            request_id=uuid4(),
+        )
 
     def run_chat(self, responses, handler, *, limit=4, input_model=None):
         self.requests = []
@@ -133,37 +176,66 @@ class AgentToolLoopTests(unittest.TestCase):
 
         real_client = httpx.Client
         self.bound_context = self.context()
-        tool = AgentTool("fixture", "Protocol fixture", input_model or self.Input, handler, self.bound_context)
-        with patch("app.services.llm.agent.httpx.Client", side_effect=lambda **kwargs:
-                   real_client(**kwargs, transport=httpx.MockTransport(respond))):
+        tool = AgentTool(
+            "fixture",
+            "Protocol fixture",
+            input_model or self.Input,
+            handler,
+            self.bound_context,
+        )
+        with patch(
+            "app.services.llm.agent.httpx.Client",
+            side_effect=lambda **kwargs: real_client(
+                **kwargs, transport=httpx.MockTransport(respond)
+            ),
+        ):
             return AgentLLM("model", "http://localhost:11434", 2048, 0, 30, 512).chat(
                 [AgentMessage(role="user", content="Use the registered function")],
-                tools=(tool,), max_tool_calls=limit)
+                tools=(tool,),
+                max_tool_calls=limit,
+            )
 
     def call(self, arguments=None, name="fixture"):
-        return {"role": "assistant", "content": "", "tool_calls": [
-            {"function": {"name": name, "arguments": arguments if arguments is not None else {"value": 2}}}
-        ]}
+        return {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": name,
+                        "arguments": (
+                            arguments if arguments is not None else {"value": 2}
+                        ),
+                    }
+                }
+            ],
+        }
 
     def test_result_is_returned_to_model_before_final_answer(self):
         seen = []
+
         def handler(context, args):
             self.assertEqual(context, self.bound_context)
             seen.append(args.value)
             return ToolResult(status="success", data={"value": args.value})
-        answer = self.run_chat([
-            self.call(), {"role": "assistant", "content": "final answer"}
-        ], handler)
+
+        answer = self.run_chat(
+            [self.call(), {"role": "assistant", "content": "final answer"}], handler
+        )
         self.assertEqual(answer, "final answer")
         self.assertEqual(seen, [2])
         self.assertEqual(self.requests[0]["tools"][0]["function"]["name"], "fixture")
         result = self.requests[1]["messages"][-1]
         self.assertEqual(result["role"], "tool")
         self.assertEqual(json.loads(result["content"])["data"], {"value": 2})
-        self.assertNotIn("user_id", self.requests[0]["tools"][0]["function"]["parameters"]["properties"])
+        self.assertNotIn(
+            "user_id",
+            self.requests[0]["tools"][0]["function"]["parameters"]["properties"],
+        )
 
     def test_unknown_tool_never_executes(self):
         from unittest.mock import Mock
+
         handler = Mock()
         with self.assertRaises(RuntimeError):
             self.run_chat([self.call(name="unknown")], handler)
@@ -171,44 +243,77 @@ class AgentToolLoopTests(unittest.TestCase):
 
     def test_invalid_inputs_return_error_without_execution(self):
         from unittest.mock import Mock
+
         for arguments in [{"value": "2"}, {"value": 2, "user_id": "forged"}]:
             handler = Mock()
-            self.run_chat([self.call(arguments), {"role": "assistant", "content": "입력을 확인해주세요."}], handler)
+            self.run_chat(
+                [
+                    self.call(arguments),
+                    {"role": "assistant", "content": "입력을 확인해주세요."},
+                ],
+                handler,
+            )
             handler.assert_not_called()
             result = json.loads(self.requests[1]["messages"][-1]["content"])
             self.assertEqual(result["error"]["code"], "invalid_arguments")
 
     def test_tool_loop_stops_at_total_call_limit(self):
         from unittest.mock import Mock
+
         handler = Mock(return_value=ToolResult(status="success"))
         with self.assertRaisesRegex(RuntimeError, "limit exceeded"):
             self.run_chat([self.call(), self.call()], handler, limit=1)
         handler.assert_called_once()
 
     def test_needs_input_is_returned_to_model(self):
-        result = ToolResult(status="needs_input", missing_information=["수정할 초안 항목"])
-        self.run_chat([self.call(), {"role": "assistant", "content": "어떤 항목을 수정할까요?"}],
-                      lambda context, args: result)
-        self.assertEqual(json.loads(self.requests[1]["messages"][-1]["content"])["status"], "needs_input")
+        result = ToolResult(
+            status="needs_input", missing_information=["수정할 초안 항목"]
+        )
+        self.run_chat(
+            [self.call(), {"role": "assistant", "content": "어떤 항목을 수정할까요?"}],
+            lambda context, args: result,
+        )
+        self.assertEqual(
+            json.loads(self.requests[1]["messages"][-1]["content"])["status"],
+            "needs_input",
+        )
 
     def test_json_uuid_argument_is_accepted_without_loosening_integer_checks(self):
         from uuid import UUID
+
         class DraftInput(ToolInput):
             draft_id: UUID
+
         draft_id = uuid4()
         seen = []
+
         def handler(context, args):
             seen.append(args.draft_id)
             return ToolResult(status="success")
-        self.run_chat([self.call({"draft_id": str(draft_id)}),
-                       {"role": "assistant", "content": "확인했습니다."}],
-                      handler, input_model=DraftInput)
+
+        self.run_chat(
+            [
+                self.call({"draft_id": str(draft_id)}),
+                {"role": "assistant", "content": "확인했습니다."},
+            ],
+            handler,
+            input_model=DraftInput,
+        )
         self.assertEqual(seen, [draft_id])
 
     def test_domain_failure_returns_code_without_aborting_graph(self):
         def handler(context, args):
-            raise ToolFailure("revision_conflict", "초안이 변경되었습니다. 다시 조회해주세요.")
-        answer = self.run_chat([self.call(), {"role": "assistant", "content": "최신 초안을 확인해주세요."}], handler)
+            raise ToolFailure(
+                "revision_conflict", "초안이 변경되었습니다. 다시 조회해주세요."
+            )
+
+        answer = self.run_chat(
+            [
+                self.call(),
+                {"role": "assistant", "content": "최신 초안을 확인해주세요."},
+            ],
+            handler,
+        )
         self.assertEqual(answer, "최신 초안을 확인해주세요.")
         result = json.loads(self.requests[1]["messages"][-1]["content"])
         self.assertEqual(result["error"]["code"], "revision_conflict")
@@ -216,34 +321,54 @@ class AgentToolLoopTests(unittest.TestCase):
     def test_unexpected_exception_is_not_exposed(self):
         def handler(context, args):
             raise RuntimeError("private database credentials")
+
         with self.assertLogs("app.services.llm.tools", level="ERROR"):
-            self.run_chat([self.call(), {"role": "assistant", "content": "처리에 실패했습니다."}], handler)
+            self.run_chat(
+                [self.call(), {"role": "assistant", "content": "처리에 실패했습니다."}],
+                handler,
+            )
         content = self.requests[1]["messages"][-1]["content"]
         self.assertNotIn("private database credentials", content)
         self.assertEqual(json.loads(content)["error"]["code"], "internal_error")
 
     def test_oversized_result_is_valid_json_error(self):
-        self.run_chat([self.call(), {"role": "assistant", "content": "범위를 좁혀주세요."}],
-                      lambda context, args: ToolResult(status="success", data={"text": "x" * 21000}))
+        self.run_chat(
+            [self.call(), {"role": "assistant", "content": "범위를 좁혀주세요."}],
+            lambda context, args: ToolResult(
+                status="success", data={"text": "x" * 21000}
+            ),
+        )
         result = json.loads(self.requests[1]["messages"][-1]["content"])
         self.assertEqual(result["error"]["code"], "result_too_large")
 
     def test_invalid_batch_has_no_partial_side_effects(self):
         from unittest.mock import Mock
+
         calls = self.call()
         calls["tool_calls"].extend(self.call({"value": "invalid"})["tool_calls"])
         handler = Mock()
-        self.run_chat([calls, {"role": "assistant", "content": "입력을 확인해주세요."}], handler)
+        self.run_chat(
+            [calls, {"role": "assistant", "content": "입력을 확인해주세요."}], handler
+        )
         handler.assert_not_called()
-        results = [json.loads(m["content"]) for m in self.requests[1]["messages"] if m["role"] == "tool"]
-        self.assertEqual([r["error"]["code"] for r in results], ["batch_rejected", "invalid_arguments"])
+        results = [
+            json.loads(m["content"])
+            for m in self.requests[1]["messages"]
+            if m["role"] == "tool"
+        ]
+        self.assertEqual(
+            [r["error"]["code"] for r in results],
+            ["batch_rejected", "invalid_arguments"],
+        )
 
     def test_context_is_bound_separately_for_each_registration(self):
         left, right = self.context(), self.context()
         seen = []
+
         def handler(context, args):
             seen.append(context)
             return ToolResult(status="success")
+
         for context in (left, right):
             tool = AgentTool("fixture", "fixture", self.Input, handler, context)
             tool.execute(self.Input(value=2))
@@ -253,29 +378,50 @@ class AgentToolLoopTests(unittest.TestCase):
     def test_input_schema_cannot_accept_server_owned_identity(self):
         class ForgedInput(ToolInput):
             user_id: str
+
         with self.assertRaises(ValueError):
-            AgentTool("fixture", "fixture", ForgedInput, lambda context, args: None, self.context())
+            AgentTool(
+                "fixture",
+                "fixture",
+                ForgedInput,
+                lambda context, args: None,
+                self.context(),
+            )
 
     def test_result_rejects_inconsistent_status(self):
-        for payload in [dict(status="needs_input"), dict(status="error"),
-                        dict(status="success", missing_information=["company"] )]:
+        for payload in [
+            dict(status="needs_input"),
+            dict(status="error"),
+            dict(status="success", missing_information=["company"]),
+        ]:
             with self.subTest(payload=payload), self.assertRaises(ValidationError):
                 ToolResult(**payload)
 
     def test_registry_includes_ollama_health_check(self):
         from uuid import uuid4
+
         tools = get_agent_tools(context=self.context())
         self.assertEqual([tool.name for tool in tools], ["check_ollama_health"])
 
     def test_health_check_reports_ollama_and_configured_model(self):
         real_client = httpx.Client
-        with patch.dict(os.environ, {
-            "OLLAMA_BASE_URL": "http://localhost:11434", "AGENT_MODEL_NAME": "qwen3:4b",
-        }, clear=True), patch(
+        with patch.dict(
+            os.environ,
+            {
+                "OLLAMA_BASE_URL": "http://localhost:11434",
+                "AGENT_MODEL_NAME": "qwen3:4b",
+            },
+            clear=True,
+        ), patch(
             "app.services.llm.tools.httpx.Client",
-            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(
-                lambda request: httpx.Response(200, json={"models": [{"name": "qwen3:4b"}]})
-            )),
+            side_effect=lambda **kwargs: real_client(
+                **kwargs,
+                transport=httpx.MockTransport(
+                    lambda request: httpx.Response(
+                        200, json={"models": [{"name": "qwen3:4b"}]}
+                    )
+                )
+            ),
         ):
             result = check_ollama_health(self.context(), HealthCheckInput())
             self.assertEqual(result.status, "success")
@@ -283,21 +429,41 @@ class AgentToolLoopTests(unittest.TestCase):
 
     def test_health_check_reports_missing_model_and_unavailable_ollama(self):
         real_client = httpx.Client
-        with patch.dict(os.environ, {
-            "OLLAMA_BASE_URL": "http://localhost:11434", "AGENT_MODEL_NAME": "qwen3:4b",
-        }, clear=True), patch(
+        with patch.dict(
+            os.environ,
+            {
+                "OLLAMA_BASE_URL": "http://localhost:11434",
+                "AGENT_MODEL_NAME": "qwen3:4b",
+            },
+            clear=True,
+        ), patch(
             "app.services.llm.tools.httpx.Client",
-            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(
-                lambda request: httpx.Response(200, json={"models": []})
-            )),
+            side_effect=lambda **kwargs: real_client(
+                **kwargs,
+                transport=httpx.MockTransport(
+                    lambda request: httpx.Response(200, json={"models": []})
+                )
+            ),
         ):
-            self.assertEqual(check_ollama_health(self.context(), HealthCheckInput()).error.code, "not_found")
-        with patch.dict(os.environ, {
-            "OLLAMA_BASE_URL": "http://localhost:11434", "AGENT_MODEL_NAME": "qwen3:4b",
-        }, clear=True), patch(
-            "app.services.llm.tools.httpx.Client", side_effect=httpx.ConnectError("offline")
+            self.assertEqual(
+                check_ollama_health(self.context(), HealthCheckInput()).error.code,
+                "not_found",
+            )
+        with patch.dict(
+            os.environ,
+            {
+                "OLLAMA_BASE_URL": "http://localhost:11434",
+                "AGENT_MODEL_NAME": "qwen3:4b",
+            },
+            clear=True,
+        ), patch(
+            "app.services.llm.tools.httpx.Client",
+            side_effect=httpx.ConnectError("offline"),
         ):
-            self.assertEqual(check_ollama_health(self.context(), HealthCheckInput()).error.code, "unavailable")
+            self.assertEqual(
+                check_ollama_health(self.context(), HealthCheckInput()).error.code,
+                "unavailable",
+            )
 
 
 if __name__ == "__main__":

@@ -1,216 +1,542 @@
 """Persistent A generation, snapshot checks, and owner-scoped draft retrieval."""
+
 import hashlib
 import json
 import math
 import os
-from datetime import datetime,timedelta,timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import UUID,uuid4
+from uuid import UUID, uuid4
 from fastapi import HTTPException
-from sqlalchemy import select,func,text
-from app.models import Preparation,Document,DocumentVersion,DocumentParagraph
-from app.models.company_information import CompanyInformationDocument as A,CompanyInformationUnit as Unit
+from sqlalchemy import select, func, text
+from app.models import Preparation, Document, DocumentVersion, DocumentParagraph
+from app.models.company_information import (
+    CompanyInformationDocument as A,
+    CompanyInformationUnit as Unit,
+)
 
 
-def now():return datetime.now(timezone.utc)
+def now():
+    return datetime.now(timezone.utc)
 
-def owned_preparation(db,owner,announcement,*,lock=False):
-    stmt=select(Preparation).where(Preparation.owner_id==owner,Preparation.announcement_id==announcement,Preparation.status!='archived')
+
+def owned_preparation(db, owner, announcement, *, lock=False):
+    stmt = select(Preparation).where(
+        Preparation.owner_id == owner,
+        Preparation.announcement_id == announcement,
+        Preparation.status != "archived",
+    )
     if lock:
-        db.execute(text('SELECT pg_advisory_xact_lock(hashtextextended(:key,0))'),
-                   {'key':'docuflow:preparation:'+str(owner)+':'+announcement})
-        stmt=stmt.with_for_update()
-    prep=db.scalar(stmt)
-    if prep is None:raise HTTPException(404,'준비 목록의 공고를 찾을 수 없습니다.')
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
+            {"key": "docuflow:preparation:" + str(owner) + ":" + announcement},
+        )
+        stmt = stmt.with_for_update()
+    prep = db.scalar(stmt)
+    if prep is None:
+        raise HTTPException(404, "준비 목록의 공고를 찾을 수 없습니다.")
     return prep
 
 
-def snapshot(db,prep,*,verify_vectors=False):
+def snapshot(db, prep, *, verify_vectors=False):
     from app.services.document_readiness import completed_embedding_version_ids
-    rows=db.execute(select(Document,DocumentVersion).join(DocumentVersion,DocumentVersion.document_id==Document.id).where(
-        Document.deleted_at.is_(None),DocumentVersion.is_current,
-        ((Document.source_type=='user_upload')&(Document.owner_id==prep.owner_id)&(Document.preparation_id==prep.id))|
-        ((Document.source_type=='announcement')&(Document.announcement_id==prep.announcement_id))
-    ).order_by(Document.id)).all()
-    ready=completed_embedding_version_ids(db) if verify_vectors else None
-    result={'company':[],'notice':[],'recipe':'company-source-a-v1','model':os.getenv('SUMMARY_EMBEDDING_MODEL','bge-m3:latest')}
-    for doc,version in rows:
-        if doc.name.lower().endswith('.zip'):continue
-        result['company' if doc.source_type=='user_upload' else 'notice'].append({
-            'document_id':str(doc.id),'version_id':str(version.id),'sha256':version.sha256,'name':doc.name,
-            'extraction_status':version.extraction_status,
-            'ready':version.extraction_status=='completed' and (version.id in ready if ready is not None else (version.artifacts or {}).get('paragraph_embedding',{}).get('status')=='completed'),
-            'paragraph_marker':(version.artifacts or {}).get('paragraph_embedding',{})})
-    signature={**result,**{kind:[{k:v for k,v in row.items() if k!='ready'} for row in result[kind]] for kind in ('company','notice')}}
-    digest=hashlib.sha256(json.dumps(signature,ensure_ascii=False,sort_keys=True,default=str).encode()).hexdigest()
-    return result,digest
+
+    rows = db.execute(
+        select(Document, DocumentVersion)
+        .join(DocumentVersion, DocumentVersion.document_id == Document.id)
+        .where(
+            Document.deleted_at.is_(None),
+            DocumentVersion.is_current,
+            (
+                (Document.source_type == "user_upload")
+                & (Document.owner_id == prep.owner_id)
+                & (Document.preparation_id == prep.id)
+            )
+            | (
+                (Document.source_type == "announcement")
+                & (Document.announcement_id == prep.announcement_id)
+            ),
+        )
+        .order_by(Document.id)
+    ).all()
+    ready = completed_embedding_version_ids(db) if verify_vectors else None
+    result = {
+        "company": [],
+        "notice": [],
+        "recipe": "company-source-a-v1",
+        "model": os.getenv("SUMMARY_EMBEDDING_MODEL", "bge-m3:latest"),
+    }
+    for doc, version in rows:
+        if doc.name.lower().endswith(".zip"):
+            continue
+        result["company" if doc.source_type == "user_upload" else "notice"].append(
+            {
+                "document_id": str(doc.id),
+                "version_id": str(version.id),
+                "sha256": version.sha256,
+                "name": doc.name,
+                "extraction_status": version.extraction_status,
+                "ready": version.extraction_status == "completed"
+                and (
+                    version.id in ready
+                    if ready is not None
+                    else (version.artifacts or {})
+                    .get("paragraph_embedding", {})
+                    .get("status")
+                    == "completed"
+                ),
+                "paragraph_marker": (version.artifacts or {}).get(
+                    "paragraph_embedding", {}
+                ),
+            }
+        )
+    signature = {
+        **result,
+        **{
+            kind: [
+                {k: v for k, v in row.items() if k != "ready"} for row in result[kind]
+            ]
+            for kind in ("company", "notice")
+        },
+    }
+    digest = hashlib.sha256(
+        json.dumps(signature, ensure_ascii=False, sort_keys=True, default=str).encode()
+    ).hexdigest()
+    return result, digest
 
 
 def validate_snapshot(value):
-    if not value['company']:raise HTTPException(409,'회사 자료를 먼저 업로드해 주세요.')
-    if not value['notice']:raise HTTPException(409,'공고 첨부파일을 아직 준비하지 못했습니다.')
-    pending=[x['name'] for kind in ('company','notice') for x in value[kind] if not x['ready']]
-    if pending:raise HTTPException(409,'문서 추출·임베딩을 완료한 뒤 실행해 주세요: '+', '.join(pending[:5]))
+    if not value["company"]:
+        raise HTTPException(409, "회사 자료를 먼저 업로드해 주세요.")
+    if not value["notice"]:
+        raise HTTPException(409, "공고 첨부파일을 아직 준비하지 못했습니다.")
+    pending = [
+        x["name"]
+        for kind in ("company", "notice")
+        for x in value[kind]
+        if not x["ready"]
+    ]
+    if pending:
+        raise HTTPException(
+            409, "문서 추출·임베딩을 완료한 뒤 실행해 주세요: " + ", ".join(pending[:5])
+        )
 
 
-def enqueue(db,owner,announcement):
-    prep=owned_preparation(db,owner,announcement,lock=True)
-    value,digest=snapshot(db,prep,verify_vectors=True);validate_snapshot(value)
-    active=db.scalar(select(A).where(A.preparation_id==prep.id,A.status.in_(['queued','running'])))
-    if active and active.snapshot_hash==digest:return active
+def enqueue(db, owner, announcement):
+    prep = owned_preparation(db, owner, announcement, lock=True)
+    value, digest = snapshot(db, prep, verify_vectors=True)
+    validate_snapshot(value)
+    active = db.scalar(
+        select(A).where(
+            A.preparation_id == prep.id, A.status.in_(["queued", "running"])
+        )
+    )
+    if active and active.snapshot_hash == digest:
+        return active
     if active:
-        active.status='superseded';active.finished_at=now();active.locked_by=None
+        active.status = "superseded"
+        active.finished_at = now()
+        active.locked_by = None
         db.flush()
-    latest=db.scalar(select(A).where(A.preparation_id==prep.id).order_by(A.version.desc()).limit(1))
-    row=A(id=uuid4(),owner_id=owner,preparation_id=prep.id,announcement_id=announcement,
-        version=(latest.version if latest else 0)+1,status='queued',snapshot=value,snapshot_hash=digest)
-    db.add(row);db.flush();return row
+    latest = db.scalar(
+        select(A).where(A.preparation_id == prep.id).order_by(A.version.desc()).limit(1)
+    )
+    row = A(
+        id=uuid4(),
+        owner_id=owner,
+        preparation_id=prep.id,
+        announcement_id=announcement,
+        version=(latest.version if latest else 0) + 1,
+        status="queued",
+        snapshot=value,
+        snapshot_hash=digest,
+    )
+    db.add(row)
+    db.flush()
+    return row
 
 
-def available(db,prep,digest):
-    return db.scalar(select(A).where(A.preparation_id==prep.id,A.owner_id==prep.owner_id,A.status=='ready',
-                                    A.snapshot_hash==digest).order_by(A.version.desc()).limit(1))
+def available(db, prep, digest):
+    return db.scalar(
+        select(A)
+        .where(
+            A.preparation_id == prep.id,
+            A.owner_id == prep.owner_id,
+            A.status == "ready",
+            A.snapshot_hash == digest,
+        )
+        .order_by(A.version.desc())
+        .limit(1)
+    )
 
 
-def status_view(db,owner,announcement):
-    prep=owned_preparation(db,owner,announcement)
-    _,digest=snapshot(db,prep)
-    latest=db.scalar(select(A).where(A.preparation_id==prep.id,A.owner_id==owner).order_by(A.version.desc()).limit(1))
-    good=available(db,prep,digest)
-    if not latest:return {'status':'not_created','readyForDraft':False,'stale':False,'unitCount':0}
-    return {'id':str(latest.id),'version':latest.version,'status':latest.status,'unitCount':latest.unit_count,
-        'readyForDraft':good is not None,'availableDocumentId':str(good.id) if good else None,
-        'stale':latest.snapshot_hash!=digest,'missingInformation':latest.missing_information,
-        'error':latest.error_message,'stage':(latest.diagnostics or {}).get('stage'),
-        'createdAt':latest.created_at.isoformat(),'finishedAt':latest.finished_at.isoformat() if latest.finished_at else None}
+def status_view(db, owner, announcement):
+    prep = owned_preparation(db, owner, announcement)
+    _, digest = snapshot(db, prep)
+    latest = db.scalar(
+        select(A)
+        .where(A.preparation_id == prep.id, A.owner_id == owner)
+        .order_by(A.version.desc())
+        .limit(1)
+    )
+    good = available(db, prep, digest)
+    if not latest:
+        return {
+            "status": "not_created",
+            "readyForDraft": False,
+            "stale": False,
+            "unitCount": 0,
+        }
+    return {
+        "id": str(latest.id),
+        "version": latest.version,
+        "status": latest.status,
+        "unitCount": latest.unit_count,
+        "readyForDraft": good is not None,
+        "availableDocumentId": str(good.id) if good else None,
+        "stale": latest.snapshot_hash != digest,
+        "missingInformation": latest.missing_information,
+        "error": latest.error_message,
+        "stage": (latest.diagnostics or {}).get("stage"),
+        "createdAt": latest.created_at.isoformat(),
+        "finishedAt": latest.finished_at.isoformat() if latest.finished_at else None,
+    }
 
 
 def claim(db):
     # Recover interrupted work; stop retrying after three lost leases.
-    expired=db.scalars(select(A).where(A.status=='running',A.lease_expires_at<now()).with_for_update(skip_locked=True)).all()
+    expired = db.scalars(
+        select(A)
+        .where(A.status == "running", A.lease_expires_at < now())
+        .with_for_update(skip_locked=True)
+    ).all()
     for job in expired:
-        job.status='queued' if job.attempts<3 else 'failed'
-        job.locked_by=None;job.error_message='작업이 중단되어 재시도합니다.' if job.status=='queued' else '반복 중단으로 실패했습니다. 다시 준비해 주세요.'
+        job.status = "queued" if job.attempts < 3 else "failed"
+        job.locked_by = None
+        job.error_message = (
+            "작업이 중단되어 재시도합니다."
+            if job.status == "queued"
+            else "반복 중단으로 실패했습니다. 다시 준비해 주세요."
+        )
     db.flush()
-    row=db.scalar(select(A).where(A.status=='queued').order_by(A.created_at).with_for_update(skip_locked=True).limit(1))
-    if not row:return None
-    row.status='running';row.locked_by=uuid4().hex;row.lease_expires_at=now()+timedelta(seconds=90);row.attempts+=1
-    db.flush();return row.id,row.locked_by
+    row = db.scalar(
+        select(A)
+        .where(A.status == "queued")
+        .order_by(A.created_at)
+        .with_for_update(skip_locked=True)
+        .limit(1)
+    )
+    if not row:
+        return None
+    row.status = "running"
+    row.locked_by = uuid4().hex
+    row.lease_expires_at = now() + timedelta(seconds=90)
+    row.attempts += 1
+    db.flush()
+    return row.id, row.locked_by
 
 
-def heartbeat(db,identifier,token,stage=None):
+def heartbeat(db, identifier, token, stage=None):
     from sqlalchemy import update
-    values={'lease_expires_at':now()+timedelta(seconds=90)}
-    if stage:values['diagnostics']={'stage':stage}
-    return db.execute(update(A).where(A.id==identifier,A.locked_by==token,A.status=='running').values(**values)).rowcount==1
+
+    values = {"lease_expires_at": now() + timedelta(seconds=90)}
+    if stage:
+        values["diagnostics"] = {"stage": stage}
+    return (
+        db.execute(
+            update(A)
+            .where(A.id == identifier, A.locked_by == token, A.status == "running")
+            .values(**values)
+        ).rowcount
+        == 1
+    )
 
 
 def coverage_publishable(payload):
-    assessment=payload.get('selection_validation',{})
-    requirements=assessment.get('requirements',[])
-    if not payload.get('units') or not requirements or assessment.get('extraction_incomplete'):return False
-    return all(r['status']=='supported' or (r['status'] in ('partial','not_found_in_uploaded_sources') and r.get('scan_complete'))
-               for r in requirements)
+    assessment = payload.get("selection_validation", {})
+    requirements = assessment.get("requirements", [])
+    if (
+        not payload.get("units")
+        or not requirements
+        or assessment.get("extraction_incomplete")
+    ):
+        return False
+    return all(
+        r["status"] == "supported"
+        or (
+            r["status"] in ("partial", "not_found_in_uploaded_sources")
+            and r.get("scan_complete")
+        )
+        for r in requirements
+    )
 
 
-def publish(db,identifier,token,payload,evidence):
-    job=db.get(A,identifier)
-    if job is None:return False
-    prep=owned_preparation(db,job.owner_id,job.announcement_id,lock=True)
-    job=db.scalar(select(A).where(A.id==identifier).with_for_update().execution_options(populate_existing=True))
-    if job.status!='running' or job.locked_by!=token:return False
-    _,digest=snapshot(db,prep)
-    if digest!=job.snapshot_hash:
-        job.status='superseded';job.finished_at=now();job.locked_by=None;return False
-    from app.services.company_information.payload import valid_embedding,digest as input_digest
-    valid_versions={x['version_id'] for x in job.snapshot['company']}
-    missing=[]
-    requirements=payload.get('selection_validation',{}).get('requirements',[])
+def publish(db, identifier, token, payload, evidence):
+    job = db.get(A, identifier)
+    if job is None:
+        return False
+    prep = owned_preparation(db, job.owner_id, job.announcement_id, lock=True)
+    job = db.scalar(
+        select(A)
+        .where(A.id == identifier)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if job.status != "running" or job.locked_by != token:
+        return False
+    _, digest = snapshot(db, prep)
+    if digest != job.snapshot_hash:
+        job.status = "superseded"
+        job.finished_at = now()
+        job.locked_by = None
+        return False
+    from app.services.company_information.payload import (
+        valid_embedding,
+        digest as input_digest,
+    )
+
+    valid_versions = {x["version_id"] for x in job.snapshot["company"]}
+    missing = []
+    requirements = payload.get("selection_validation", {}).get("requirements", [])
     for r in requirements:
-        if r['status']!='supported':missing.append(r)
-    for position,unit in enumerate(payload.get('units',[])):
-        if str(unit['owner_id'])!=str(job.owner_id):raise ValueError('Company information owner mismatch')
-        if job.snapshot.get('model') and unit['embedding_model']!=job.snapshot['model']:
-            raise ValueError('A embedding model differs from the source snapshot')
-        valid_embedding({'model':unit['embedding_model'],'dimensions':unit['dimensions'],'embedding':unit['embedding']},None)
-        if input_digest(unit['embedding_text'])!=unit['input_hash']:raise ValueError('Embedding input hash mismatch')
-        refs=[evidence[sid] for sid in unit['source_ids']]
-        if not refs or any(str(r['owner_id'])!=str(job.owner_id) or str(r['version_id']) not in valid_versions for r in refs):
-            raise ValueError('Source reference is outside the fixed upload snapshot')
-        if len(refs)!=1 or unit['body']!=refs[0]['text'] or unit['context']!=refs[0]['context']:
-            raise ValueError('A content must equal its original source and context')
-        original=db.get(DocumentParagraph,UUID(refs[0]['paragraph_id']))
-        if original is None or str(original.version_id)!=str(refs[0]['version_id']) or original.content!=unit['body'] or original.embedding_text!=unit['context']:
-            raise ValueError('Published A does not match the stored original paragraph')
-        expected_input=original.embedding_text if original.content in original.embedding_text else original.content+'\n'+original.embedding_text
-        if unit['embedding_text']!=expected_input:raise ValueError('A vector input differs from the original context')
-        source_doc=next((s['document_id'] for s in job.snapshot['company'] if s['version_id']==str(original.version_id)),None)
-        if str(refs[0]['document_id'])!=source_doc:raise ValueError('Source document/version mismatch')
-        db.add(Unit(id=uuid4(),document_id=job.id,owner_id=job.owner_id,position=position,
-            content=unit['body'],context=unit['context'],embedding_text=unit['embedding_text'],input_hash=unit['input_hash'],
-            embedding_model=unit['embedding_model'],dimensions=unit['dimensions'],embedding=unit['embedding'],
-            source_refs=refs,requirement_links=unit['requirement_links']))
-    job.unit_count=len(payload.get('units',[]));job.requirements=requirements;job.missing_information=missing
-    job.status='ready' if coverage_publishable(payload) else 'needs_review'
-    job.error_message=None if job.status=='ready' else '요구사항 또는 근거 확인이 끝나지 않았습니다. 진단을 확인한 뒤 다시 준비해 주세요.'
-    job.finished_at=now();job.locked_by=None;job.lease_expires_at=None
-    job.diagnostics={'stage':job.status,'selection_validation':payload.get('selection_validation',{})}
-    db.flush();return True
+        if r["status"] != "supported":
+            missing.append(r)
+    for position, unit in enumerate(payload.get("units", [])):
+        if str(unit["owner_id"]) != str(job.owner_id):
+            raise ValueError("Company information owner mismatch")
+        if (
+            job.snapshot.get("model")
+            and unit["embedding_model"] != job.snapshot["model"]
+        ):
+            raise ValueError("A embedding model differs from the source snapshot")
+        valid_embedding(
+            {
+                "model": unit["embedding_model"],
+                "dimensions": unit["dimensions"],
+                "embedding": unit["embedding"],
+            },
+            None,
+        )
+        if input_digest(unit["embedding_text"]) != unit["input_hash"]:
+            raise ValueError("Embedding input hash mismatch")
+        refs = [evidence[sid] for sid in unit["source_ids"]]
+        if not refs or any(
+            str(r["owner_id"]) != str(job.owner_id)
+            or str(r["version_id"]) not in valid_versions
+            for r in refs
+        ):
+            raise ValueError("Source reference is outside the fixed upload snapshot")
+        if (
+            len(refs) != 1
+            or unit["body"] != refs[0]["text"]
+            or unit["context"] != refs[0]["context"]
+        ):
+            raise ValueError("A content must equal its original source and context")
+        original = db.get(DocumentParagraph, UUID(refs[0]["paragraph_id"]))
+        if (
+            original is None
+            or str(original.version_id) != str(refs[0]["version_id"])
+            or original.content != unit["body"]
+            or original.embedding_text != unit["context"]
+        ):
+            raise ValueError("Published A does not match the stored original paragraph")
+        expected_input = (
+            original.embedding_text
+            if original.content in original.embedding_text
+            else original.content + "\n" + original.embedding_text
+        )
+        if unit["embedding_text"] != expected_input:
+            raise ValueError("A vector input differs from the original context")
+        source_doc = next(
+            (
+                s["document_id"]
+                for s in job.snapshot["company"]
+                if s["version_id"] == str(original.version_id)
+            ),
+            None,
+        )
+        if str(refs[0]["document_id"]) != source_doc:
+            raise ValueError("Source document/version mismatch")
+        db.add(
+            Unit(
+                id=uuid4(),
+                document_id=job.id,
+                owner_id=job.owner_id,
+                position=position,
+                content=unit["body"],
+                context=unit["context"],
+                embedding_text=unit["embedding_text"],
+                input_hash=unit["input_hash"],
+                embedding_model=unit["embedding_model"],
+                dimensions=unit["dimensions"],
+                embedding=unit["embedding"],
+                source_refs=refs,
+                requirement_links=unit["requirement_links"],
+            )
+        )
+    job.unit_count = len(payload.get("units", []))
+    job.requirements = requirements
+    job.missing_information = missing
+    job.status = "ready" if coverage_publishable(payload) else "needs_review"
+    job.error_message = (
+        None
+        if job.status == "ready"
+        else "요구사항 또는 근거 확인이 끝나지 않았습니다. 진단을 확인한 뒤 다시 준비해 주세요."
+    )
+    job.finished_at = now()
+    job.locked_by = None
+    job.lease_expires_at = None
+    job.diagnostics = {
+        "stage": job.status,
+        "selection_validation": payload.get("selection_validation", {}),
+    }
+    db.flush()
+    return True
 
 
-def process_job(identifier,token,session_factory,*,builder=None):
-    from app.services.company_information.builder import run_chain,load_corpus,load_notice_corpus,model_request
+def process_job(identifier, token, session_factory, *, builder=None):
+    from app.services.company_information.builder import (
+        run_chain,
+        load_corpus,
+        load_notice_corpus,
+        model_request,
+    )
     from app.services.company_information.retrieval import hierarchical_compare
     from app.services.summary_embedding import embed_summary
     from app.services.notice_store import storage_root
+
     with session_factory() as db:
-        job=db.get(A,identifier)
-        if job is None or job.locked_by!=token:return
-        owner,announcement,fingerprint,prep_id=job.owner_id,job.announcement_id,job.snapshot_hash,job.preparation_id
-        prep=owned_preparation(db,owner,announcement)
-        current,current_hash=snapshot(db,prep,verify_vectors=True)
+        job = db.get(A, identifier)
+        if job is None or job.locked_by != token:
+            return
+        owner, announcement, fingerprint, prep_id = (
+            job.owner_id,
+            job.announcement_id,
+            job.snapshot_hash,
+            job.preparation_id,
+        )
+        prep = owned_preparation(db, owner, announcement)
+        current, current_hash = snapshot(db, prep, verify_vectors=True)
         validate_snapshot(current)
-        if fingerprint!=current_hash:
-            job.status='superseded';job.locked_by=None;job.finished_at=now();db.commit();return
-        ids=[UUID(x['document_id']) for x in current['company']]
-        args=SimpleNamespace(announcement_id=announcement,top_k=3,preview_length=0,
-            chain_max_sections=int(os.getenv('COMPANY_INFORMATION_MAX_SECTIONS','8')),
-            generation_context=int(os.getenv('COMPANY_INFORMATION_CONTEXT','8192')),
-            generation_attempts=2,preview_md=False,validation_max_calls=int(os.getenv('COMPANY_INFORMATION_VALIDATION_CALLS','12')),
-            validation_seconds=float(os.getenv('COMPANY_INFORMATION_VALIDATION_SECONDS','180')),
-            request_timeout_seconds=float(os.getenv('COMPANY_INFORMATION_REQUEST_TIMEOUT','45')),
-            output=storage_root()/'company-information'/str(owner)/str(prep_id)/str(identifier),validation_manifest=None)
+        if fingerprint != current_hash:
+            job.status = "superseded"
+            job.locked_by = None
+            job.finished_at = now()
+            db.commit()
+            return
+        ids = [UUID(x["document_id"]) for x in current["company"]]
+        args = SimpleNamespace(
+            announcement_id=announcement,
+            top_k=3,
+            preview_length=0,
+            chain_max_sections=int(os.getenv("COMPANY_INFORMATION_MAX_SECTIONS", "8")),
+            generation_context=int(os.getenv("COMPANY_INFORMATION_CONTEXT", "8192")),
+            generation_attempts=2,
+            preview_md=False,
+            validation_max_calls=int(
+                os.getenv("COMPANY_INFORMATION_VALIDATION_CALLS", "12")
+            ),
+            validation_seconds=float(
+                os.getenv("COMPANY_INFORMATION_VALIDATION_SECONDS", "180")
+            ),
+            request_timeout_seconds=float(
+                os.getenv("COMPANY_INFORMATION_REQUEST_TIMEOUT", "45")
+            ),
+            output=storage_root()
+            / "company-information"
+            / str(owner)
+            / str(prep_id)
+            / str(identifier),
+            validation_manifest=None,
+        )
         # Materialize only primitive records; release DB sessions before any inference.
-        reports=[hierarchical_compare(db.connection(),did,args) for did in ids]
-        for report in reports:report['owner_id']=str(owner)
-        corpus=load_corpus(db.connection(),ids);notices=load_notice_corpus(db.connection(),reports)
+        reports = [hierarchical_compare(db.connection(), did, args) for did in ids]
+        for report in reports:
+            report["owner_id"] = str(owner)
+        corpus = load_corpus(db.connection(), ids)
+        notices = load_notice_corpus(db.connection(), reports)
+
     def check(stage):
         with session_factory() as db:
-            if not heartbeat(db,identifier,token,stage):raise RuntimeError('회사정보 작업이 취소되거나 대체되었습니다.')
+            if not heartbeat(db, identifier, token, stage):
+                raise RuntimeError("회사정보 작업이 취소되거나 대체되었습니다.")
             db.commit()
-    def generate(stage,payload,schema):
-        check(stage);return model_request(stage,payload,schema,args)
+
+    def generate(stage, payload, schema):
+        check(stage)
+        return model_request(stage, payload, schema, args)
+
     def embed(value):
-        check('embedding');return embed_summary(value)
-    check('selecting_sources')
-    (builder or run_chain)(reports,corpus,args,generate=generate,embed=embed,notice_corpus=notices)
-    payload=json.loads((args.output/'company_information.json').read_text(encoding='utf-8'))
-    evidence=json.loads((args.output/'evidence.json').read_text(encoding='utf-8'))['sources']
+        check("embedding")
+        return embed_summary(value)
+
+    check("selecting_sources")
+    (builder or run_chain)(
+        reports, corpus, args, generate=generate, embed=embed, notice_corpus=notices
+    )
+    payload = json.loads(
+        (args.output / "company_information.json").read_text(encoding="utf-8")
+    )
+    evidence = json.loads((args.output / "evidence.json").read_text(encoding="utf-8"))[
+        "sources"
+    ]
     with session_factory() as db:
-        publish(db,identifier,token,payload,evidence);db.commit()
+        publish(db, identifier, token, payload, evidence)
+        db.commit()
 
 
-def search_units(db,owner,announcement,query_vector,model,limit=5):
-    prep=owned_preparation(db,owner,announcement)
-    _,digest=snapshot(db,prep);job=available(db,prep,digest)
-    if job is None:raise HTTPException(409,'최신 자료로 회사정보 준비를 먼저 완료해 주세요.')
-    if not query_vector or any(not math.isfinite(float(x)) for x in query_vector) or not any(query_vector):raise HTTPException(422,'유효하지 않은 검색 벡터입니다.')
-    distance=Unit.embedding.cosine_distance(query_vector)
-    compatible=db.scalar(select(func.count()).select_from(Unit).where(Unit.document_id==job.id,Unit.owner_id==owner,Unit.embedding_model==model,Unit.dimensions==len(query_vector)))
-    if not compatible:raise HTTPException(422,'검색 벡터의 모델·차원이 회사정보 임베딩과 일치하지 않습니다.')
-    rows=db.execute(select(Unit,(1-distance).label('similarity')).where(Unit.document_id==job.id,Unit.owner_id==owner,
-        Unit.embedding_model==model,Unit.dimensions==len(query_vector)).order_by(distance,Unit.position).limit(limit)).all()
-    return {'documentId':str(job.id),'version':job.version,'missingInformation':job.missing_information,
-        'items':[{'id':str(u.id),'content':u.content,'context':u.context,'similarity':float(score),
-                  'sourceRefs':u.source_refs,'requirementLinks':u.requirement_links} for u,score in rows]}
+def search_units(db, owner, announcement, query_vector, model, limit=5):
+    prep = owned_preparation(db, owner, announcement)
+    _, digest = snapshot(db, prep)
+    job = available(db, prep, digest)
+    if job is None:
+        raise HTTPException(409, "최신 자료로 회사정보 준비를 먼저 완료해 주세요.")
+    if (
+        not query_vector
+        or any(not math.isfinite(float(x)) for x in query_vector)
+        or not any(query_vector)
+    ):
+        raise HTTPException(422, "유효하지 않은 검색 벡터입니다.")
+    distance = Unit.embedding.cosine_distance(query_vector)
+    compatible = db.scalar(
+        select(func.count())
+        .select_from(Unit)
+        .where(
+            Unit.document_id == job.id,
+            Unit.owner_id == owner,
+            Unit.embedding_model == model,
+            Unit.dimensions == len(query_vector),
+        )
+    )
+    if not compatible:
+        raise HTTPException(
+            422, "검색 벡터의 모델·차원이 회사정보 임베딩과 일치하지 않습니다."
+        )
+    rows = db.execute(
+        select(Unit, (1 - distance).label("similarity"))
+        .where(
+            Unit.document_id == job.id,
+            Unit.owner_id == owner,
+            Unit.embedding_model == model,
+            Unit.dimensions == len(query_vector),
+        )
+        .order_by(distance, Unit.position)
+        .limit(limit)
+    ).all()
+    return {
+        "documentId": str(job.id),
+        "version": job.version,
+        "missingInformation": job.missing_information,
+        "items": [
+            {
+                "id": str(u.id),
+                "content": u.content,
+                "context": u.context,
+                "similarity": float(score),
+                "sourceRefs": u.source_refs,
+                "requirementLinks": u.requirement_links,
+            }
+            for u, score in rows
+        ],
+    }
