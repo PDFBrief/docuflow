@@ -90,7 +90,9 @@ async def upload(
 ):
     private(response)
     try:
-        return await run_pipeline(db, upload_document, user_id, announcement_id, file, relative_path)
+        return await run_pipeline(
+            db, upload_document, user_id, announcement_id, file, relative_path
+        )
     except (SQLAlchemyError, OSError, httpx.HTTPError, RuntimeError, ValueError):
         await db.rollback()
         raise HTTPException(

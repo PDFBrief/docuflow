@@ -1,4 +1,5 @@
 """Stored whole/page/paragraph retrieval, shared by API jobs and scripts."""
+
 import math
 from sqlalchemy import text
 
@@ -93,7 +94,9 @@ def preview(value, length):
     return " ".join((value or "").split())[:length]
 
 
-def compare(connection, document_id, announcement_id, top_k, preview_length, excluded_hashes=()):
+def compare(
+    connection, document_id, announcement_id, top_k, preview_length, excluded_hashes=()
+):
     document = (
         connection.execute(
             text("""
@@ -130,7 +133,9 @@ def compare(connection, document_id, announcement_id, top_k, preview_length, exc
         .all()
     )
     if not rows:
-        print("비교 가능한 업로드 전체 문서 벡터가 없습니다. 전체 임베딩 완료 여부를 확인하세요.")
+        print(
+            "비교 가능한 업로드 전체 문서 벡터가 없습니다. 전체 임베딩 완료 여부를 확인하세요."
+        )
         return []
     embedding_id = None
     rank = 0
@@ -138,10 +143,14 @@ def compare(connection, document_id, announcement_id, top_k, preview_length, exc
     for row in rows:
         if embedding_id != row["uploaded_embedding_id"]:
             embedding_id, rank = row["uploaded_embedding_id"], 0
-            print(f"\n[문서 후보: 전체 임베딩 비교] 모델={row['embedding_model']}, "
-                  f"model_id={row['model_id']}, revision={row['revision']}, 차원={row['dimensions']}")
+            print(
+                f"\n[문서 후보: 전체 임베딩 비교] 모델={row['embedding_model']}, "
+                f"model_id={row['model_id']}, revision={row['revision']}, 차원={row['dimensions']}"
+            )
             print(f"  업로드 version_id={row['version_id']}")
-            print(f"  업로드 전체 요약: {preview(row['summary'], preview_length) or '(저장된 요약 없음)'}")
+            print(
+                f"  업로드 전체 요약: {preview(row['summary'], preview_length) or '(저장된 요약 없음)'}"
+            )
         if row["notice_document_id"] is None:
             print("  같은 모델 등록·차원의 공고 전체 문서 벡터가 없습니다.")
             continue
@@ -151,56 +160,123 @@ def compare(connection, document_id, announcement_id, top_k, preview_length, exc
             continue
         rank += 1
         candidates.append({**dict(row), "announcement_id": announcement_id})
-        print(f"  {rank}위 후보 | 코사인 유사도 {similarity:.6f} | {row['notice_name']}")
-        print(f"    document_id={row['notice_document_id']} / version_id={row['notice_version_id']}")
-        print(f"    공고 전체 요약: {preview(row['notice_summary'], preview_length) or '(저장된 요약 없음)'}")
-    print("\n위 결과는 다음 단계로 넘길 문서 후보입니다. 점수 임계값은 적용하지 않습니다.")
+        print(
+            f"  {rank}위 후보 | 코사인 유사도 {similarity:.6f} | {row['notice_name']}"
+        )
+        print(
+            f"    document_id={row['notice_document_id']} / version_id={row['notice_version_id']}"
+        )
+        print(
+            f"    공고 전체 요약: {preview(row['notice_summary'], preview_length) or '(저장된 요약 없음)'}"
+        )
+    print(
+        "\n위 결과는 다음 단계로 넘길 문서 후보입니다. 점수 임계값은 적용하지 않습니다."
+    )
     return candidates
 
 
 def hierarchical_compare(connection, document_id, args):
-    whole = compare(connection, document_id, args.announcement_id, args.top_k, args.preview_length, getattr(args, 'excluded_hashes', ()))
-    report = {'document_id': document_id, 'announcement_id': args.announcement_id, 'document_matches': whole, 'page_matches': [],
-              'paragraph_matches': [], 'missing': []}
+    whole = compare(
+        connection,
+        document_id,
+        args.announcement_id,
+        args.top_k,
+        args.preview_length,
+        getattr(args, "excluded_hashes", ()),
+    )
+    report = {
+        "document_id": document_id,
+        "announcement_id": args.announcement_id,
+        "document_matches": whole,
+        "page_matches": [],
+        "paragraph_matches": [],
+        "missing": [],
+    }
     groups = {}
     for match in whole:
-        groups.setdefault(match['uploaded_embedding_id'], []).append(match)
+        groups.setdefault(match["uploaded_embedding_id"], []).append(match)
     if not groups:
-        report['missing'].append('no_comparable_whole_document_vectors')
+        report["missing"].append("no_comparable_whole_document_vectors")
     for matches in groups.values():
         first = matches[0]
-        params = {'company_version': first['version_id'], 'model': first['embedding_model'],
-                  'dimensions': first['dimensions'], 'top_k': args.top_k,
-                  'versions': list(dict.fromkeys(r['notice_version_id'] for r in matches))}
+        params = {
+            "company_version": first["version_id"],
+            "model": first["embedding_model"],
+            "dimensions": first["dimensions"],
+            "top_k": args.top_k,
+            "versions": list(dict.fromkeys(r["notice_version_id"] for r in matches)),
+        }
         pages = connection.execute(PAGE_SQL, params).mappings().all()
-        valid_pages = [dict(r) for r in pages if r['notice_version_id'] is not None
-                       and math.isfinite(float(r['similarity']))]
+        valid_pages = [
+            dict(r)
+            for r in pages
+            if r["notice_version_id"] is not None
+            and math.isfinite(float(r["similarity"]))
+        ]
         if not valid_pages:
-            report['missing'].append(f'no_comparable_page_vectors:{first["model_id"]}')
+            report["missing"].append(f'no_comparable_page_vectors:{first["model_id"]}')
         for page in valid_pages:
-            page.update(company_document_id=document_id, company_version_id=first['version_id'],
-                        model=first['embedding_model'], dimensions=first['dimensions'])
-            report['page_matches'].append(page)
-            print(f"  [페이지 후보] B {page['company_page']}쪽 ↔ A {page['notice_page']}쪽 "
-                  f"cosine={page['similarity']:.6f}")
-            paragraphs = connection.execute(PARAGRAPH_SQL, {
-                **params, 'company_page': page['company_page'],
-                'notice_version': page['notice_version_id'], 'notice_page': page['notice_page'],
-            }).mappings().all()
-            valid = [dict(r) for r in paragraphs if r['company_paragraph_id'] is not None
-                     and math.isfinite(float(r['similarity']))]
+            page.update(
+                company_document_id=document_id,
+                company_version_id=first["version_id"],
+                model=first["embedding_model"],
+                dimensions=first["dimensions"],
+            )
+            report["page_matches"].append(page)
+            print(
+                f"  [페이지 후보] B {page['company_page']}쪽 ↔ A {page['notice_page']}쪽 "
+                f"cosine={page['similarity']:.6f}"
+            )
+            paragraphs = (
+                connection.execute(
+                    PARAGRAPH_SQL,
+                    {
+                        **params,
+                        "company_page": page["company_page"],
+                        "notice_version": page["notice_version_id"],
+                        "notice_page": page["notice_page"],
+                    },
+                )
+                .mappings()
+                .all()
+            )
+            valid = [
+                dict(r)
+                for r in paragraphs
+                if r["company_paragraph_id"] is not None
+                and math.isfinite(float(r["similarity"]))
+            ]
             if not valid:
-                report['missing'].append(f'no_comparable_paragraph_vectors:{page["notice_version_id"]}:{page["notice_page"]}')
-            notice_name = next(r['notice_name'] for r in matches if r['notice_version_id']==page['notice_version_id'])
+                report["missing"].append(
+                    f'no_comparable_paragraph_vectors:{page["notice_version_id"]}:{page["notice_page"]}'
+                )
+            notice_name = next(
+                r["notice_name"]
+                for r in matches
+                if r["notice_version_id"] == page["notice_version_id"]
+            )
             for paragraph in valid:
-                paragraph.update(company_document_id=document_id, company_version_id=first['version_id'],
-                                 company_name=first['name'], owner_id=first['owner_id'],
-                                 company_page=page['company_page'], notice_name=notice_name,
-                                 notice_version_id=page['notice_version_id'], notice_page=page['notice_page'],
-                                 document_score=next(r['similarity'] for r in matches if r['notice_version_id']==page['notice_version_id']),
-                                 page_score=page['similarity'], model=first['embedding_model'])
-            report['paragraph_matches'].extend(valid)
-        print(f"  페이지 후보 {len(valid_pages)}개 / 누적 단락 근거 후보 {len(report['paragraph_matches'])}개")
+                paragraph.update(
+                    company_document_id=document_id,
+                    company_version_id=first["version_id"],
+                    company_name=first["name"],
+                    owner_id=first["owner_id"],
+                    company_page=page["company_page"],
+                    notice_name=notice_name,
+                    notice_version_id=page["notice_version_id"],
+                    notice_page=page["notice_page"],
+                    document_score=next(
+                        r["similarity"]
+                        for r in matches
+                        if r["notice_version_id"] == page["notice_version_id"]
+                    ),
+                    page_score=page["similarity"],
+                    model=first["embedding_model"],
+                )
+            report["paragraph_matches"].extend(valid)
+        print(
+            f"  페이지 후보 {len(valid_pages)}개 / 누적 단락 근거 후보 {len(report['paragraph_matches'])}개"
+        )
     return report
 
 
@@ -208,15 +284,20 @@ def evidence_groups(reports):
     """Keep owners separate; deduplicate the same paragraph found via several paths."""
     owners = {}
     for report in reports:
-        for row in report['paragraph_matches']:
-            owner = owners.setdefault(str(row['owner_id']), {})
-            key = (str(row['notice_version_id']), str(row['notice_paragraph_id']))
-            group = owner.setdefault(key, {'notice_content': row['notice_content'],
-                'notice_name': row['notice_name'], 'notice_page': row['notice_page'], 'evidence': {}})
-            paragraph_id = str(row['company_paragraph_id'])
-            previous = group['evidence'].get(paragraph_id)
-            if previous is None or row['similarity'] > previous['similarity']:
-                group['evidence'][paragraph_id] = row
+        for row in report["paragraph_matches"]:
+            owner = owners.setdefault(str(row["owner_id"]), {})
+            key = (str(row["notice_version_id"]), str(row["notice_paragraph_id"]))
+            group = owner.setdefault(
+                key,
+                {
+                    "notice_content": row["notice_content"],
+                    "notice_name": row["notice_name"],
+                    "notice_page": row["notice_page"],
+                    "evidence": {},
+                },
+            )
+            paragraph_id = str(row["company_paragraph_id"])
+            previous = group["evidence"].get(paragraph_id)
+            if previous is None or row["similarity"] > previous["similarity"]:
+                group["evidence"][paragraph_id] = row
     return owners
-
-

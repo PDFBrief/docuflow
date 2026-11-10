@@ -16,7 +16,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.util.concurrency import greenlet_spawn
 
 from app.services.llm.loader import Ollama
-from app.services.model_concurrency import InferenceLimiter, async_inference_slot, inference_slot
+from app.services.model_concurrency import (
+    InferenceLimiter,
+    async_inference_slot,
+    inference_slot,
+)
 from app.services.pipeline_runtime import blocking_work, run_pipeline
 from app.services.summary_embedding import embed_summary
 
@@ -45,7 +49,9 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
                 entered.set()
                 await release.wait()
                 return httpx.Response(200, json={"done": True, "response": "summary"})
-            return httpx.Response(200, json={"model": "bge-m3:latest", "embeddings": [[0.1, 0.2]]})
+            return httpx.Response(
+                200, json={"model": "bge-m3:latest", "embeddings": [[0.1, 0.2]]}
+            )
 
         real_client = httpx.AsyncClient
 
@@ -54,9 +60,12 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
             model = Ollama("fixture", "http://fixture", 2048, 0, "1m", 5)
             return embed_summary(model.summarize(text))
 
-        with patch("httpx.AsyncClient", side_effect=lambda **kwargs: real_client(
-            **kwargs, transport=httpx.MockTransport(respond)
-        )), patch("httpx.Client", side_effect=AssertionError("sync HTTP used")):
+        with patch(
+            "httpx.AsyncClient",
+            side_effect=lambda **kwargs: real_client(
+                **kwargs, transport=httpx.MockTransport(respond)
+            ),
+        ), patch("httpx.Client", side_effect=AssertionError("sync HTTP used")):
             task = asyncio.create_task(run_pipeline(AdaptedFixture(), pipeline))
             try:
                 await asyncio.wait_for(entered.wait(), 2)
@@ -121,9 +130,9 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
             release.wait(2)
             finished.append(True)
 
-        task = asyncio.create_task(run_pipeline(
-            AdaptedFixture(), lambda db: blocking_work(ocr)
-        ))
+        task = asyncio.create_task(
+            run_pipeline(AdaptedFixture(), lambda db: blocking_work(ocr))
+        )
         try:
             self.assertTrue(await asyncio.to_thread(started.wait, 1))
             task.cancel()
@@ -137,6 +146,7 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_attachment_tasks_are_bounded_and_cancelled_cleanly(self):
         from app.services.notice_collection import attachment_results_async
+
         active = peak = 0
         two_started, release = asyncio.Event(), asyncio.Event()
 
@@ -153,11 +163,17 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
                 active -= 1
 
         async def consume():
-            return [row async for row in attachment_results_async(
-                {str(i): "notice" for i in range(10)}, threading.Event(), 2
-            )]
+            return [
+                row
+                async for row in attachment_results_async(
+                    {str(i): "notice" for i in range(10)}, threading.Event(), 2
+                )
+            ]
 
-        with patch("app.services.notice_collection.process_attachment_job_async", side_effect=process):
+        with patch(
+            "app.services.notice_collection.process_attachment_job_async",
+            side_effect=process,
+        ):
             task = asyncio.create_task(consume())
             await asyncio.wait_for(two_started.wait(), 2)
             self.assertEqual(active, 2)
@@ -188,15 +204,25 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
         with patch("app.services.notice_collection.Session") as session, patch(
             "app.services.notice_collection.fetch_notice_snapshot",
             new=AsyncMock(return_value={"total": 1, "rows": ["notice"]}),
-        ), patch("app.services.notice_collection.normalize_notice", return_value=NS(
-            id="notice", files=[NS(downloadUrl="https://www.bizinfo.go.kr/file")]
-        )), patch("app.services.notice_collection.upsert_notice", return_value=[NS(id=key) for key in ("a", "b", "c")]), patch(
-            "app.services.notice_collection.process_attachment_job_async", side_effect=process
-        ), patch("app.services.notice_collection.backfill_notice_paragraphs_async", new=AsyncMock(return_value={})):
+        ), patch(
+            "app.services.notice_collection.normalize_notice",
+            return_value=NS(
+                id="notice", files=[NS(downloadUrl="https://www.bizinfo.go.kr/file")]
+            ),
+        ), patch(
+            "app.services.notice_collection.upsert_notice",
+            return_value=[NS(id=key) for key in ("a", "b", "c")],
+        ), patch(
+            "app.services.notice_collection.process_attachment_job_async",
+            side_effect=process,
+        ), patch(
+            "app.services.notice_collection.backfill_notice_paragraphs_async",
+            new=AsyncMock(return_value={}),
+        ):
             session.return_value.__enter__.return_value = db
-            result = await greenlet_spawn(lambda: adapted_call(
-                collect_notices, _connection=connection
-            ))
+            result = await greenlet_spawn(
+                lambda: adapted_call(collect_notices, _connection=connection)
+            )
         self.assertCountEqual(visited, ["a", "b", "c"])
         self.assertEqual(result["status"], "partial")
         self.assertEqual(result["downloaded"], 3)
@@ -217,16 +243,27 @@ class AsyncUploadDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.connection.close)
         self.transaction = await self.connection.begin()
         self.addAsyncCleanup(self.transaction.rollback)
-        self.db = AsyncSession(bind=self.connection, expire_on_commit=False,
-                               join_transaction_mode="create_savepoint")
+        self.db = AsyncSession(
+            bind=self.connection,
+            expire_on_commit=False,
+            join_transaction_mode="create_savepoint",
+        )
         self.addAsyncCleanup(self.db.close)
         self.owner, self.notice = uuid4(), "ASYNC_TEST_" + uuid4().hex
-        self.db.add_all([
-            User(id=self.owner, username="async-" + self.owner.hex, password_hash="fixture"),
-            Announcement(id=self.notice, title="Async upload fixture"),
-        ])
+        self.db.add_all(
+            [
+                User(
+                    id=self.owner,
+                    username="async-" + self.owner.hex,
+                    password_hash="fixture",
+                ),
+                Announcement(id=self.notice, title="Async upload fixture"),
+            ]
+        )
         await self.db.flush()
-        await self.db.run_sync(lambda db: ensure_preparation(db, self.owner, self.notice))
+        await self.db.run_sync(
+            lambda db: ensure_preparation(db, self.owner, self.notice)
+        )
         await self.db.commit()
 
         async def db_override():
@@ -240,13 +277,16 @@ class AsyncUploadDatabaseTests(unittest.IsolatedAsyncioTestCase):
         env = patch.dict(os.environ, {"DOCUMENT_STORAGE_PATH": self.directory.name})
         env.start()
         self.addCleanup(env.stop)
-        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app, raise_app_exceptions=False),
-                                       base_url="http://test")
+        self.client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app, raise_app_exceptions=False),
+            base_url="http://test",
+        )
         self.addAsyncCleanup(self.client.aclose)
 
     async def upload(self, *, fail=False):
         from app.models import EmbeddingModel
         from app.services.text_extractor import TextBlock
+
         model = await self.db.get(EmbeddingModel, "document-summary-bge-m3")
         dimensions = model.dimensions if model is not None else 4
         self.endpoints = []
@@ -255,18 +295,38 @@ class AsyncUploadDatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.endpoints.append(request.url.path)
             await asyncio.sleep(0)
             if request.url.path == "/api/generate":
-                return httpx.Response(200, json={"done": True, "response": "지원 요건 요약"})
-            return httpx.Response(503 if fail else 200, json={
-                "model": os.getenv("SUMMARY_EMBEDDING_MODEL", "bge-m3:latest"),
-                "embeddings": [[0.1] * dimensions],
-            })
+                return httpx.Response(
+                    200, json={"done": True, "response": "지원 요건 요약"}
+                )
+            return httpx.Response(
+                503 if fail else 200,
+                json={
+                    "model": os.getenv("SUMMARY_EMBEDDING_MODEL", "bge-m3:latest"),
+                    "embeddings": [[0.1] * dimensions],
+                },
+            )
 
         real_client = httpx.AsyncClient
-        with patch("app.services.preparations.extract_document_content", return_value=[
-            TextBlock(None, None, None, 0, "지원 요건과 제출 서류에 관한 원문입니다.", page_index=0)
-        ]), patch("httpx.AsyncClient", side_effect=lambda **kwargs: real_client(
-            **kwargs, transport=httpx.MockTransport(respond)
-        )), patch("httpx.Client", side_effect=AssertionError("sync HTTP used")):
+        with patch(
+            "app.services.preparations.extract_document_content",
+            return_value=[
+                TextBlock(
+                    None,
+                    None,
+                    None,
+                    0,
+                    "지원 요건과 제출 서류에 관한 원문입니다.",
+                    page_index=0,
+                )
+            ],
+        ), patch(
+            "httpx.AsyncClient",
+            side_effect=lambda **kwargs: real_client(
+                **kwargs, transport=httpx.MockTransport(respond)
+            ),
+        ), patch(
+            "httpx.Client", side_effect=AssertionError("sync HTTP used")
+        ):
             return await self.client.post(
                 f"/api/preparations/{self.notice}/documents",
                 files={"file": ("fixture.pdf", b"%PDF-fixture", "application/pdf")},
@@ -274,21 +334,44 @@ class AsyncUploadDatabaseTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_async_upload_saves_all_three_vector_stages(self):
         from app.models import DocumentVersion
+
         response = await self.upload()
         self.assertEqual(response.status_code, 200, response.text)
         from app.models import Document
-        version = await self.db.scalar(select(DocumentVersion).join(Document).where(Document.owner_id == self.owner))
-        for marker in ("page_summary_embedding", "summary_embedding", "paragraph_embedding"):
+
+        version = await self.db.scalar(
+            select(DocumentVersion)
+            .join(Document)
+            .where(Document.owner_id == self.owner)
+        )
+        for marker in (
+            "page_summary_embedding",
+            "summary_embedding",
+            "paragraph_embedding",
+        ):
             self.assertEqual(version.artifacts[marker]["status"], "completed")
         from app.services.document_readiness import completed_embedding_version_ids
-        self.assertIn(version.id, await self.db.run_sync(completed_embedding_version_ids))
-        self.assertEqual(self.endpoints[:4], ["/api/generate", "/api/embed", "/api/generate", "/api/embed"])
+
+        self.assertIn(
+            version.id, await self.db.run_sync(completed_embedding_version_ids)
+        )
+        self.assertEqual(
+            self.endpoints[:4],
+            ["/api/generate", "/api/embed", "/api/generate", "/api/embed"],
+        )
         self.assertGreaterEqual(self.endpoints.count("/api/embed"), 3)
 
     async def test_failed_inference_rolls_back_upload_and_removes_original(self):
         from app.models import Document
+
         response = await self.upload(fail=True)
         self.assertGreaterEqual(response.status_code, 500)
-        count = await self.db.scalar(select(func.count()).select_from(Document).where(Document.owner_id == self.owner))
+        count = await self.db.scalar(
+            select(func.count())
+            .select_from(Document)
+            .where(Document.owner_id == self.owner)
+        )
         self.assertEqual(count, 0)
-        self.assertEqual([p for p in Path(self.directory.name).rglob("*") if p.is_file()], [])
+        self.assertEqual(
+            [p for p in Path(self.directory.name).rglob("*") if p.is_file()], []
+        )

@@ -9,7 +9,9 @@ from app.services.notice_collection import collect_notices
 
 class CollectionPipelineTests(unittest.TestCase):
     def setUp(self):
-        backfill = patch('app.services.notice_collection.backfill_notice_paragraphs', return_value={})
+        backfill = patch(
+            "app.services.notice_collection.backfill_notice_paragraphs", return_value={}
+        )
         self.backfill = backfill.start()
         self.addCleanup(backfill.stop)
 

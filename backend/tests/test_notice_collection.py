@@ -211,10 +211,17 @@ class NoticePersistenceTests(unittest.TestCase):
         now = datetime.now(timezone.utc)
         url = "https://www.bizinfo.go.kr/cmm/fms/getImageFile.do?atchFileId=FILE_TEST&fileSn=0&downloadToken="
         doc = upsert_notice(self.db, {**self.raw, "flpthNm": url + "old"}, now)[0]
-        version = persist_download(self.db, doc, dict(
-            sha256="a" * 64, storage_key="tests/token.pdf",
-            mime_type="application/pdf", byte_size=10,
-        ), now)
+        version = persist_download(
+            self.db,
+            doc,
+            dict(
+                sha256="a" * 64,
+                storage_key="tests/token.pdf",
+                mime_type="application/pdf",
+                byte_size=10,
+            ),
+            now,
+        )
         version.artifacts = {"summary_embedding": {"status": "completed"}}
         original_id, version_id = doc.id, version.id
         self.db.commit()

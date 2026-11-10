@@ -78,7 +78,8 @@ class ChatTests(unittest.TestCase):
         self.owner = self.users[0]
         history = self.client.get(self.path()).json()
         self.assertEqual(
-            [m["content"] for m in history["messages"] if m["role"] == "user"], ["only A for user1"]
+            [m["content"] for m in history["messages"] if m["role"] == "user"],
+            ["only A for user1"],
         )
         self.assertTrue(history["agentAvailable"])
 
@@ -88,6 +89,14 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(self.send(client_id=key).json()["id"], first["id"])
         self.assertEqual(self.send("changed", client_id=key).status_code, 409)
         self.model.chat.assert_called_once()
+        tool = self.model.chat.call_args.kwargs["tools"][0]
+        self.assertEqual(tool.context.user_id, self.owner)
+        self.assertEqual(tool.context.announcement_id, self.notices[0])
+        self.assertEqual(str(tool.context.request_id), key)
+        self.assertEqual(
+            str(tool.context.conversation_id),
+            self.client.get(self.path()).json()["conversationId"],
+        )
         self.assertEqual(first["assistantMessage"]["role"], "assistant")
         self.assertEqual(len(self.client.get(self.path()).json()["messages"]), 2)
 
@@ -97,12 +106,17 @@ class ChatTests(unittest.TestCase):
         r = self.client.get(self.path() + "?limit=4")
         history = r.json()
         self.assertEqual(r.headers["cache-control"], "no-store")
-        self.assertEqual([m["content"] for m in history["messages"] if m["role"] == "user"], ["2", "3"])
+        self.assertEqual(
+            [m["content"] for m in history["messages"] if m["role"] == "user"],
+            ["2", "3"],
+        )
         self.assertTrue(history["hasMore"])
         older = self.client.get(
             self.path() + "?limit=4&before=" + history["messages"][0]["id"]
         ).json()
-        self.assertEqual([m["content"] for m in older["messages"] if m["role"] == "user"], ["0", "1"])
+        self.assertEqual(
+            [m["content"] for m in older["messages"] if m["role"] == "user"], ["0", "1"]
+        )
         self.assertFalse(older["hasMore"])
 
     def test_failed_generation_can_retry_without_duplicate_user_message(self):
@@ -118,21 +132,34 @@ class ChatTests(unittest.TestCase):
         first = self.send("first").json()
         second = self.send("second").json()
         self.assertEqual(first["turnId"], first["assistantMessage"]["turnId"])
-        path = self.path().replace('/messages', '/turns/' + first['turnId'])
+        path = self.path().replace("/messages", "/turns/" + first["turnId"])
         self.assertEqual(self.client.delete(path).status_code, 204)
         remaining = self.client.get(self.path()).json()["messages"]
-        self.assertEqual([m['id'] for m in remaining], [second['id'], second['assistantMessage']['id']])
+        self.assertEqual(
+            [m["id"] for m in remaining],
+            [second["id"], second["assistantMessage"]["id"]],
+        )
         self.assertEqual(self.client.delete(path).status_code, 404)
 
     def test_delete_pair_ownership_notice_and_origin(self):
         first = self.send().json()
-        path = self.path().replace('/messages', '/turns/' + first['turnId'])
-        self.assertEqual(self.client.delete(path, headers={"Origin": "https://untrusted.example"}).status_code, 403)
-        self.assertEqual(self.client.delete(path.replace(self.notices[0], self.notices[1])).status_code, 404)
+        path = self.path().replace("/messages", "/turns/" + first["turnId"])
+        self.assertEqual(
+            self.client.delete(
+                path, headers={"Origin": "https://untrusted.example"}
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.delete(
+                path.replace(self.notices[0], self.notices[1])
+            ).status_code,
+            404,
+        )
         self.owner = self.users[1]
         self.assertEqual(self.client.delete(path).status_code, 404)
         self.owner = self.users[0]
-        self.assertEqual(len(self.client.get(self.path()).json()['messages']), 2)
+        self.assertEqual(len(self.client.get(self.path()).json()["messages"]), 2)
         del app.dependency_overrides[get_current_user]
         self.assertEqual(self.client.delete(path).status_code, 401)
 

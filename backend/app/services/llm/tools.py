@@ -1,23 +1,24 @@
 """Server-owned tool definitions and health checks for the local agent."""
 
 import os
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from uuid import UUID
 
 import httpx
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel
 
 from app.core.config import BACKEND_ROOT
+from app.services.llm.contracts import AgentContext, ToolFailure, ToolInput, ToolResult
+
+log = logging.getLogger(__name__)
 
 
-class HealthCheckInput(BaseModel):
+class HealthCheckInput(ToolInput):
     """The local agent health check does not need model-supplied arguments."""
 
-    model_config = ConfigDict(extra="forbid")
 
-
-def check_ollama_health(_: BaseModel) -> str:
+def check_ollama_health(context: AgentContext, _: HealthCheckInput) -> ToolResult:
     """Check that Ollama responds and the configured agent model is installed."""
     from dotenv import load_dotenv
 
@@ -31,20 +32,32 @@ def check_ollama_health(_: BaseModel) -> str:
             payload = response.json()
         models = payload.get("models") if isinstance(payload, dict) else None
         if not isinstance(models, list):
-            return "Ollama is reachable, but its model list response is invalid."
+            return ToolResult.failure(
+                "unavailable",
+                "모델 서버의 상태 응답이 올바르지 않습니다.",
+                retryable=True,
+            )
         installed = any(
             isinstance(item, dict) and item.get("name") == model for item in models
         )
         if installed:
-            return f"Ollama is healthy and configured model '{model}' is installed."
-        return f"Ollama is reachable, but configured model '{model}' is not installed."
+            return ToolResult(
+                status="success", data={"available": True, "model": model}
+            )
+        return ToolResult.failure(
+            "not_found", f"설정된 모델 '{model}'이 설치되지 않았습니다."
+        )
     except (httpx.HTTPError, ValueError):
-        return "Ollama is unavailable or did not return a valid health response."
+        return ToolResult.failure(
+            "unavailable",
+            "모델 서버에 연결할 수 없거나 응답이 올바르지 않습니다.",
+            retryable=True,
+        )
 
 
 @dataclass(frozen=True)
 class AgentTool:
-    """Handlers receive a validated input model and return text for the LLM.
+    """Handlers receive server-owned context and validated model arguments.
 
     Input models should forbid extra fields. Bind authorization context in the
     handler on the server, rather than accepting user IDs from model arguments.
@@ -53,27 +66,71 @@ class AgentTool:
     name: str
     description: str
     input_model: type[BaseModel]
-    handler: Callable[[BaseModel], str]
+    handler: Callable[[AgentContext, BaseModel], ToolResult]
+    context: AgentContext
+
+    def __post_init__(self):
+        if self.input_model.model_config.get("extra") != "forbid":
+            raise ValueError(
+                "Tool inputs must forbid extra fields (inherit ToolInput)."
+            )
+        if {
+            "user_id",
+            "announcement_id",
+            "conversation_id",
+            "request_id",
+        } & self.input_model.model_fields.keys():
+            raise ValueError(
+                "Server-owned context cannot be supplied as tool arguments."
+            )
+
+    def execute(self, arguments: BaseModel) -> str:
+        """Return valid JSON, including safe errors; never silently truncate JSON."""
+        try:
+            result = self.handler(self.context, arguments)
+            if not isinstance(result, ToolResult):
+                raise TypeError("Tool handlers must return ToolResult.")
+            content = result.model_dump_json()
+        except ToolFailure as exc:
+            content = exc.result.model_dump_json()
+        except Exception:
+            log.exception(
+                "Agent tool failed: %s request=%s", self.name, self.context.request_id
+            )
+            content = ToolResult.failure(
+                "internal_error", "도구 실행 중 오류가 발생했습니다."
+            ).model_dump_json()
+        if len(content) > 20000:
+            return ToolResult.failure(
+                "result_too_large", "결과가 너무 큽니다. 조회 범위를 줄여주세요."
+            ).model_dump_json()
+        return content
 
     def definition(self) -> dict:
-        return {"type": "function", "function": {
-            "name": self.name,
-            "description": self.description,
-            "parameters": self.input_model.model_json_schema(),
-        }}
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.input_model.model_json_schema(),
+            },
+        }
 
 
-def get_agent_tools(*, user_id: UUID, announcement_id: str) -> tuple[AgentTool, ...]:
+def get_agent_tools(*, context: AgentContext) -> tuple[AgentTool, ...]:
     """Return the server-owned tools available to this authenticated agent.
 
     Never populate this registry from client input or model-generated names.
     """
-    return (AgentTool(
-        name="check_ollama_health",
-        description=(
-            "Check whether the local Ollama server responds and whether the "
-            "configured agent model is installed. Use when asked to check agent health."
+    return (
+        AgentTool(
+            name="check_ollama_health",
+            description=(
+                "Check whether the local Ollama server responds and whether the "
+                "configured agent model is installed. Use when asked to check agent health."
+            ),
+            input_model=HealthCheckInput,
+            handler=check_ollama_health,
+            context=context,
         ),
-        input_model=HealthCheckInput,
-        handler=check_ollama_health,
-    ),)
+    )

@@ -24,9 +24,12 @@ async def lifespan(app):
     task = None
     embedding_task = None
     company_task = None
-    if os.getenv("COMPANY_INFORMATION_ENABLED", "true").lower() in ("1","true","yes"):
+    if os.getenv("COMPANY_INFORMATION_ENABLED", "true").lower() in ("1", "true", "yes"):
         from app.services.announcement_worker_process import supervise
-        company_task = asyncio.create_task(supervise(stop, module="app.services.company_information_worker"))
+
+        company_task = asyncio.create_task(
+            supervise(stop, module="app.services.company_information_worker")
+        )
     if os.getenv("ANNOUNCEMENT_EMBEDDING_ENABLED", "true").lower() in (
         "1",
         "true",
@@ -50,6 +53,7 @@ async def lifespan(app):
         if company_task:
             await company_task
         from app.database import dispose_async_engine
+
         await dispose_async_engine()
 
 
