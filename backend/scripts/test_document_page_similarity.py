@@ -646,7 +646,18 @@ def run_selected_pipeline(reports, args, corpus=None, notice_corpus=None):
         write_company_information(reports, args)
         return
     from scripts.company_outline_chain import run_chain
-    run_chain(reports, corpus, args, notice_corpus=notice_corpus)
+    from app.services.company_information.validation import ValidationPending
+    previous=-1;stalled=0
+    while True:
+        try:
+            run_chain(reports, corpus, args, notice_corpus=notice_corpus)
+            break
+        except ValidationPending as error:
+            entries=getattr(error,'checkpoint_entries',0)
+            stalled=stalled+1 if entries<=previous else 0
+            previous=entries
+            if stalled>=3:raise ValueError('검증이 세 차례 진전되지 않았습니다. 모델 응답·처리 한도를 확인하세요.') from error
+            print('검증 결과 저장 완료. 남은 항목을 자동으로 이어서 처리합니다.',flush=True)
 
 
 def main():

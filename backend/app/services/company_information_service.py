@@ -34,7 +34,7 @@ def snapshot(db,prep,*,verify_vectors=False):
         ((Document.source_type=='announcement')&(Document.announcement_id==prep.announcement_id))
     ).order_by(Document.id)).all()
     ready=completed_embedding_version_ids(db) if verify_vectors else None
-    result={'company':[],'notice':[],'recipe':'company-source-a-v1','model':os.getenv('SUMMARY_EMBEDDING_MODEL','bge-m3:latest')}
+    result={'company':[],'notice':[],'recipe':'company-source-a-v3','generator':os.getenv('COMPANY_INFORMATION_MODEL') or os.getenv('LLM_MODEL_NAME','qwen3:1.7b'),'model':os.getenv('SUMMARY_EMBEDDING_MODEL','bge-m3:latest')}
     for doc,version in rows:
         if doc.name.lower().endswith('.zip'):continue
         result['company' if doc.source_type=='user_upload' else 'notice'].append({
@@ -98,7 +98,8 @@ def claim(db):
     if not row:return None
     row.status='running';row.locked_by=uuid4().hex;row.lease_expires_at=now()+timedelta(seconds=90);row.attempts+=1
     row.error_message=None
-    row.diagnostics={'stage':'loading','progress':{'percent':1,'label':'중단된 작업 다시 시작' if row.attempts>1 else '자료 확인'},'attempt':row.attempts}
+    previous=row.diagnostics or {}
+    row.diagnostics={**previous,'stage':'loading','progress':previous.get('progress',{'percent':1,'label':'자료 확인'}),'attempt':row.attempts}
     db.flush();return row.id,row.locked_by
 
 
@@ -116,7 +117,7 @@ def coverage_publishable(payload):
     assessment=payload.get('selection_validation',{})
     requirements=assessment.get('requirements',[])
     if not payload.get('units') or not requirements or assessment.get('extraction_incomplete'):return False
-    return all(r['status']=='supported' or (r['status'] in ('partial','not_found_in_uploaded_sources') and r.get('scan_complete'))
+    return all(r['status'] in ('supported','not_applicable') or (r['status'] in ('partial','not_found_in_uploaded_sources') and r.get('scan_complete'))
                for r in requirements)
 
 
@@ -134,7 +135,7 @@ def publish(db,identifier,token,payload,evidence):
     missing=[]
     requirements=payload.get('selection_validation',{}).get('requirements',[])
     for r in requirements:
-        if r['status']!='supported':missing.append(r)
+        if r['status'] not in ('supported','not_applicable'):missing.append(r)
     for position,unit in enumerate(payload.get('units',[])):
         if str(unit['owner_id'])!=str(job.owner_id):raise ValueError('Company information owner mismatch')
         if job.snapshot.get('model') and unit['embedding_model']!=job.snapshot['model']:
@@ -159,7 +160,9 @@ def publish(db,identifier,token,payload,evidence):
             source_refs=refs,requirement_links=unit['requirement_links']))
     job.unit_count=len(payload.get('units',[]));job.requirements=requirements;job.missing_information=missing
     job.status='ready' if coverage_publishable(payload) else 'needs_review'
-    job.error_message=None if job.status=='ready' else '요구사항 또는 근거 확인이 끝나지 않았습니다. 진단을 확인한 뒤 다시 준비해 주세요.'
+    unresolved=[r for r in requirements if r['status'] not in ('supported','not_applicable') and not (r['status'] in ('partial','not_found_in_uploaded_sources') and r.get('scan_complete'))]
+    details='; '.join(r.get('requirement',{}).get('title','항목')+': '+r.get('reason','근거 확인 미완료') for r in unresolved[:3])
+    job.error_message=None if job.status=='ready' else ('회사정보 검증 미완료: '+(details or '요구사항 추출 또는 채택 근거를 확인하지 못했습니다.'))
     job.finished_at=now();job.locked_by=None;job.lease_expires_at=None
     job.diagnostics={**(job.diagnostics or {}),'stage':job.status,'selection_validation':payload.get('selection_validation',{}),
         'progress':{'percent':100 if job.status=='ready' else 99,'label':'회사정보 준비 완료' if job.status=='ready' else '선별 결과 확인 필요'}}
@@ -186,6 +189,7 @@ def process_job(identifier,token,session_factory,*,builder=None):
     with session_factory() as db:
         job=db.get(A,identifier)
         if job is None or job.locked_by!=token:return
+        current_percent=(job.diagnostics or {}).get('progress',{}).get('percent',0)
         owner,announcement,fingerprint,prep_id=job.owner_id,job.announcement_id,job.snapshot_hash,job.preparation_id
         prep=owned_preparation(db,owner,announcement)
         current,current_hash=snapshot(db,prep,verify_vectors=True)

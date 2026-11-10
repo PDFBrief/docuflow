@@ -199,23 +199,61 @@ class APITests(unittest.TestCase):
         report=dict(document_id=self.did,announcement_id=self.notice,document_matches=[],paragraph_matches=[])
         corpus=[dict(document_id=str(self.did),owner_id=str(self.owner),name='source',paragraph_id=str(self.pid),version_id=str(self.vid),
                      page_number=1,paragraph_index=0,content=body,embedding_text=body,model_name='fixture',dimensions=2,vector=[1.,0.])]
+        stages=[]
         def generate(stage,request,schema,args):
-            if stage=='outline':return {'sections':[dict(title='Pilot plan',query='Company pilot plan',notice_ids=['n1'],requirement_quote=notice['text'])]}
+            stages.append(stage)
+            if stage=='outline':return {'sections':[dict(category='company_information',title='Pilot plan',query='Company pilot plan',notice_ids=['n1'],requirement_quote=request['quote_options'][0]['id'])]}
             if stage=='rerank':return {'judgments':[dict(source_id=str(self.pid),relevance='direct',reason='Pilot plan evidence')]}
-            if stage=='requirement_check':return dict(valid=True,question='What is the company pilot plan?',reason='Company information required',required_parts=['P1'])
-            if stage=='coverage_check':return {'answers':[dict(part=notice['text'],status='supported',source_id=str(self.pid),quote=body,reason='Original plan')]}
+            if stage=='requirement_check':return dict(answer_kind='company_fact',valid=True,question='What is the company pilot plan?',reason='Company information required',required_parts=['P1'])
+            if stage=='coverage_check':return {'answers':[dict(part=notice['text'],status='supported',source_id=str(self.pid),quote=request['quote_options'][0]['id'],reason='Original plan')]}
+            if stage=='evidence_check':return dict(answers_question=True,all_parts_supported=True,context_preserved=True,reason='Confirmed plan')
             self.fail('Unexpected generation stage '+stage)
-        with tempfile.TemporaryDirectory() as folder,patch('app.services.notice_store.storage_root',return_value=Path(folder)), \
+        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'COMPANY_INFORMATION_VALIDATION_CALLS':'1'}),patch('app.services.notice_store.storage_root',return_value=Path(folder)), \
              patch('app.services.company_information.retrieval.hierarchical_compare',return_value=report), \
              patch('app.services.company_information.builder.load_corpus',return_value=corpus), \
              patch('app.services.company_information.builder.load_notice_corpus',return_value=[notice]), \
              patch('app.services.company_information.builder.model_request',side_effect=generate), \
              patch('app.services.summary_embedding.embed_summary',return_value={'model':'fixture','dimensions':2,'embedding':[1.,0.]}):
+            for _ in range(2):
+                self.assertTrue(work_once(self.factory))
+                self.assertEqual(self.client.get(self.url).json()['status'],'queued')
             self.assertTrue(work_once(self.factory))
+        self.assertEqual(stages.count('requirement_check'),1)
+        self.assertEqual(stages.count('coverage_check'),1)
+        self.assertEqual(stages.count('evidence_check'),1)
         state=self.client.get(self.url).json()
         self.assertTrue(state['readyForDraft'],state)
         result=self.client.post(self.url+'/search',json={'embedding':[1.,0.],'model':'fixture'})
         self.assertEqual(result.json()['items'][0]['content'],body)
+
+
+    def test_budget_exhaustion_requeues_same_job_then_publishes_without_new_click(self):
+        from app.services.company_information.validation import ValidationPending
+        self.client.post(self.url);calls=[]
+        def processor(identifier,token,factory):
+            calls.append(identifier)
+            if len(calls)==1:
+                error=ValidationPending('next slice');error.checkpoint_entries=2;raise error
+            payload,evidence=self.payload()
+            with factory() as db:svc.publish(db,identifier,token,payload,evidence);db.commit()
+        self.assertTrue(work_once(self.factory,processor))
+        state=self.client.get(self.url).json()
+        self.assertEqual(state['status'],'queued');self.assertIsNone(state['error'])
+        self.assertFalse(state['readyForDraft'])
+        self.assertTrue(work_once(self.factory,processor))
+        self.assertEqual(calls[0],calls[1])
+        self.assertTrue(self.client.get(self.url).json()['readyForDraft'])
+
+    def test_no_progress_does_not_loop_forever(self):
+        from app.services.company_information.validation import ValidationPending
+        self.client.post(self.url)
+        def processor(*args):
+            error=ValidationPending('no progress');error.checkpoint_entries=0;raise error
+        for _ in range(3):self.assertTrue(work_once(self.factory,processor))
+        state=self.client.get(self.url).json()
+        self.assertEqual(state['status'],'needs_review')
+        self.assertIn('세 차례',state['error']);self.assertFalse(state['readyForDraft'])
+        self.assertFalse(work_once(self.factory,processor))
 
 
 if __name__=='__main__':unittest.main()
