@@ -18,6 +18,7 @@ async def run(args):
     finally:
         await dispose_async_engine()
 
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument(

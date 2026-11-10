@@ -60,6 +60,7 @@ def completed_notice_ids(
                 and all(ready(d, v, seen | {doc.id}) for d, v in nested)
             )
         from app.services.document_paragraph_embedding import marker_ready
+
         marker = (version.artifacts or {}).get("summary_embedding", {})
         return (
             (version.artifacts or {}).get("ocr_processing") == "completed"
@@ -71,7 +72,9 @@ def completed_notice_ids(
     completed = set()
     for announcement in announcements:
         declared = normalize_notice(announcement.raw_payload).files
-        expected = {attachment_identity(f.downloadUrl) for f in declared if f.downloadUrl}
+        expected = {
+            attachment_identity(f.downloadUrl) for f in declared if f.downloadUrl
+        }
         actual = roots.get(announcement.id, [])
         # Missing URLs and empty/unsupported attachments cannot silently pass.
         if not declared or any(not f.downloadUrl for f in declared):
@@ -114,6 +117,7 @@ def read_notice_snapshot():
             (doc, version) for doc, version in attachments if doc.id in reachable
         ]
         from app.services.document_readiness import completed_embedding_version_ids
+
         embedded = completed_embedding_version_ids(db)
         ready_ids = completed_notice_ids(announcements, attachments, embedded)
         files = {}

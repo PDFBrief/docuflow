@@ -43,7 +43,8 @@ def embed_summary(summary: str) -> dict:
             logging.getLogger(__name__).error(
                 "Ollama request failed | endpoint=/api/embed | model=%s | status=%s | response=%s",
                 os.getenv("SUMMARY_EMBEDDING_MODEL", "bge-m3:latest"),
-                response.status_code, response.text[:2000],
+                response.status_code,
+                response.text[:2000],
             )
         response.raise_for_status()
         data = response.json()
@@ -78,20 +79,28 @@ async def aembed_summary(summary: str) -> dict:
     base = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
     async with async_inference_slot("SUMMARY_EMBEDDING_MAX_CONCURRENCY", 2):
         async with httpx.AsyncClient(
-            base_url=base, timeout=float(os.getenv("LLM_TIMEOUT_SECONDS", "180")),
+            base_url=base,
+            timeout=float(os.getenv("LLM_TIMEOUT_SECONDS", "180")),
             trust_env=False,
         ) as client:
-            response = await client.post("/api/embed", json={
-                "model": os.getenv("SUMMARY_EMBEDDING_MODEL", "bge-m3:latest"),
-                "input": summary, "truncate": False,
-                "keep_alive": os.getenv("SUMMARY_EMBEDDING_KEEP_ALIVE", "10m"),
-                "options": {"num_gpu": ollama_gpu_layers("SUMMARY_EMBEDDING_GPU_LAYERS")},
-            })
+            response = await client.post(
+                "/api/embed",
+                json={
+                    "model": os.getenv("SUMMARY_EMBEDDING_MODEL", "bge-m3:latest"),
+                    "input": summary,
+                    "truncate": False,
+                    "keep_alive": os.getenv("SUMMARY_EMBEDDING_KEEP_ALIVE", "10m"),
+                    "options": {
+                        "num_gpu": ollama_gpu_layers("SUMMARY_EMBEDDING_GPU_LAYERS")
+                    },
+                },
+            )
             if response.is_error:
                 logging.getLogger(__name__).error(
                     "Ollama request failed | endpoint=/api/embed | model=%s | status=%s | response=%s",
                     os.getenv("SUMMARY_EMBEDDING_MODEL", "bge-m3:latest"),
-                    response.status_code, response.text[:2000],
+                    response.status_code,
+                    response.text[:2000],
                 )
             response.raise_for_status()
             return _embedding_result(response.json())

@@ -12,12 +12,16 @@ from app.services.notice_collection import (
 
 class ResumeTests(unittest.TestCase):
     def setUp(self):
-        paragraph_patch = patch('app.services.document_processing.ensure_version_paragraph_embeddings',
-                                return_value={'status': 'skipped', 'reason': 'already_completed'})
+        paragraph_patch = patch(
+            "app.services.document_processing.ensure_version_paragraph_embeddings",
+            return_value={"status": "skipped", "reason": "already_completed"},
+        )
         self.paragraph_embed = paragraph_patch.start()
         self.addCleanup(paragraph_patch.stop)
-        upload_patch = patch('app.services.preparations.ensure_version_paragraph_embeddings',
-                             return_value={'status': 'completed', 'paragraphs': 1})
+        upload_patch = patch(
+            "app.services.preparations.ensure_version_paragraph_embeddings",
+            return_value={"status": "completed", "paragraphs": 1},
+        )
         upload_patch.start()
         self.addCleanup(upload_patch.stop)
         self.db = Mock()
@@ -152,10 +156,17 @@ class ResumeTests(unittest.TestCase):
         self.doc.name = "files.zip"
         self.version.artifacts["archive_processing"] = "completed"
         self.db.scalars.return_value.all.return_value = [NS(name="inside.pdf")]
-        with patch('app.services.notice_collection.notice_document_completed', return_value=True), \
-             patch('app.services.notice_collection.current_notice_version', return_value=self.version), \
-             patch('app.services.notice_collection.extract_zip_children') as unpack, \
-             patch('app.services.notice_collection.ensure_document_embeddings') as embeddings:
+        with patch(
+            "app.services.notice_collection.notice_document_completed",
+            return_value=True,
+        ), patch(
+            "app.services.notice_collection.current_notice_version",
+            return_value=self.version,
+        ), patch(
+            "app.services.notice_collection.extract_zip_children"
+        ) as unpack, patch(
+            "app.services.notice_collection.ensure_document_embeddings"
+        ) as embeddings:
             extract_notice_document(self.db, self.doc)
         unpack.assert_not_called()
         embeddings.assert_called_once_with(self.db, self.version, atomic=False)
@@ -197,8 +208,12 @@ class ResumeTests(unittest.TestCase):
         with patch(
             "app.services.notice_collection.notice_document_completed",
             return_value=True,
-        ), patch('app.services.notice_collection.current_notice_version', return_value=self.version), patch(
-            "app.services.notice_collection.extract_zip_children") as unpack:
+        ), patch(
+            "app.services.notice_collection.current_notice_version",
+            return_value=self.version,
+        ), patch(
+            "app.services.notice_collection.extract_zip_children"
+        ) as unpack:
             self.assertTrue(extract_notice_document(self.db, self.doc))
         unpack.assert_not_called()
 

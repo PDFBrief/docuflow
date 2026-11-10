@@ -41,7 +41,9 @@ from app.services.text_extractor import (
     extract_document_content,
 )
 
-from app.services.document_paragraph_embedding import ensure_version_paragraph_embeddings
+from app.services.document_paragraph_embedding import (
+    ensure_version_paragraph_embeddings,
+)
 from app.models.document_paragraphs import DocumentParagraph
 from app.services.pipeline_runtime import blocking_work
 
@@ -159,6 +161,7 @@ def preparation_views(db, owner_id, pairs):
         .order_by(Document.created_at, Document.id)
     ).all()
     from app.services.document_readiness import completed_embedding_version_ids
+
     ready_versions = completed_embedding_version_ids(db) if rows else set()
     for doc, version, category in rows:
         if version.id not in ready_versions or version.extraction_status != "completed":
@@ -248,6 +251,7 @@ def upload_document(db, owner_id, announcement_id, upload, relative_path):
     staged = {}
     committed = False
     try:
+
         def stage_file():
             digest, size = hashlib.sha256(), 0
             with tempfile.NamedTemporaryFile(
@@ -375,6 +379,7 @@ def upload_document(db, owner_id, announcement_id, upload, relative_path):
             )
         if not extracted_now:
             from app.services.document_processing import ensure_document_embeddings
+
             ensure_document_embeddings(db, version, atomic=True)
         category = (
             db.scalar(
@@ -513,7 +518,9 @@ def process_uploaded_version(
                     version.artifacts = {
                         **(version.artifacts or {}),
                         "page_summary_embedding": {
-                            **(version.artifacts or {}).get("page_summary_embedding", {}),
+                            **(version.artifacts or {}).get(
+                                "page_summary_embedding", {}
+                            ),
                             "status": page_status,
                             "reason": page_result.get("reason"),
                             "pages": page_result.get("pages", 0),
@@ -648,9 +655,18 @@ def save_document_blocks(
                 previous.content,
                 previous.confidence,
             )
-    db.execute(select(DocumentVersion.id).where(DocumentVersion.id == version_id).with_for_update())
-    db.execute(delete(DocumentParagraph).where(DocumentParagraph.version_id == version_id))
-    version.artifacts = {**(version.artifacts or {}), 'paragraph_embedding': {'status': 'pending'}}
+    db.execute(
+        select(DocumentVersion.id)
+        .where(DocumentVersion.id == version_id)
+        .with_for_update()
+    )
+    db.execute(
+        delete(DocumentParagraph).where(DocumentParagraph.version_id == version_id)
+    )
+    version.artifacts = {
+        **(version.artifacts or {}),
+        "paragraph_embedding": {"status": "pending"},
+    }
     db.execute(delete(ChunkBlock).where(ChunkBlock.version_id == version_id))
     db.execute(delete(Chunk).where(Chunk.version_id == version_id))
     db.execute(delete(DocumentBlock).where(DocumentBlock.version_id == version_id))
@@ -674,9 +690,11 @@ def save_document_blocks(
             extraction_method = "ocr" if service is not None else "direct"
             if service is not None:
                 try:
+
                     def image_digest():
                         with Path(block.image_path).open("rb") as image_file:
                             return hashlib.file_digest(image_file, "sha256").hexdigest()
+
                     image_hash = blocking_work(image_digest)
                     cached = ocr_cache.get(image_hash)
                     if cached is not None:

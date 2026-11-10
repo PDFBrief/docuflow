@@ -32,15 +32,27 @@ def check_ollama_health(context: AgentContext, _: HealthCheckInput) -> ToolResul
             payload = response.json()
         models = payload.get("models") if isinstance(payload, dict) else None
         if not isinstance(models, list):
-            return ToolResult.failure("unavailable", "모델 서버의 상태 응답이 올바르지 않습니다.", retryable=True)
+            return ToolResult.failure(
+                "unavailable",
+                "모델 서버의 상태 응답이 올바르지 않습니다.",
+                retryable=True,
+            )
         installed = any(
             isinstance(item, dict) and item.get("name") == model for item in models
         )
         if installed:
-            return ToolResult(status="success", data={"available": True, "model": model})
-        return ToolResult.failure("not_found", f"설정된 모델 '{model}'이 설치되지 않았습니다.")
+            return ToolResult(
+                status="success", data={"available": True, "model": model}
+            )
+        return ToolResult.failure(
+            "not_found", f"설정된 모델 '{model}'이 설치되지 않았습니다."
+        )
     except (httpx.HTTPError, ValueError):
-        return ToolResult.failure("unavailable", "모델 서버에 연결할 수 없거나 응답이 올바르지 않습니다.", retryable=True)
+        return ToolResult.failure(
+            "unavailable",
+            "모델 서버에 연결할 수 없거나 응답이 올바르지 않습니다.",
+            retryable=True,
+        )
 
 
 @dataclass(frozen=True)
@@ -59,9 +71,18 @@ class AgentTool:
 
     def __post_init__(self):
         if self.input_model.model_config.get("extra") != "forbid":
-            raise ValueError("Tool inputs must forbid extra fields (inherit ToolInput).")
-        if {"user_id", "announcement_id", "conversation_id", "request_id"} & self.input_model.model_fields.keys():
-            raise ValueError("Server-owned context cannot be supplied as tool arguments.")
+            raise ValueError(
+                "Tool inputs must forbid extra fields (inherit ToolInput)."
+            )
+        if {
+            "user_id",
+            "announcement_id",
+            "conversation_id",
+            "request_id",
+        } & self.input_model.model_fields.keys():
+            raise ValueError(
+                "Server-owned context cannot be supplied as tool arguments."
+            )
 
     def execute(self, arguments: BaseModel) -> str:
         """Return valid JSON, including safe errors; never silently truncate JSON."""
@@ -73,18 +94,27 @@ class AgentTool:
         except ToolFailure as exc:
             content = exc.result.model_dump_json()
         except Exception:
-            log.exception("Agent tool failed: %s request=%s", self.name, self.context.request_id)
-            content = ToolResult.failure("internal_error", "도구 실행 중 오류가 발생했습니다.").model_dump_json()
+            log.exception(
+                "Agent tool failed: %s request=%s", self.name, self.context.request_id
+            )
+            content = ToolResult.failure(
+                "internal_error", "도구 실행 중 오류가 발생했습니다."
+            ).model_dump_json()
         if len(content) > 20000:
-            return ToolResult.failure("result_too_large", "결과가 너무 큽니다. 조회 범위를 줄여주세요.").model_dump_json()
+            return ToolResult.failure(
+                "result_too_large", "결과가 너무 큽니다. 조회 범위를 줄여주세요."
+            ).model_dump_json()
         return content
 
     def definition(self) -> dict:
-        return {"type": "function", "function": {
-            "name": self.name,
-            "description": self.description,
-            "parameters": self.input_model.model_json_schema(),
-        }}
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.input_model.model_json_schema(),
+            },
+        }
 
 
 def get_agent_tools(*, context: AgentContext) -> tuple[AgentTool, ...]:
@@ -92,13 +122,15 @@ def get_agent_tools(*, context: AgentContext) -> tuple[AgentTool, ...]:
 
     Never populate this registry from client input or model-generated names.
     """
-    return (AgentTool(
-        name="check_ollama_health",
-        description=(
-            "Check whether the local Ollama server responds and whether the "
-            "configured agent model is installed. Use when asked to check agent health."
+    return (
+        AgentTool(
+            name="check_ollama_health",
+            description=(
+                "Check whether the local Ollama server responds and whether the "
+                "configured agent model is installed. Use when asked to check agent health."
+            ),
+            input_model=HealthCheckInput,
+            handler=check_ollama_health,
+            context=context,
         ),
-        input_model=HealthCheckInput,
-        handler=check_ollama_health,
-        context=context,
-    ),)
+    )

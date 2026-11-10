@@ -44,10 +44,14 @@ class TextExtractorTests(unittest.TestCase):
             pptx_path = Path(directory) / "deck.pptx"
             presentation = Presentation()
             slide = presentation.slides.add_slide(presentation.slide_layouts[6])
-            textbox = slide.shapes.add_textbox(Inches(1), Inches(1), Inches(3), Inches(1))
+            textbox = slide.shapes.add_textbox(
+                Inches(1), Inches(1), Inches(3), Inches(1)
+            )
             textbox.text_frame.text = "Slide Title"
 
-            table = slide.shapes.add_table(2, 2, Inches(1), Inches(2), Inches(3), Inches(1)).table
+            table = slide.shapes.add_table(
+                2, 2, Inches(1), Inches(2), Inches(3), Inches(1)
+            ).table
             table.cell(0, 0).text = "A1"
             table.cell(0, 1).text = "B1"
             table.cell(1, 0).text = "A2"
@@ -56,7 +60,9 @@ class TextExtractorTests(unittest.TestCase):
             image_buffer = BytesIO()
             Image.new("RGB", (10, 10), color="blue").save(image_buffer, format="PNG")
             image_buffer.seek(0)
-            slide.shapes.add_picture(image_buffer, Inches(5), Inches(1), Inches(2), Inches(2))
+            slide.shapes.add_picture(
+                image_buffer, Inches(5), Inches(1), Inches(2), Inches(2)
+            )
 
             presentation.save(str(pptx_path))
 
@@ -69,9 +75,7 @@ class TextExtractorTests(unittest.TestCase):
         self.assertTrue(any(block.text == "Slide Title" for block in text_blocks))
         self.assertTrue(
             any(
-                block.rows
-                and block.rows[0][0] == "A1"
-                and block.rows[1][1] == "B2"
+                block.rows and block.rows[0][0] == "A1" and block.rows[1][1] == "B2"
                 for block in table_blocks
             )
         )
@@ -91,8 +95,20 @@ class TextExtractorTests(unittest.TestCase):
             blocks = extract_document_content(workbook_path)
 
         self.assertTrue(blocks)
-        self.assertTrue(all(block.page_index == 0 for block in blocks if isinstance(block, TableBlock) and block.table_index == 0))
-        self.assertTrue(all(block.page_index == 1 for block in blocks if isinstance(block, TableBlock) and block.table_index == 1))
+        self.assertTrue(
+            all(
+                block.page_index == 0
+                for block in blocks
+                if isinstance(block, TableBlock) and block.table_index == 0
+            )
+        )
+        self.assertTrue(
+            all(
+                block.page_index == 1
+                for block in blocks
+                if isinstance(block, TableBlock) and block.table_index == 1
+            )
+        )
 
     @patch("app.services.preparations.save_document_blocks")
     @patch(

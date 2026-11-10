@@ -46,10 +46,15 @@ def download_once(path):
                 output.write(chunk)
                 received += len(chunk)
                 if received >= next_progress:
-                    print(f"Paddle wheel: {received // (1024 * 1024)} MiB downloaded", flush=True)
+                    print(
+                        f"Paddle wheel: {received // (1024 * 1024)} MiB downloaded",
+                        flush=True,
+                    )
                     next_progress += 256 * 1024 * 1024
         if expected is not None and received != expected:
-            raise ValueError(f"Incomplete download: expected {expected}, received {received} bytes")
+            raise ValueError(
+                f"Incomplete download: expected {expected}, received {received} bytes"
+            )
     validate_wheel(path)
 
 
