@@ -16,10 +16,12 @@ from typing import Literal, TypedDict
 from uuid import UUID
 
 from pydantic import Field
+from sqlalchemy import or_, select
 
 from app.services.llm.contracts import (
     AgentContext,
     ToolInput,
+    ToolFailure,
     ToolResult,
     ToolSource,
 )
@@ -42,9 +44,10 @@ class CreateDraftInput(ToolInput):
 
 class FormCandidate(TypedDict):
     document_id: UUID
-    version_id: UUID
+    version_id: UUID | None
     source_type: FormSourceType
     name: str
+    category: str | None
     extraction: Readiness
     embedding: Readiness
 
@@ -68,14 +71,22 @@ class DraftWorkflowState(TypedDict, total=False):
 
     # Form inventory / selection and pipeline readiness.
     form_candidates: list[FormCandidate]
+    applicant_documents: list[FormCandidate]
+    announcement_documents: list[FormCandidate]
     selected_form: FormCandidate
     form_document_id: UUID | None
 
-    # Optional source adapters; company summary storage is not decided yet.
-    company_summary_status: Literal["found", "missing", "unavailable", "unconfigured"]
-    company_summary: dict
+    # Company-information document A; the content units are loaded in a later node.
+    company_summary_status: Literal[
+        "not_created", "queued", "running", "ready", "needs_review", "failed", "superseded"
+    ]
+    company_summary_latest_document_id: UUID | None
+    company_summary_document_id: UUID | None
+    company_summary_ready_for_draft: bool
+    company_summary_stale: bool
+    company_summary_unit_count: int
+    company_summary_missing_information: list[str]
     include_announcement_sources: bool
-    announcement_context: list[dict]
 
     # Grounded generation and persistence output.
     applicant_evidence: list[ToolSource]
@@ -84,6 +95,149 @@ class DraftWorkflowState(TypedDict, total=False):
     draft_id: UUID
     revision: int
     result: ToolResult
+
+
+def authorize_and_inventory_node(state: DraftWorkflowState) -> dict:
+    """Load scoped document candidates and current company-summary status.
+
+    This node only inventories metadata. It never reads file contents, embeds
+    documents, or trusts a document ID supplied by the model.
+    """
+    from app.database import get_session_factory
+    from app.models import (
+        AgentConversation,
+        Document,
+        DocumentCategory,
+        DocumentVersion,
+        Preparation,
+    )
+    from app.services.company_information_service import status_view
+    from app.services.document_readiness import completed_embedding_version_ids
+
+    # 사용자와 공고 범위는 모델 입력이 아니라 서버가 전달한 context를 씁니다.
+    context = state["context"]
+    with get_session_factory()() as db:
+        # 현재 대화가 이 사용자·공고에 속하는지 먼저 확인합니다.
+        conversation = db.scalar(
+            select(AgentConversation.id).where(
+                AgentConversation.id == context.conversation_id,
+                AgentConversation.owner_id == context.user_id,
+                AgentConversation.announcement_id == context.announcement_id,
+            )
+        )
+        if conversation is None:
+            raise ToolFailure(
+                "permission_denied", "현재 대화의 사용자 또는 공고 범위를 확인할 수 없습니다."
+            )
+
+        # 보관(archived) 처리되지 않은 해당 공고의 준비 건을 찾습니다.
+        preparation = db.scalar(
+            select(Preparation).where(
+                Preparation.owner_id == context.user_id,
+                Preparation.announcement_id == context.announcement_id,
+                Preparation.status != "archived",
+            )
+        )
+        if preparation is None:
+            raise ToolFailure("not_found", "현재 공고의 준비 공간을 찾을 수 없습니다.")
+        preparation_id = preparation.id
+
+        # 사용자 문서는 이 준비 건에 한정하고, 공고 문서는 현재 공고에 한정합니다.
+        # 두 경우 모두 삭제된 문서와 현재 버전이 아닌 파일은 제외합니다.
+        rows = db.execute(
+            select(Document, DocumentVersion, DocumentCategory.name)
+            .outerjoin(
+                DocumentVersion,
+                (DocumentVersion.document_id == Document.id)
+                & DocumentVersion.is_current.is_(True),
+            )
+            .outerjoin(DocumentCategory, DocumentCategory.id == Document.category_id)
+            .where(
+                Document.deleted_at.is_(None),
+                or_(
+                    (Document.source_type == "user_upload")
+                    & (Document.owner_id == context.user_id)
+                    & (Document.preparation_id == preparation.id),
+                    (Document.source_type == "announcement")
+                    & (Document.announcement_id == context.announcement_id),
+                ),
+            )
+            .order_by(Document.source_type, Document.created_at, Document.id)
+        ).all()
+
+        # 압축 파일 자체는 양식 후보에서 빼고, 임베딩이 끝난 버전을 확인합니다.
+        version_ids = [
+            version.id
+            for document, version, _ in rows
+            if version is not None and not document.name.lower().endswith(".zip")
+        ]
+        embedded_ids = completed_embedding_version_ids(db) if version_ids else set()
+
+        # 파일 내용 대신 이름, 출처, 추출·임베딩 상태만 상태에 담습니다.
+        applicant_documents: list[FormCandidate] = []
+        announcement_documents: list[FormCandidate] = []
+        for document, version, category in rows:
+            # ZIP containers are not selectable forms; extracted children remain
+            # independently visible in the inventory.
+            if document.name.lower().endswith(".zip"):
+                continue
+            # 아직 다운로드/추출 전이면 pending, 실패했으면 failed로 표시합니다.
+            if version is None:
+                extraction: Readiness = (
+                    "failed" if document.download_status == "failed" else "pending"
+                )
+                embedding: Readiness = "pending"
+            else:
+                extraction = (
+                    "ready"
+                    if version.extraction_status == "completed"
+                    else "failed"
+                    if version.extraction_status == "failed"
+                    else "pending"
+                )
+                embedding = (
+                    "ready"
+                    if version.id in embedded_ids
+                    else "failed"
+                    if extraction == "failed"
+                    else "pending"
+                )
+            candidate: FormCandidate = {
+                "document_id": document.id,
+                "version_id": version.id if version is not None else None,
+                "source_type": document.source_type,
+                "name": document.name,
+                "category": category,
+                "extraction": extraction,
+                "embedding": embedding,
+            }
+            if document.source_type == "user_upload":
+                applicant_documents.append(candidate)
+            else:
+                announcement_documents.append(candidate)
+
+        # 요약 서비스가 최신성까지 검사한 상태와 사용 가능 버전을 알려줍니다.
+        company_status = status_view(db, context.user_id, context.announcement_id)
+
+    # 회사 요약의 누락 정보도 후속 초안 상태에 넘겨 사용자에게 알릴 수 있게 합니다.
+    available_id = company_status.get("availableDocumentId")
+    latest_id = company_status.get("id")
+    return {
+        "preparation_id": preparation_id,
+        "form_candidates": [*applicant_documents, *announcement_documents],
+        "applicant_documents": applicant_documents,
+        "announcement_documents": announcement_documents,
+        "form_document_id": state.get("form_document_id"),
+        "company_summary_status": company_status.get("status", "not_created"),
+        "company_summary_latest_document_id": UUID(latest_id) if latest_id else None,
+        "company_summary_document_id": UUID(available_id) if available_id else None,
+        "company_summary_ready_for_draft": bool(company_status.get("readyForDraft")),
+        "company_summary_stale": bool(company_status.get("stale")),
+        "company_summary_unit_count": int(company_status.get("unitCount") or 0),
+        "company_summary_missing_information": company_status.get(
+            "missingInformation", []
+        ),
+    }
 
 
 def route_after_form_inventory(
@@ -98,9 +252,9 @@ def route_after_form_inventory(
 
     selected_id = state.get("form_document_id")
     if selected_id is None:
-        if len(candidates) != 1:
-            return "ask_for_form_selection"
-        selected = candidates[0]
+        # Inventory cannot distinguish a blank form from a supporting document.
+        # Require an explicit choice, even when there is only one file.
+        return "ask_for_form_selection"
     else:
         selected = next(
             (
@@ -122,8 +276,20 @@ def route_after_form_inventory(
 
 def route_after_company_summary(
     state: DraftWorkflowState,
-) -> Literal["load_announcement_sources", "extract_form_fields"]:
-    """Continue with optional announcement evidence, or skip that source."""
+) -> Literal[
+    "wait_for_company_information",
+    "retrieve_company_information",
+    "load_announcement_sources",
+    "extract_form_fields",
+]:
+    """Wait for A, use a fresh ready A, or continue with other sources."""
+    if state.get("company_summary_status") in ("queued", "running"):
+        return "wait_for_company_information"
+    if (
+        state.get("company_summary_ready_for_draft")
+        and state.get("company_summary_document_id") is not None
+    ):
+        return "retrieve_company_information"
     if state.get("include_announcement_sources", False):
         return "load_announcement_sources"
     return "extract_form_fields"
