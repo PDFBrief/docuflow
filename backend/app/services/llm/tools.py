@@ -122,6 +122,8 @@ def get_agent_tools(*, context: AgentContext) -> tuple[AgentTool, ...]:
 
     Never populate this registry from client input or model-generated names.
     """
+    from app.services.llm.ljh.doc_draft_tool import build_create_draft_tool
+
     return (
         AgentTool(
             name="check_ollama_health",
@@ -133,4 +135,5 @@ def get_agent_tools(*, context: AgentContext) -> tuple[AgentTool, ...]:
             handler=check_ollama_health,
             context=context,
         ),
+        build_create_draft_tool(context),
     )

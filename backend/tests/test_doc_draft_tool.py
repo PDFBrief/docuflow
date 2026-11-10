@@ -66,7 +66,7 @@ class FormFieldExtractionTests(unittest.TestCase):
             return real_client(**kwargs, transport=httpx.MockTransport(respond))
 
         with patch(
-            "app.services.llm.agent.get_agent_llm", return_value=self.llm
+            "app.services.llm.ljh.doc_draft_tool.get_agent_llm", return_value=self.llm
         ), patch(
             "app.services.llm.ljh.doc_draft_tool.httpx.Client",
             side_effect=client_factory,
