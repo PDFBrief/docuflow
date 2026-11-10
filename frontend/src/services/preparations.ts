@@ -43,6 +43,7 @@ export type CompanyInformationStatus = {
   missingInformation?: unknown[]
   error?: string | null
   stage?: string | null
+  progress?: { percent: number; label: string; completed?: number; total?: number } | null
 }
 export function fetchCompanyInformation(noticeId: string, signal: AbortSignal) {
   return request<CompanyInformationStatus>(`/api/preparations/${encodeURIComponent(noticeId)}/company-information`, { signal })

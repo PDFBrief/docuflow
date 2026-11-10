@@ -171,37 +171,18 @@ def available(db, prep, digest):
     )
 
 
-def status_view(db, owner, announcement):
-    prep = owned_preparation(db, owner, announcement)
-    _, digest = snapshot(db, prep)
-    latest = db.scalar(
-        select(A)
-        .where(A.preparation_id == prep.id, A.owner_id == owner)
-        .order_by(A.version.desc())
-        .limit(1)
-    )
-    good = available(db, prep, digest)
-    if not latest:
-        return {
-            "status": "not_created",
-            "readyForDraft": False,
-            "stale": False,
-            "unitCount": 0,
-        }
-    return {
-        "id": str(latest.id),
-        "version": latest.version,
-        "status": latest.status,
-        "unitCount": latest.unit_count,
-        "readyForDraft": good is not None,
-        "availableDocumentId": str(good.id) if good else None,
-        "stale": latest.snapshot_hash != digest,
-        "missingInformation": latest.missing_information,
-        "error": latest.error_message,
-        "stage": (latest.diagnostics or {}).get("stage"),
-        "createdAt": latest.created_at.isoformat(),
-        "finishedAt": latest.finished_at.isoformat() if latest.finished_at else None,
-    }
+def status_view(db,owner,announcement):
+    prep=owned_preparation(db,owner,announcement)
+    _,digest=snapshot(db,prep)
+    latest=db.scalar(select(A).where(A.preparation_id==prep.id,A.owner_id==owner).order_by(A.version.desc()).limit(1))
+    good=available(db,prep,digest)
+    if not latest:return {'status':'not_created','readyForDraft':False,'stale':False,'unitCount':0}
+    return {'id':str(latest.id),'version':latest.version,'status':latest.status,'unitCount':latest.unit_count,
+        'readyForDraft':good is not None,'availableDocumentId':str(good.id) if good else None,
+        'stale':latest.snapshot_hash!=digest,'missingInformation':latest.missing_information,
+        'error':latest.error_message,'stage':(latest.diagnostics or {}).get('stage'),
+        'progress':(latest.diagnostics or {}).get('progress', {'percent':0,'label':'처리 대기 중'} if latest.status=='queued' else {'percent':100,'label':'회사정보 준비 완료'} if latest.status=='ready' else None),
+        'createdAt':latest.created_at.isoformat(),'finishedAt':latest.finished_at.isoformat() if latest.finished_at else None}
 
 
 def claim(db):
@@ -234,23 +215,22 @@ def claim(db):
     row.lease_expires_at = now() + timedelta(seconds=90)
     row.attempts += 1
     db.flush()
-    return row.id, row.locked_by
+    row=db.scalar(select(A).where(A.status=='queued').order_by(A.created_at).with_for_update(skip_locked=True).limit(1))
+    if not row:return None
+    row.status='running';row.locked_by=uuid4().hex;row.lease_expires_at=now()+timedelta(seconds=90);row.attempts+=1
+    row.error_message=None
+    row.diagnostics={'stage':'loading','progress':{'percent':1,'label':'중단된 작업 다시 시작' if row.attempts>1 else '자료 확인'},'attempt':row.attempts}
+    db.flush();return row.id,row.locked_by
 
 
-def heartbeat(db, identifier, token, stage=None):
+def heartbeat(db,identifier,token,stage=None,progress=None):
     from sqlalchemy import update
-
-    values = {"lease_expires_at": now() + timedelta(seconds=90)}
-    if stage:
-        values["diagnostics"] = {"stage": stage}
-    return (
-        db.execute(
-            update(A)
-            .where(A.id == identifier, A.locked_by == token, A.status == "running")
-            .values(**values)
-        ).rowcount
-        == 1
-    )
+    values={'lease_expires_at':now()+timedelta(seconds=90)}
+    changes={}
+    if stage:changes['stage']=stage
+    if progress is not None:changes['progress']=progress
+    if changes:values['diagnostics']=A.diagnostics.op('||')(changes)
+    return db.execute(update(A).where(A.id==identifier,A.locked_by==token,A.status=='running').values(**values)).rowcount==1
 
 
 def coverage_publishable(payload):
@@ -300,112 +280,55 @@ def publish(db, identifier, token, payload, evidence):
     missing = []
     requirements = payload.get("selection_validation", {}).get("requirements", [])
     for r in requirements:
-        if r["status"] != "supported":
-            missing.append(r)
-    for position, unit in enumerate(payload.get("units", [])):
-        if str(unit["owner_id"]) != str(job.owner_id):
-            raise ValueError("Company information owner mismatch")
-        if (
-            job.snapshot.get("model")
-            and unit["embedding_model"] != job.snapshot["model"]
-        ):
-            raise ValueError("A embedding model differs from the source snapshot")
-        valid_embedding(
-            {
-                "model": unit["embedding_model"],
-                "dimensions": unit["dimensions"],
-                "embedding": unit["embedding"],
-            },
-            None,
-        )
-        if input_digest(unit["embedding_text"]) != unit["input_hash"]:
-            raise ValueError("Embedding input hash mismatch")
-        refs = [evidence[sid] for sid in unit["source_ids"]]
-        if not refs or any(
-            str(r["owner_id"]) != str(job.owner_id)
-            or str(r["version_id"]) not in valid_versions
-            for r in refs
-        ):
-            raise ValueError("Source reference is outside the fixed upload snapshot")
-        if (
-            len(refs) != 1
-            or unit["body"] != refs[0]["text"]
-            or unit["context"] != refs[0]["context"]
-        ):
-            raise ValueError("A content must equal its original source and context")
-        original = db.get(DocumentParagraph, UUID(refs[0]["paragraph_id"]))
-        if (
-            original is None
-            or str(original.version_id) != str(refs[0]["version_id"])
-            or original.content != unit["body"]
-            or original.embedding_text != unit["context"]
-        ):
-            raise ValueError("Published A does not match the stored original paragraph")
-        expected_input = (
-            original.embedding_text
-            if original.content in original.embedding_text
-            else original.content + "\n" + original.embedding_text
-        )
-        if unit["embedding_text"] != expected_input:
-            raise ValueError("A vector input differs from the original context")
-        source_doc = next(
-            (
-                s["document_id"]
-                for s in job.snapshot["company"]
-                if s["version_id"] == str(original.version_id)
-            ),
-            None,
-        )
-        if str(refs[0]["document_id"]) != source_doc:
-            raise ValueError("Source document/version mismatch")
-        db.add(
-            Unit(
-                id=uuid4(),
-                document_id=job.id,
-                owner_id=job.owner_id,
-                position=position,
-                content=unit["body"],
-                context=unit["context"],
-                embedding_text=unit["embedding_text"],
-                input_hash=unit["input_hash"],
-                embedding_model=unit["embedding_model"],
-                dimensions=unit["dimensions"],
-                embedding=unit["embedding"],
-                source_refs=refs,
-                requirement_links=unit["requirement_links"],
-            )
-        )
-    job.unit_count = len(payload.get("units", []))
-    job.requirements = requirements
-    job.missing_information = missing
-    job.status = "ready" if coverage_publishable(payload) else "needs_review"
-    job.error_message = (
-        None
-        if job.status == "ready"
-        else "요구사항 또는 근거 확인이 끝나지 않았습니다. 진단을 확인한 뒤 다시 준비해 주세요."
-    )
-    job.finished_at = now()
-    job.locked_by = None
-    job.lease_expires_at = None
-    job.diagnostics = {
-        "stage": job.status,
-        "selection_validation": payload.get("selection_validation", {}),
-    }
-    db.flush()
-    return True
+        if r['status']!='supported':missing.append(r)
+    for position,unit in enumerate(payload.get('units',[])):
+        if str(unit['owner_id'])!=str(job.owner_id):raise ValueError('Company information owner mismatch')
+        if job.snapshot.get('model') and unit['embedding_model']!=job.snapshot['model']:
+            raise ValueError('A embedding model differs from the source snapshot')
+        valid_embedding({'model':unit['embedding_model'],'dimensions':unit['dimensions'],'embedding':unit['embedding']},None)
+        if input_digest(unit['embedding_text'])!=unit['input_hash']:raise ValueError('Embedding input hash mismatch')
+        refs=[evidence[sid] for sid in unit['source_ids']]
+        if not refs or any(str(r['owner_id'])!=str(job.owner_id) or str(r['version_id']) not in valid_versions for r in refs):
+            raise ValueError('Source reference is outside the fixed upload snapshot')
+        if len(refs)!=1 or unit['body']!=refs[0]['text'] or unit['context']!=refs[0]['context']:
+            raise ValueError('A content must equal its original source and context')
+        original=db.get(DocumentParagraph,UUID(refs[0]['paragraph_id']))
+        if original is None or str(original.version_id)!=str(refs[0]['version_id']) or original.content!=unit['body'] or original.embedding_text!=unit['context']:
+            raise ValueError('Published A does not match the stored original paragraph')
+        expected_input=original.embedding_text if original.content in original.embedding_text else original.content+'\n'+original.embedding_text
+        if unit['embedding_text']!=expected_input:raise ValueError('A vector input differs from the original context')
+        source_doc=next((s['document_id'] for s in job.snapshot['company'] if s['version_id']==str(original.version_id)),None)
+        if str(refs[0]['document_id'])!=source_doc:raise ValueError('Source document/version mismatch')
+        db.add(Unit(id=uuid4(),document_id=job.id,owner_id=job.owner_id,position=position,
+            content=unit['body'],context=unit['context'],embedding_text=unit['embedding_text'],input_hash=unit['input_hash'],
+            embedding_model=unit['embedding_model'],dimensions=unit['dimensions'],embedding=unit['embedding'],
+            source_refs=refs,requirement_links=unit['requirement_links']))
+    job.unit_count=len(payload.get('units',[]));job.requirements=requirements;job.missing_information=missing
+    job.status='ready' if coverage_publishable(payload) else 'needs_review'
+    job.error_message=None if job.status=='ready' else '요구사항 또는 근거 확인이 끝나지 않았습니다. 진단을 확인한 뒤 다시 준비해 주세요.'
+    job.finished_at=now();job.locked_by=None;job.lease_expires_at=None
+    job.diagnostics={**(job.diagnostics or {}),'stage':job.status,'selection_validation':payload.get('selection_validation',{}),
+        'progress':{'percent':100 if job.status=='ready' else 99,'label':'회사정보 준비 완료' if job.status=='ready' else '선별 결과 확인 필요'}}
+    db.flush();return True
 
 
-def process_job(identifier, token, session_factory, *, builder=None):
-    from app.services.company_information.builder import (
-        run_chain,
-        load_corpus,
-        load_notice_corpus,
-        model_request,
-    )
+def process_job(identifier,token,session_factory,*,builder=None):
+    from app.services.company_information.builder import run_chain,load_corpus,load_notice_corpus,model_request
     from app.services.company_information.retrieval import hierarchical_compare
     from app.services.summary_embedding import embed_summary
     from app.services.notice_store import storage_root
-
+    current_percent=0
+    def report_progress(stage,completed,total):
+        nonlocal current_percent
+        stages={'loading':(1,10,'자료 확인'), 'requirements':(10,35,'공고 요구사항 분석'),
+            'retrieval':(35,65,'회사자료 검색·선별'), 'validation':(65,90,'근거·부족 정보 확인'), 'storage':(90,99,'임베딩 확인·저장')}
+        start,end,label=stages[stage]
+        percent=start+int((end-start)*min(1,max(0,completed/max(1,total))))
+        current_percent=max(current_percent,percent)
+        with session_factory() as progress_db:
+            if not heartbeat(progress_db,identifier,token,stage,{'percent':current_percent,'label':label,'completed':completed,'total':total}):
+                raise RuntimeError('회사정보 작업이 취소되거나 대체되었습니다.')
+            progress_db.commit()
     with session_factory() as db:
         job = db.get(A, identifier)
         if job is None or job.locked_by != token:
@@ -451,12 +374,13 @@ def process_job(identifier, token, session_factory, *, builder=None):
             validation_manifest=None,
         )
         # Materialize only primitive records; release DB sessions before any inference.
-        reports = [hierarchical_compare(db.connection(), did, args) for did in ids]
-        for report in reports:
-            report["owner_id"] = str(owner)
-        corpus = load_corpus(db.connection(), ids)
-        notices = load_notice_corpus(db.connection(), reports)
-
+        reports=[]
+        report_progress('loading',0,len(ids))
+        for index,did in enumerate(ids,1):
+            reports.append(hierarchical_compare(db.connection(),did,args))
+            report_progress('loading',index,len(ids))
+        for report in reports:report['owner_id']=str(owner)
+        corpus=load_corpus(db.connection(),ids);notices=load_notice_corpus(db.connection(),reports)
     def check(stage):
         with session_factory() as db:
             if not heartbeat(db, identifier, token, stage):
@@ -468,19 +392,12 @@ def process_job(identifier, token, session_factory, *, builder=None):
         return model_request(stage, payload, schema, args)
 
     def embed(value):
-        check("embedding")
-        return embed_summary(value)
-
-    check("selecting_sources")
-    (builder or run_chain)(
-        reports, corpus, args, generate=generate, embed=embed, notice_corpus=notices
-    )
-    payload = json.loads(
-        (args.output / "company_information.json").read_text(encoding="utf-8")
-    )
-    evidence = json.loads((args.output / "evidence.json").read_text(encoding="utf-8"))[
-        "sources"
-    ]
+        check('embedding');return embed_summary(value)
+    check('selecting_sources')
+    (builder or run_chain)(reports,corpus,args,generate=generate,embed=embed,notice_corpus=notices,progress=report_progress)
+    report_progress('storage',1,1)
+    payload=json.loads((args.output/'company_information.json').read_text(encoding='utf-8'))
+    evidence=json.loads((args.output/'evidence.json').read_text(encoding='utf-8'))['sources']
     with session_factory() as db:
         publish(db, identifier, token, payload, evidence)
         db.commit()

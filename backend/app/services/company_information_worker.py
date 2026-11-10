@@ -45,18 +45,9 @@ def work_once(factory=None, processor=None):
                 .with_for_update()
             )
             if row:
-                row.status = "failed"
-                row.locked_by = None
-                row.finished_at = now()
-                row.error_message = (
-                    error.detail
-                    if hasattr(error, "detail")
-                    else "회사정보 생성 중 오류가 발생했습니다. 서버 진단을 확인해 주세요."
-                )
-                row.diagnostics = {
-                    "stage": "failed",
-                    "error_type": type(error).__name__,
-                }
+                row.status='failed';row.locked_by=None;row.finished_at=now()
+                row.error_message=error.detail if hasattr(error,'detail') else '회사정보 생성 중 오류가 발생했습니다. 서버 진단을 확인해 주세요.'
+                row.diagnostics={**(row.diagnostics or {}),'stage':'failed','error_type':type(error).__name__}
             db.commit()
     finally:
         stop.set()

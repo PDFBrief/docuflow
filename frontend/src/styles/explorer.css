@@ -1452,3 +1452,12 @@ a.notice-file-chip:hover {
 .company-information-panel small { color: #596a70; }
 .company-information-ready { color: #147d65; }
 @media (max-width: 640px) { .company-information-panel { align-items: stretch; flex-direction: column; } }
+
+.company-information-panel > div { min-width: 0; flex: 1; }
+.company-information-progress { margin: .75rem 0; }
+.company-information-progress-label { display: flex; justify-content: space-between; gap: .75rem; font-size: .8rem; margin-bottom: .35rem; }
+.company-information-progress progress { display: block; width: 100%; height: .55rem; border: 0; border-radius: 1rem; overflow: hidden; accent-color: #147d65; }
+.company-information-progress progress::-webkit-progress-bar { background: #e4ece9; border-radius: 1rem; }
+.company-information-progress progress::-webkit-progress-value { background: #147d65; border-radius: 1rem; transition: width .3s ease; }
+.company-information-progress progress::-moz-progress-bar { background: #147d65; border-radius: 1rem; }
+@media (prefers-reduced-motion: reduce) { .company-information-progress progress::-webkit-progress-value { transition: none; } }

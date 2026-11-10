@@ -364,55 +364,32 @@ def bounded_batches(rows, budget):
     return batches, oversized
 
 
-def extract_requirements(notices, args, generate, reviews):
-    minimal = [
-        {k: row[k] for k in ("id", "text")} for row in notices if row["text"].strip()
-    ]
-    batches, oversized = bounded_batches(
-        minimal, max(300, args.generation_context - 5500)
-    )
+def extract_requirements(notices, args, generate, reviews, progress=None):
+    minimal = [{k: row[k] for k in ('id', 'text')} for row in notices if row['text'].strip()]
+    batches, oversized = bounded_batches(minimal, max(300, args.generation_context-5500))
     if oversized:
         reviews.append(
             {"reason": "notice_paragraphs_exceed_context", "notice_ids": oversized}
         )
     requirements, seen = [], set()
     for index, batch in enumerate(batches, 1):
-        print(f"[공고 요구사항 분석 {index}/{len(batches)}]", flush=True)
-        answer = generate(
-            "outline",
-            {"announcement_sources": batch},
-            schema_for("outline", [r["id"] for r in batch], args.chain_max_sections),
-        )
-        validate_shape(
-            answer,
-            schema_for("outline", [r["id"] for r in batch], args.chain_max_sections),
-        )
-        for item in answer["sections"]:
-            if item["requirement_quote"] in item["notice_ids"]:
-                item["requirement_quote"] = next(
-                    r["text"] for r in batch if r["id"] == item["requirement_quote"]
-                )
-                item["quote_resolved_from_selected_source"] = True
-            if not any(
-                item["requirement_quote"] in r["text"]
-                for r in batch
-                if r["id"] in item["notice_ids"]
-            ):
-                reviews.append(
-                    {"reason": "requirement_quote_not_in_notice", "item": item}
-                )
-                continue
-            if not any(c.isalpha() for c in item["requirement_quote"]):
-                reviews.append({"reason": "requirement_not_informative", "item": item})
-                continue
-            key = (
-                " ".join(item["title"].split()),
-                " ".join(item["requirement_quote"].split()),
-            )
+        if progress:progress('requirements', index-1, len(batches))
+        print(f'[공고 요구사항 분석 {index}/{len(batches)}]', flush=True)
+        answer = generate('outline', {'announcement_sources': batch}, schema_for('outline', [r['id'] for r in batch], args.chain_max_sections))
+        validate_shape(answer, schema_for('outline', [r['id'] for r in batch], args.chain_max_sections))
+        for item in answer['sections']:
+            if item['requirement_quote'] in item['notice_ids']:
+                item['requirement_quote'] = next(r['text'] for r in batch if r['id'] == item['requirement_quote'])
+                item['quote_resolved_from_selected_source'] = True
+            if not any(item['requirement_quote'] in r['text'] for r in batch if r['id'] in item['notice_ids']):
+                reviews.append({'reason': 'requirement_quote_not_in_notice', 'item': item}); continue
+            if not any(c.isalpha() for c in item['requirement_quote']):
+                reviews.append({'reason': 'requirement_not_informative', 'item': item}); continue
+            key = (' '.join(item['title'].split()), ' '.join(item['requirement_quote'].split()))
             if key in seen:
                 continue
-            seen.add(key)
-            requirements.append(item)
+            seen.add(key); requirements.append(item)
+    if progress:progress('requirements', len(batches), len(batches))
     if not requirements:
         raise ValueError(
             "공고 원문에서 근거가 연결된 회사정보 요구사항을 추출하지 못했습니다. outline 응답을 확인하세요."
@@ -525,7 +502,7 @@ def render_chain(args, sections, seeds):
     )
 
 
-def run_chain(reports, corpus, args, *, generate=None, embed=None, notice_corpus=None):
+def run_chain(reports, corpus, args, *, generate=None, embed=None, notice_corpus=None, progress=None):
     if not corpus:
         raise ValueError(
             "추가 검색용 전체 회사 단락 스냅샷이 없습니다. --remote-docuflow로 새 실행하세요."
@@ -705,59 +682,21 @@ def run_chain(reports, corpus, args, *, generate=None, embed=None, notice_corpus
     checkpoint("running")
     try:
         for owner, sources in seeds.items():
-            owned_versions = {
-                str(r["notice_version_id"])
-                for d in reports
-                for r in d["paragraph_matches"]
-                if str(r["owner_id"]) == owner
-            }
-            owned_documents = {
-                str(r["document_id"]) for r in corpus if str(r["owner_id"]) == owner
-            }
-            owned_announcements = {
-                str(d["announcement_id"])
-                for d in reports
-                if d.get("announcement_id")
-                and (
-                    str(d.get("document_id")) in owned_documents
-                    or any(str(r["owner_id"]) == owner for r in d["paragraph_matches"])
-                )
-            }
-            scoped_notices = [
-                r
-                for r in notice_corpus
-                if str(r.get("announcement_id", "")) in owned_announcements
-                or (
-                    not r.get("announcement_id")
-                    and str(r["version_id"]) in owned_versions
-                )
-            ]
-            requirements = extract_requirements(scoped_notices, args, generate, reviews)
-            outlines.append(
-                {
-                    "owner_id": owner,
-                    "sections": requirements,
-                    "notice_scope": notice_scope,
-                }
-            )
-            checkpoint("running")
+            owned_versions = {str(r['notice_version_id']) for d in reports for r in d['paragraph_matches']
+                              if str(r['owner_id']) == owner}
+            owned_documents = {str(r['document_id']) for r in corpus if str(r['owner_id']) == owner}
+            owned_announcements = {str(d['announcement_id']) for d in reports if d.get('announcement_id')
+                and (str(d.get('document_id')) in owned_documents or any(str(r['owner_id']) == owner for r in d['paragraph_matches']))}
+            scoped_notices = [r for r in notice_corpus if str(r.get('announcement_id', '')) in owned_announcements
+                              or (not r.get('announcement_id') and str(r['version_id']) in owned_versions)]
+            requirements = extract_requirements(scoped_notices, args, generate, reviews, progress=progress)
+            outlines.append({'owner_id': owner, 'sections': requirements, 'notice_scope': notice_scope})
+            checkpoint('running')
             for index, item in enumerate(requirements, 1):
-                print(
-                    f'[요구사항 검색·재정렬 {index}/{len(requirements)}] {item["title"]}',
-                    flush=True,
-                )
-                variants = list(
-                    dict.fromkeys(
-                        [
-                            " ".join(item["query"].split()),
-                            " ".join(
-                                (
-                                    item["title"] + " " + item["requirement_quote"]
-                                ).split()
-                            ),
-                        ]
-                    )
-                )
+                if progress:progress('retrieval', index-1, len(requirements))
+                print(f'[요구사항 검색·재정렬 {index}/{len(requirements)}] {item["title"]}', flush=True)
+                variants = list(dict.fromkeys([' '.join(item['query'].split()),
+                    ' '.join((item['title']+' '+item['requirement_quote']).split())]))
                 pool = {}
                 for query_text in variants:
                     result = embed(query_text)
@@ -781,14 +720,8 @@ def run_chain(reports, corpus, args, *, generate=None, embed=None, notice_corpus
                 hits = hits[: args.top_k]
                 evidence = {h["paragraph_id"]: reference(h) for h in hits}
                 refs = list(evidence.values())
-                section = {
-                    "owner_id": owner,
-                    "title": item["title"],
-                    "requirement": item,
-                    "evidence": refs,
-                    "accepted": [],
-                    "source_hits": hits,
-                }
+                if progress:progress('retrieval', index, len(requirements))
+                section = {'owner_id': owner, 'title': item['title'], 'requirement': item, 'evidence': refs, 'accepted': [], 'source_hits': hits}
                 sections.append(section)
                 expanded.append(
                     {
@@ -823,95 +756,36 @@ def run_chain(reports, corpus, args, *, generate=None, embed=None, notice_corpus
         from app.services.company_information.validation import validate_requirements
 
         for owner in seeds:
-            owned_sections = [s for s in sections if s["owner_id"] == owner]
-            requirements = [s["requirement"] for s in owned_sections]
-            candidate_ids = {
-                s["title"]: [str(h["paragraph_id"]) for h in s["source_hits"]]
-                for s in owned_sections
-            }
-            coverage = validate_requirements(
-                requirements,
-                notice_corpus,
-                corpus,
-                owner,
-                args,
-                generate,
-                candidates=candidate_ids,
-            )
-            coverage_reports.append({"owner_id": owner, **coverage})
-            for section, record in zip(owned_sections, coverage["requirements"]):
-                section["candidate_source_hits"] = section["source_hits"]
-                section["source_hits"] = []
-                section["coverage"] = record
-                section["requirement"]["coverage_status"] = record["status"]
-                for part in record.get("parts", []):
-                    if part["status"] not in ("supported", "partial"):
+            owned_sections = [s for s in sections if s['owner_id'] == owner]
+            requirements = [s['requirement'] for s in owned_sections]
+            candidate_ids = {s['title']: [str(h['paragraph_id']) for h in s['source_hits']] for s in owned_sections}
+            coverage = validate_requirements(requirements, notice_corpus, corpus, owner, args, generate, candidates=candidate_ids, progress=progress)
+            coverage_reports.append({'owner_id': owner, **coverage})
+            for section, record in zip(owned_sections, coverage['requirements']):
+                section['candidate_source_hits'] = section['source_hits']
+                section['source_hits'] = []
+                section['coverage'] = record
+                section['requirement']['coverage_status'] = record['status']
+                for part in record.get('parts', []):
+                    if part['status'] not in ('supported', 'partial'):
                         continue
-                    row = next(
-                        (
-                            r
-                            for r in corpus
-                            if str(r["owner_id"]) == owner
-                            and str(r["paragraph_id"]) == part["source_id"]
-                            and r["model_name"] == queries[0]["model"]
-                            and r["dimensions"] == queries[0]["dimensions"]
-                        ),
-                        None,
-                    )
-                    if row is not None and row["paragraph_id"] not in [
-                        r["paragraph_id"] for r in section["source_hits"]
-                    ]:
-                        section["source_hits"].append(
-                            {
-                                **row,
-                                "relevance_review": {
-                                    "relevance": (
-                                        "direct"
-                                        if part["status"] == "supported"
-                                        else "partial"
-                                    ),
-                                    "reason": part["reason"],
-                                    "answer_quote": part["quote"],
-                                },
-                            }
-                        )
-                if record["status"] != "supported":
-                    reviews.append(
-                        {
-                            "reason": "requirement_not_fully_supported",
-                            "owner_id": owner,
-                            "coverage": record,
-                        }
-                    )
-        checkpoint("validating_information_coverage")
-        checkpoint("assembling_original_source_units")
-        expected = (
-            {"model": queries[0]["model"], "dimensions": queries[0]["dimensions"]}
-            if queries
-            else None
-        )
-        payload, final_evidence, unit_errors = build_source_payload(
-            sections, corpus, reports, embed, expected=expected
-        )
-        payload["selection_validation"] = {
-            "ready_for_draft": bool(coverage_reports)
-            and all(r["ready_for_draft"] for r in coverage_reports),
-            "requirements": [
-                r for report in coverage_reports for r in report["requirements"]
-            ],
-            "extraction_incomplete": any(
-                r.get("reason")
-                in (
-                    "requirement_limit",
-                    "notice_paragraphs_exceed_context",
-                    "requirement_quote_not_in_notice",
-                    "requirement_not_informative",
-                )
-                for r in reviews
-            ),
-        }
-        if payload["selection_validation"]["extraction_incomplete"]:
-            payload["selection_validation"]["ready_for_draft"] = False
+                    row = next((r for r in corpus if str(r['owner_id']) == owner and str(r['paragraph_id']) == part['source_id']
+                                and r['model_name'] == queries[0]['model'] and r['dimensions'] == queries[0]['dimensions']), None)
+                    if row is not None and row['paragraph_id'] not in [r['paragraph_id'] for r in section['source_hits']]:
+                        section['source_hits'].append({**row,'relevance_review':{'relevance':'direct' if part['status']=='supported' else 'partial',
+                            'reason':part['reason'], 'answer_quote':part['quote']}})
+                if record['status'] != 'supported':
+                    reviews.append({'reason':'requirement_not_fully_supported','owner_id':owner,'coverage':record})
+        checkpoint('validating_information_coverage')
+        if progress:progress('storage', 0, 1)
+        checkpoint('assembling_original_source_units')
+        expected = {'model': queries[0]['model'], 'dimensions': queries[0]['dimensions']} if queries else None
+        payload, final_evidence, unit_errors = build_source_payload(sections, corpus, reports, embed, expected=expected)
+        payload['selection_validation'] = {'ready_for_draft': bool(coverage_reports) and all(r['ready_for_draft'] for r in coverage_reports),
+            'requirements': [r for report in coverage_reports for r in report['requirements']],
+            'extraction_incomplete': any(r.get('reason') in ('requirement_limit','notice_paragraphs_exceed_context','requirement_quote_not_in_notice','requirement_not_informative') for r in reviews)}
+        if payload['selection_validation']['extraction_incomplete']:
+            payload['selection_validation']['ready_for_draft'] = False
         reviews.extend(unit_errors)
         source_stats.update(
             unique_units=len(payload["units"]),

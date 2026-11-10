@@ -61,9 +61,7 @@ def text_key(value):
     return " ".join(value.split())
 
 
-def validate_requirements(
-    requirements, notices, corpus, owner, args, generate, *, candidates=None
-):
+def validate_requirements(requirements, notices, corpus, owner, args, generate, *, candidates=None, progress=None):
     from app.services.company_information.builder import bounded_batches, validate_shape
 
     start = time.monotonic()
@@ -90,21 +88,15 @@ def validate_requirements(
             continue
         key = (str(row["document_id"]), text_key(row["content"]))
         if key in unique:
-            duplicates.append(str(row["paragraph_id"]))
-            continue
-        unique[key] = row
-    sources = {str(r["paragraph_id"]): r for r in unique.values()}
-    notice_map = {str(r["id"]): r["text"] for r in notices}
-    outcomes = []
-    for item in requirements:
-        record = {
-            "requirement": item,
-            "status": "validation_incomplete",
-            "parts": [],
-            "scanned_source_ids": [],
-            "total_unique_sources": len(sources),
-            "scan_complete": False,
-        }
+            duplicates.append(str(row['paragraph_id']));continue
+        unique[key]=row
+    sources={str(r['paragraph_id']):r for r in unique.values()}
+    notice_map={str(r['id']):r['text'] for r in notices}
+    outcomes=[]
+    for requirement_index,item in enumerate(requirements):
+        if progress:progress('validation', requirement_index, len(requirements))
+        record={'requirement':item,'status':'validation_incomplete','parts':[],'scanned_source_ids':[],
+                'total_unique_sources':len(sources),'scan_complete':False}
         outcomes.append(record)
         quote = item.get("requirement_quote", "")
         cited = [notice_map[i] for i in item.get("notice_ids", []) if i in notice_map]
@@ -261,32 +253,22 @@ def validate_requirements(
         except Exception as error:
             record["reason"] = str(error)
             # Any unvisited/failed source prevents an absence conclusion.
-            if record.get("parts") and any(
-                p["status"] != "not_found" for p in record["parts"]
-            ):
-                record["status"] = "partial"
-    valid = [r for r in outcomes if r["status"] != "invalid_requirement"]
-    ready = bool(valid) and all(r["status"] == "supported" for r in outcomes)
-    return {
-        "requirements": outcomes,
-        "ready_for_draft": ready,
-        "model_calls": calls,
-        "elapsed_seconds": time.monotonic() - start,
-        "max_calls": maximum,
-        "time_budget_seconds": seconds,
-        "duplicate_source_ids": duplicates,
-        "judgment_limit": "Model coverage judgment with exact quotes; not independent fact validation.",
-    }
+            if record.get('parts') and any(p['status']!='not_found' for p in record['parts']):record['status']='partial'
+    if progress:progress('validation', len(requirements), len(requirements))
+    valid=[r for r in outcomes if r['status']!='invalid_requirement']
+    ready=bool(valid) and all(r['status']=='supported' for r in outcomes)
+    return {'requirements':outcomes,'ready_for_draft':ready,'model_calls':calls,
+        'elapsed_seconds':time.monotonic()-start,'max_calls':maximum,'time_budget_seconds':seconds,
+        'duplicate_source_ids':duplicates,'judgment_limit':'Model coverage judgment with exact quotes; not independent fact validation.'}
 
 
-def audit_snapshot(path, args):
-    from app.services.company_information.builder import model_request, save
-
-    outlines = json.loads((path / "outline.json").read_text(encoding="utf-8"))
-    notices = json.loads((path / "notice_corpus.json").read_text(encoding="utf-8"))
-    corpus = json.loads((path / "paragraph_corpus.json").read_text(encoding="utf-8"))
-    args.output.mkdir(parents=True, exist_ok=True)
-    result = []
+def audit_snapshot(path,args):
+    from app.services.company_information.builder import model_request,save
+    outlines=json.loads((path/'outline.json').read_text(encoding='utf-8'))
+    notices=json.loads((path/'notice_corpus.json').read_text(encoding='utf-8'))
+    corpus=json.loads((path/'paragraph_corpus.json').read_text(encoding='utf-8'))
+    args.output.mkdir(parents=True,exist_ok=True)
+    result=[]
     for outline in outlines[:1]:
         requirements = outline["sections"][: args.audit_limit]
         result.append(
