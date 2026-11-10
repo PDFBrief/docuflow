@@ -1,0 +1,130 @@
+import json
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import uuid4
+
+import httpx
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.services.llm.contracts import ToolFailure
+from app.services.llm.ljh.doc_draft_tool import (
+    extract_form_fields_node,
+    route_after_form_fields,
+    route_after_form_load,
+)
+
+
+class FormFieldExtractionTests(unittest.TestCase):
+    def setUp(self):
+        self.document_id = uuid4()
+        self.version_id = uuid4()
+        self.block_id = uuid4()
+        self.state = {
+            "selected_form": {
+                "document_id": self.document_id,
+                "version_id": self.version_id,
+                "source_type": "user_upload",
+                "name": "application.pdf",
+                "category": "신청서",
+                "extraction": "ready",
+                "embedding": "ready",
+            },
+            "form_blocks": [{
+                "block_id": self.block_id,
+                "block_index": 0,
+                "block_type": "paragraph",
+                "page_number": 1,
+                "content": "회사명: 가나다 주식회사",
+                "table_data": None,
+                "source_locator": {},
+            }],
+        }
+        self.llm = SimpleNamespace(
+            model="qwen3:4b",
+            base_url="http://ollama",
+            timeout=5,
+            context=2048,
+            gpu_layers=0,
+            max_output_tokens=512,
+        )
+
+    def run_extraction(self, fields):
+        real_client = httpx.Client
+
+        def respond(_request):
+            return httpx.Response(200, json={
+                "done": True,
+                "message": {"content": json.dumps({"fields": fields}, ensure_ascii=False)},
+            })
+
+        def client_factory(**kwargs):
+            return real_client(**kwargs, transport=httpx.MockTransport(respond))
+
+        with patch(
+            "app.services.llm.agent.get_agent_llm", return_value=self.llm
+        ), patch(
+            "app.services.llm.ljh.doc_draft_tool.httpx.Client",
+            side_effect=client_factory,
+        ):
+            return extract_form_fields_node(self.state)
+
+    def test_extracted_field_keeps_verified_block_source(self):
+        result = self.run_extraction([{
+            "label": "회사명",
+            "writing_rules": [],
+            "required": True,
+            "value_status": "filled",
+            "existing_value": "가나다 주식회사",
+            "source_block_indexes": [0],
+        }])
+        field = result["form_fields"][0]
+        self.assertEqual(result["form_field_extraction_status"], "ready")
+        self.assertEqual(field["field_key"], "field_001")
+        self.assertEqual(field["value_status"], "filled")
+        self.assertEqual(field["sources"][0].block_id, self.block_id)
+
+    def test_unverified_existing_value_is_marked_unclear(self):
+        result = self.run_extraction([{
+            "label": "대표자",
+            "writing_rules": [],
+            "required": None,
+            "value_status": "filled",
+            "existing_value": "환각된 값",
+            "source_block_indexes": [0],
+        }])
+        field = result["form_fields"][0]
+        self.assertEqual(field["value_status"], "unclear")
+        self.assertIsNone(field["existing_value"])
+
+    def test_unknown_source_block_is_rejected(self):
+        with self.assertRaises(ToolFailure):
+            self.run_extraction([{
+                "label": "회사명",
+                "writing_rules": [],
+                "required": None,
+                "value_status": "blank",
+                "existing_value": None,
+                "source_block_indexes": [9],
+            }])
+
+    def test_routes_form_blocks_through_extraction_before_company_info(self):
+        self.assertEqual(
+            route_after_form_load({"form_load_status": "ready"}),
+            "extract_form_fields",
+        )
+        self.assertEqual(
+            route_after_form_fields({
+                "form_field_extraction_status": "ready",
+                "form_fields": [{"field_key": "field_001"}],
+            }),
+            "load_company_summary",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
