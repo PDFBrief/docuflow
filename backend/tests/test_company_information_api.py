@@ -80,6 +80,7 @@ class APITests(unittest.TestCase):
 
     def test_vector_persist_and_search_with_provenance(self):
         job=self.ready();self.assertTrue(self.client.get(self.url).json()['readyForDraft'])
+        self.assertEqual(self.client.get(self.url).json()['progress']['percent'],100)
         result=self.client.post(self.url+'/search',json={'embedding':[1.,0.],'model':'fixture'})
         self.assertEqual(result.status_code,200);self.assertEqual(result.json()['documentId'],str(job))
         item=result.json()['items'][0];self.assertAlmostEqual(item['similarity'],1.)
@@ -117,6 +118,17 @@ class APITests(unittest.TestCase):
         with self.factory() as db:svc.publish(db,job,token,payload,evidence);db.commit()
         self.assertEqual(self.client.get(self.url).json()['status'],'needs_review')
         self.assertFalse(self.client.get(self.url).json()['readyForDraft'])
+        self.assertLess(self.client.get(self.url).json()['progress']['percent'],100)
+
+    def test_heartbeat_stage_updates_preserve_progress(self):
+        job,token=self.claimed()
+        with self.factory() as db:
+            self.assertTrue(svc.heartbeat(db,job,token,'requirements',{'percent':20,'label':'공고 분석','completed':2,'total':7}))
+            db.commit()
+            self.assertTrue(svc.heartbeat(db,job,token,'outline'));db.commit()
+        state=self.client.get(self.url).json()
+        self.assertEqual(state['stage'],'outline')
+        self.assertEqual(state['progress']['percent'],20)
 
     def test_confirmed_missing_information_can_be_ready_with_explicit_gaps(self):
         job,token=self.claimed();payload,evidence=self.payload()

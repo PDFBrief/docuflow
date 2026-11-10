@@ -27,7 +27,7 @@ def text_key(value):
     return ' '.join(value.split())
 
 
-def validate_requirements(requirements, notices, corpus, owner, args, generate, *, candidates=None):
+def validate_requirements(requirements, notices, corpus, owner, args, generate, *, candidates=None, progress=None):
     from app.services.company_information.builder import bounded_batches, validate_shape
     start=time.monotonic();calls=0
     maximum=getattr(args,'validation_max_calls',6);seconds=getattr(args,'validation_seconds',90.)
@@ -53,7 +53,8 @@ def validate_requirements(requirements, notices, corpus, owner, args, generate, 
     sources={str(r['paragraph_id']):r for r in unique.values()}
     notice_map={str(r['id']):r['text'] for r in notices}
     outcomes=[]
-    for item in requirements:
+    for requirement_index,item in enumerate(requirements):
+        if progress:progress('validation', requirement_index, len(requirements))
         record={'requirement':item,'status':'validation_incomplete','parts':[],'scanned_source_ids':[],
                 'total_unique_sources':len(sources),'scan_complete':False}
         outcomes.append(record)
@@ -113,6 +114,7 @@ def validate_requirements(requirements, notices, corpus, owner, args, generate, 
             record['reason']=str(error)
             # Any unvisited/failed source prevents an absence conclusion.
             if record.get('parts') and any(p['status']!='not_found' for p in record['parts']):record['status']='partial'
+    if progress:progress('validation', len(requirements), len(requirements))
     valid=[r for r in outcomes if r['status']!='invalid_requirement']
     ready=bool(valid) and all(r['status']=='supported' for r in outcomes)
     return {'requirements':outcomes,'ready_for_draft':ready,'model_calls':calls,

@@ -20,6 +20,8 @@ export function CompanyInformationPanel({ noticeId, documents, uploading }: Prop
   useEffect(() => () => { submission.current?.abort() }, [noticeId])
   const documentsKey = documents.map(d => `${d.id}:${d.versionId}`).sort().join(',')
   const busy = status?.status === 'queued' || status?.status === 'running'
+  const percent = status?.progress?.percent ?? (status?.status === 'ready' ? 100 : busy && status.status === 'running' ? undefined : 0)
+  const progressLabel = status?.progress?.label ?? labels[status?.status ?? 'not_created']
 
   useEffect(() => {
     let stopped = false
@@ -61,6 +63,15 @@ export function CompanyInformationPanel({ noticeId, documents, uploading }: Prop
     <div>
       <strong>{status?.stale ? '자료가 변경되었습니다. 회사정보를 다시 준비해 주세요.' : labels[status?.status ?? 'not_created']}</strong>
       <p>현재 업로드한 자료로 이 공고에 사용할 회사정보를 준비합니다.</p>
+      {status && status.status !== 'not_created' && <div className="company-information-progress">
+        <div className="company-information-progress-label">
+          <span>{progressLabel}{status.progress?.total ? ` (${status.progress.completed ?? 0}/${status.progress.total})` : ''}</span>
+          <span>{percent === undefined ? '진행 중' : `${percent}%`}</span>
+        </div>
+        <progress max={100} value={percent} aria-label="회사정보 준비 진행률"
+          aria-valuetext={percent === undefined ? progressLabel : `${progressLabel}, ${percent}%`} />
+        <small>단계 기준 진행률</small>
+      </div>}
       {status?.unitCount ? <small>저장된 정보 {status.unitCount}개</small> : null}
       {status?.readyForDraft && !status.stale && <p className="company-information-ready">초안 작성에 사용할 수 있습니다.
         {status.missingInformation?.length ? ' 부족한 정보는 초안 작성 시 별도로 확인합니다.' : ''}</p>}

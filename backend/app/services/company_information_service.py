@@ -83,6 +83,7 @@ def status_view(db,owner,announcement):
         'readyForDraft':good is not None,'availableDocumentId':str(good.id) if good else None,
         'stale':latest.snapshot_hash!=digest,'missingInformation':latest.missing_information,
         'error':latest.error_message,'stage':(latest.diagnostics or {}).get('stage'),
+        'progress':(latest.diagnostics or {}).get('progress', {'percent':0,'label':'처리 대기 중'} if latest.status=='queued' else {'percent':100,'label':'회사정보 준비 완료'} if latest.status=='ready' else None),
         'createdAt':latest.created_at.isoformat(),'finishedAt':latest.finished_at.isoformat() if latest.finished_at else None}
 
 
@@ -96,13 +97,18 @@ def claim(db):
     row=db.scalar(select(A).where(A.status=='queued').order_by(A.created_at).with_for_update(skip_locked=True).limit(1))
     if not row:return None
     row.status='running';row.locked_by=uuid4().hex;row.lease_expires_at=now()+timedelta(seconds=90);row.attempts+=1
+    row.error_message=None
+    row.diagnostics={'stage':'loading','progress':{'percent':1,'label':'중단된 작업 다시 시작' if row.attempts>1 else '자료 확인'},'attempt':row.attempts}
     db.flush();return row.id,row.locked_by
 
 
-def heartbeat(db,identifier,token,stage=None):
+def heartbeat(db,identifier,token,stage=None,progress=None):
     from sqlalchemy import update
     values={'lease_expires_at':now()+timedelta(seconds=90)}
-    if stage:values['diagnostics']={'stage':stage}
+    changes={}
+    if stage:changes['stage']=stage
+    if progress is not None:changes['progress']=progress
+    if changes:values['diagnostics']=A.diagnostics.op('||')(changes)
     return db.execute(update(A).where(A.id==identifier,A.locked_by==token,A.status=='running').values(**values)).rowcount==1
 
 
@@ -155,7 +161,8 @@ def publish(db,identifier,token,payload,evidence):
     job.status='ready' if coverage_publishable(payload) else 'needs_review'
     job.error_message=None if job.status=='ready' else '요구사항 또는 근거 확인이 끝나지 않았습니다. 진단을 확인한 뒤 다시 준비해 주세요.'
     job.finished_at=now();job.locked_by=None;job.lease_expires_at=None
-    job.diagnostics={'stage':job.status,'selection_validation':payload.get('selection_validation',{})}
+    job.diagnostics={**(job.diagnostics or {}),'stage':job.status,'selection_validation':payload.get('selection_validation',{}),
+        'progress':{'percent':100 if job.status=='ready' else 99,'label':'회사정보 준비 완료' if job.status=='ready' else '선별 결과 확인 필요'}}
     db.flush();return True
 
 
@@ -164,6 +171,18 @@ def process_job(identifier,token,session_factory,*,builder=None):
     from app.services.company_information.retrieval import hierarchical_compare
     from app.services.summary_embedding import embed_summary
     from app.services.notice_store import storage_root
+    current_percent=0
+    def report_progress(stage,completed,total):
+        nonlocal current_percent
+        stages={'loading':(1,10,'자료 확인'), 'requirements':(10,35,'공고 요구사항 분석'),
+            'retrieval':(35,65,'회사자료 검색·선별'), 'validation':(65,90,'근거·부족 정보 확인'), 'storage':(90,99,'임베딩 확인·저장')}
+        start,end,label=stages[stage]
+        percent=start+int((end-start)*min(1,max(0,completed/max(1,total))))
+        current_percent=max(current_percent,percent)
+        with session_factory() as progress_db:
+            if not heartbeat(progress_db,identifier,token,stage,{'percent':current_percent,'label':label,'completed':completed,'total':total}):
+                raise RuntimeError('회사정보 작업이 취소되거나 대체되었습니다.')
+            progress_db.commit()
     with session_factory() as db:
         job=db.get(A,identifier)
         if job is None or job.locked_by!=token:return
@@ -182,7 +201,11 @@ def process_job(identifier,token,session_factory,*,builder=None):
             request_timeout_seconds=float(os.getenv('COMPANY_INFORMATION_REQUEST_TIMEOUT','45')),
             output=storage_root()/'company-information'/str(owner)/str(prep_id)/str(identifier),validation_manifest=None)
         # Materialize only primitive records; release DB sessions before any inference.
-        reports=[hierarchical_compare(db.connection(),did,args) for did in ids]
+        reports=[]
+        report_progress('loading',0,len(ids))
+        for index,did in enumerate(ids,1):
+            reports.append(hierarchical_compare(db.connection(),did,args))
+            report_progress('loading',index,len(ids))
         for report in reports:report['owner_id']=str(owner)
         corpus=load_corpus(db.connection(),ids);notices=load_notice_corpus(db.connection(),reports)
     def check(stage):
@@ -194,7 +217,8 @@ def process_job(identifier,token,session_factory,*,builder=None):
     def embed(value):
         check('embedding');return embed_summary(value)
     check('selecting_sources')
-    (builder or run_chain)(reports,corpus,args,generate=generate,embed=embed,notice_corpus=notices)
+    (builder or run_chain)(reports,corpus,args,generate=generate,embed=embed,notice_corpus=notices,progress=report_progress)
+    report_progress('storage',1,1)
     payload=json.loads((args.output/'company_information.json').read_text(encoding='utf-8'))
     evidence=json.loads((args.output/'evidence.json').read_text(encoding='utf-8'))['sources']
     with session_factory() as db:
