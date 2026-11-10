@@ -1446,3 +1446,9 @@ a.notice-file-chip:hover {
   .preparation-membership-actions { justify-content: flex-start; margin-top: 15px; max-width: none; }
   .preparation-membership-actions small { text-align: left; }
 }
+
+.company-information-panel { display: flex; gap: 1rem; align-items: center; justify-content: space-between; margin-top: 1rem; padding: 1rem; border: 1px solid var(--border, #dce4e5); border-radius: 12px; }
+.company-information-panel p { margin: .4rem 0; font-size: .85rem; }
+.company-information-panel small { color: #596a70; }
+.company-information-ready { color: #147d65; }
+@media (max-width: 640px) { .company-information-panel { align-items: stretch; flex-direction: column; } }

@@ -5,6 +5,7 @@ import { Button } from '../../components/common/Button'
 import { Icon } from '../../components/common/Icon'
 import { Panel } from '../../components/common/Panel'
 import { AgentChatPanel } from '../agent/AgentChatPanel'
+import { CompanyInformationPanel } from './CompanyInformationPanel'
 import { DocumentList } from './DocumentList'
 import { DocumentUpload } from './DocumentUpload'
 import { PreparationSteps } from './PreparationSteps'
@@ -99,6 +100,7 @@ export function PreparationPage({
               documents={documents}
               onRemove={onRemoveDocument}
             />
+            <CompanyInformationPanel key={active.id} noticeId={active.id} documents={documents} uploading={uploading} />
           </Panel> : <section className="notice-save-prompt" aria-label="공고 준비 시작">
             <span className="notice-save-symbol"><Icon name="folder" size={24} /></span>
             <div><h2>이 공고의 신청을 준비해 보세요</h2><p>준비 목록에 담으면 서류 업로드와 공고별 에이전트를 사용할 수 있어요.</p></div>

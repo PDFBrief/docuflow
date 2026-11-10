@@ -9,7 +9,7 @@ from app.core.config import BACKEND_ROOT
 log = logging.getLogger("uvicorn.error")
 
 
-async def supervise(stop):
+async def supervise(stop, module="app.services.announcement_embedding_worker"):
     process = None
     try:
         while not stop.is_set():
@@ -19,7 +19,7 @@ async def supervise(stop):
                         [
                             sys.executable,
                             "-m",
-                            "app.services.announcement_embedding_worker",
+                            module,
                         ],
                         cwd=BACKEND_ROOT,
                         creationflags=(
@@ -29,7 +29,7 @@ async def supervise(stop):
                         ),
                     )
                 except OSError:
-                    log.exception("공고 임베딩 워커 시작 실패")
+                    log.exception("백그라운드 워커 시작 실패: %s", module)
             for _ in range(10):
                 if stop.is_set():
                     break

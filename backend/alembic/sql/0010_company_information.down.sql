@@ -1,0 +1,2 @@
+DROP TABLE company_information_units;
+DROP TABLE company_information_documents;
