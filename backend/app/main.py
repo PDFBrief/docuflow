@@ -9,6 +9,10 @@ from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
 
+from app.core.access_logging import configure_access_logging
+
+configure_access_logging()
+
 from app.routers.notices import router as notices_router
 from app.routers.auth import router as auth_router
 from app.routers.admin import router as admin_router
