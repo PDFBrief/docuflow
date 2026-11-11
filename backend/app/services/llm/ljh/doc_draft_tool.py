@@ -8,8 +8,8 @@ Planned graph:
   announcement_sources -> retrieve_applicant_evidence
     -> generate_grounded_sections -> persist_complete | persist_partial
 
-The graph returns editable sections and citations. Database persistence and
-announcement attachment retrieval remain follow-up work.
+The graph persists editable sections and citations. Exporting a document file
+and retrieving announcement attachments remain follow-up work.
 """
 
 import json
@@ -18,7 +18,7 @@ from uuid import UUID
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, text
 
 from app.services.llm.contracts import (
     AgentContext,
@@ -621,6 +621,7 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
                 block_id=block["block_id"],
                 page_number=block["page_number"],
                 excerpt=block["content"][:500],
+                source_type="template",
             )
             for block in valid_blocks
         ]
@@ -778,6 +779,7 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                     block_id=block.id,
                     page_number=block.page_number,
                     excerpt=paragraph.content[:500],
+                    source_type="applicant",
                 )
                 if source not in sources:
                     sources.append(source)
@@ -830,6 +832,7 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                             block_id=locator[2],
                             page_number=locator[3],
                             excerpt=item["content"][:500],
+                            source_type="company",
                         )
                         if source not in sources:
                             sources.append(source)
@@ -959,6 +962,217 @@ def form_input_guidance(
     return result.get("form_load_message") or "신청서 확인을 마치지 못했습니다. 파일이 신청서 양식인지 확인하고 다시 선택해 주세요."
 
 
+def persist_draft_node(context: AgentContext, result: DraftWorkflowState) -> dict:
+    """Atomically persist one draft, its sections, citations, and initial revision."""
+    import os
+    from datetime import datetime, timezone
+    from uuid import uuid4
+
+    from app.database import get_session_factory
+    from app.models import (
+        AgentRun,
+        AgentRunDocument,
+        Document,
+        DocumentBlock,
+        DocumentVersion,
+        Draft,
+        DraftRevision,
+        DraftSection,
+        DraftSectionSource,
+    )
+
+    preparation_id = result["preparation_id"]
+    form = result["selected_form"]
+    form_document_id = form["document_id"]
+    form_version_id = form["version_id"]
+    idempotency_key = f"document_draft:{context.request_id}"
+    now = datetime.now(timezone.utc)
+
+    # Keep a JSON-safe snapshot so retries return the already persisted result.
+    section_payload = [
+        {
+            **section,
+            "sources": [source.model_dump(mode="json") for source in section["sources"]],
+        }
+        for section in result["sections"]
+    ]
+    missing = result.get("missing_information", [])
+
+    with get_session_factory()() as db, db.begin():
+        preparation = _require_current_scope(db, context)
+        if preparation.id != preparation_id:
+            raise ToolFailure("permission_denied", "현재 공고의 준비 공간이 변경되었습니다. 다시 요청해 주세요.")
+        # Serialize same-request retries before checking the unique idempotency key.
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
+            {"key": f"docuflow:draft:{context.user_id}:{context.request_id}"},
+        )
+        current_form = db.execute(
+            select(Document, DocumentVersion)
+            .join(DocumentVersion, DocumentVersion.document_id == Document.id)
+            .where(
+                Document.id == form_document_id,
+                Document.deleted_at.is_(None),
+                or_(
+                    (Document.source_type == "user_upload")
+                    & (Document.owner_id == context.user_id)
+                    & (Document.preparation_id == preparation.id),
+                    (Document.source_type == "announcement")
+                    & (Document.announcement_id == context.announcement_id),
+                ),
+                DocumentVersion.id == form_version_id,
+                DocumentVersion.is_current.is_(True),
+            )
+        ).first()
+        if current_form is None:
+            raise ToolFailure("not_found", "신청서 버전이 변경되었거나 현재 준비 공간에서 사용할 수 없습니다. 다시 요청해 주세요.")
+
+        existing_run = db.scalar(
+            select(AgentRun)
+            .where(AgentRun.owner_id == context.user_id,
+                   AgentRun.idempotency_key == idempotency_key)
+            .with_for_update()
+        )
+        if existing_run is not None:
+            if existing_run.form_version_id != form_version_id:
+                raise ToolFailure("invalid_arguments", "같은 요청 ID로 다른 신청서 초안을 저장할 수 없습니다.")
+            if existing_run.state.get("draft_id"):
+                return dict(existing_run.state)
+            raise ToolFailure("unavailable", "같은 요청의 초안 저장이 완료되지 않았습니다. 새 요청으로 다시 시도해 주세요.", retryable=True)
+
+        # Validate every citation against current owner/preparation scope before inserts.
+        source_rows: list[tuple[DraftSection, ToolSource, str]] = []
+        run_sources: dict[UUID, tuple[UUID, str]] = {
+            form_version_id: (form_document_id, "template")
+        }
+        for section in result["sections"]:
+            for source in section["sources"]:
+                if source.block_id is None:
+                    raise ToolFailure("unavailable", "출처 위치가 없어 초안을 안전하게 저장할 수 없습니다.")
+                source_row = db.execute(
+                    select(Document, DocumentVersion)
+                    .join(DocumentVersion, DocumentVersion.document_id == Document.id)
+                    .join(
+                        DocumentBlock,
+                        (DocumentBlock.version_id == DocumentVersion.id)
+                        & (DocumentBlock.id == source.block_id),
+                    )
+                    .where(Document.id == source.document_id,
+                           DocumentVersion.id == source.version_id,
+                           DocumentVersion.is_current.is_(True),
+                           Document.deleted_at.is_(None))
+                ).first()
+                if source_row is None:
+                    raise ToolFailure("not_found", "초안의 근거 문서가 변경되었거나 삭제되었습니다. 다시 요청해 주세요.")
+                document, _version = source_row
+                source_type = source.source_type
+                if source_type == "template":
+                    allowed = (
+                        document.id == form_document_id
+                        and (
+                            (document.source_type == "user_upload"
+                             and document.owner_id == context.user_id
+                             and document.preparation_id == preparation.id)
+                            or (document.source_type == "announcement"
+                                and document.announcement_id == context.announcement_id)
+                        )
+                    )
+                elif source_type in ("applicant", "company"):
+                    allowed = (document.source_type == "user_upload"
+                               and document.owner_id == context.user_id
+                               and document.preparation_id == preparation.id)
+                elif source_type == "announcement":
+                    allowed = (document.source_type == "announcement"
+                               and document.announcement_id == context.announcement_id)
+                else:
+                    allowed = False
+                if not allowed:
+                    raise ToolFailure("permission_denied", "초안 근거가 현재 공고의 접근 범위에 속하지 않습니다.")
+                role = {"template": "template", "applicant": "input",
+                        "company": "reference", "announcement": "announcement"}[source_type]
+                run_sources.setdefault(source.version_id, (source.document_id, role))
+                source_rows.append((section, source, source_type))
+
+        run_id, draft_id = uuid4(), uuid4()
+        persisted_result = {
+            "draft_id": str(draft_id),
+            "revision": 1,
+            "preparation_id": str(preparation.id),
+            "form_document_id": str(form_document_id),
+            "sections": section_payload,
+            "missing_information": missing,
+        }
+        run = AgentRun(
+            id=run_id,
+            owner_id=context.user_id,
+            preparation_id=preparation.id,
+            form_version_id=form_version_id,
+            idempotency_key=idempotency_key,
+            status="completed",
+            current_step="draft_persisted",
+            model_name=os.getenv("AGENT_MODEL_NAME", "qwen3:4b"),
+            state=persisted_result,
+            started_at=now,
+            finished_at=now,
+        )
+        db.add(run)
+        draft = Draft(
+            id=draft_id,
+            owner_id=context.user_id,
+            preparation_id=preparation.id,
+            run_id=run_id,
+            form_version_id=form_version_id,
+            title=f"{form['name']} 초안",
+            status="editing",
+            revision=1,
+        )
+        db.add(draft)
+        db.flush()
+
+        section_models: dict[str, DraftSection] = {}
+        for section in result["sections"]:
+            model = DraftSection(
+                draft_id=draft_id,
+                field_key=section["field_key"],
+                field_label=section["field_label"],
+                position=section["position"],
+                content=section["content"],
+                status=section["status"],
+                revision=1,
+                writing_rules=section["writing_rules"],
+                missing_information=section["missing_information"],
+            )
+            db.add(model)
+            section_models[section["field_key"]] = model
+        db.flush()
+
+        for section, source, source_type in source_rows:
+            db.add(DraftSectionSource(
+                section_id=section_models[section["field_key"]].id,
+                version_id=source.version_id,
+                block_id=source.block_id,
+                source_type=source_type,
+                excerpt=source.excerpt,
+            ))
+        for version_id, (document_id, role) in run_sources.items():
+            db.add(AgentRunDocument(
+                run_id=run_id, version_id=version_id, document_id=document_id, role=role
+            ))
+        db.add(DraftRevision(
+            draft_id=draft_id,
+            revision=1,
+            edited_by=context.user_id,
+            snapshot={
+                "title": draft.title,
+                "form_document_id": str(form_document_id),
+                "form_version_id": str(form_version_id),
+                "sections": section_payload,
+                "missing_information": missing,
+            },
+        ))
+    return persisted_result
+
+
 def create_draft_handler(
     context: AgentContext,
     input_data: CreateDraftInput,
@@ -1009,25 +1223,24 @@ def create_draft_handler(
         }
     )
     if result.get("sections"):
-        missing = result["missing_information"]
+        saved = persist_draft_node(context, result)
+        missing = saved["missing_information"]
+        persisted_sources = [
+            ToolSource.model_validate(source)
+            for section in saved["sections"]
+            for source in section["sources"]
+        ]
         source_map = {
-            (s.document_id, s.version_id, s.block_id): s
-            for section in result["sections"]
-            for s in section["sources"]
+            (s.document_id, s.version_id, s.block_id): s for s in persisted_sources
         }
         return ToolResult(
             status="needs_input" if missing else "success",
             data={
-                "form_document_id": str(result["selected_form"]["document_id"]),
-                "sections": [
-                    {
-                        **section,
-                        "sources": [
-                            s.model_dump(mode="json") for s in section["sources"]
-                        ],
-                    }
-                    for section in result["sections"]
-                ],
+                "draft_id": saved["draft_id"],
+                "revision": saved["revision"],
+                "preparation_id": saved["preparation_id"],
+                "form_document_id": saved["form_document_id"],
+                "sections": saved["sections"],
             },
             sources=list(source_map.values()),
             missing_information=missing,
