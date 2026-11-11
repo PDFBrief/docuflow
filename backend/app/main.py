@@ -28,6 +28,8 @@ async def lifespan(app):
     task = None
     embedding_task = None
     company_task = None
+    from app.services.announcement_worker_process import supervise
+    upload_task = asyncio.create_task(supervise(stop, module="app.services.chat_upload_worker"))
     if os.getenv("COMPANY_INFORMATION_ENABLED", "true").lower() in ("1", "true", "yes"):
         from app.services.announcement_worker_process import supervise
 
@@ -50,6 +52,7 @@ async def lifespan(app):
         yield
     finally:
         stop.set()
+        await upload_task
         if task:
             await task
         if embedding_task:

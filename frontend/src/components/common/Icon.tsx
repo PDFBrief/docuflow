@@ -7,6 +7,7 @@ export function Icon({ name, size = 20 }: { name: string; size?: number }) {
     folder: 'M3 7V5h6l2 2h10v13H3z',
     search: 'M21 21l-5-5 M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0',
     arrow: 'M5 12h14 M13 6l6 6-6 6',
+    paperclip: 'M21 11l-8.5 8.5a6 6 0 0 1-8.5-8.5l9-9a4 4 0 0 1 5.7 5.7l-9 9a2 2 0 0 1-2.8-2.8l8.5-8.5',
     upload: 'M12 16V3 M7 8l5-5 5 5 M3 16v5h18v-5',
     file: 'M5 3h9l5 5v13H5z M14 3v6h5 M8 13h8 M8 17h5',
     check: 'M5 12l4 4L19 6',

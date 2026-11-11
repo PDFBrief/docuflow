@@ -228,6 +228,45 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(result['units'][0]['body'],corpus[1]['content'])
         self.assertNotIn(context,result['units'][0]['body'])
 
+    def test_one_unresolved_requirement_preserves_other_sources_and_diagnostics(self):
+        reports,corpus=fixture()
+        text='First requested detail.\nSecond requested detail.'
+        notices=[dict(id='n1',version_id='nv',text=text)]
+        def generate(stage,payload,schema):
+            if stage=='outline':
+                return {'sections':[dict(category='applicant_requirement',title=q['text'],query=q['text'],
+                    notice_ids=['n1'],requirement_quote=q['id']) for q in payload['quote_options']]}
+            if stage=='requirement_check_batch':
+                return {'judgments':[dict(id=row['id'],verdict=dict(answer_kind='applicant_response',valid=True,
+                    question='What detail does the company provide?',reason='Grounded requirement',
+                    required_parts=[] if row['id']=='0' else ['P1'])) for row in payload['items']]}
+            if stage=='requirement_check':
+                return dict(answer_kind='applicant_response',valid=True,question='Detail?',reason='Contradictory response',required_parts=[])
+            if stage=='rerank':return {'judgments':[dict(source_id=r['id'],relevance='direct' if r['id']=='p2' else 'irrelevant',reason='Evidence') for r in payload['company_sources']]}
+            if stage=='coverage_check':return {'answers':[dict(part=payload['required_parts'][0],status='supported',source_id='p2',quote=next(q['id'] for q in payload['quote_options'] if q['source_id']=='p2'),reason='Exact source')]}
+            if stage=='evidence_check':return dict(answers_question=True,all_parts_supported=True,context_preserved=True,reason='Confirmed')
+            self.fail(stage)
+        with tempfile.TemporaryDirectory() as folder:
+            args=NS(output=Path(folder),generation_context=20000,chain_max_sections=8,top_k=1,validation_max_calls=12,validation_seconds=30)
+            chain.run_chain(reports,corpus,args,generate=generate,embed=lambda q:dict(model='fixture',dimensions=2,embedding=[0.,1.]),notice_corpus=notices)
+            result=json.loads((Path(folder)/'company_information.json').read_text(encoding='utf-8'))
+            self.assertEqual(len(result['units']),1)
+            self.assertEqual(len(result['selection_validation']['screening_unresolved']),1)
+            self.assertFalse(result['ready_for_draft'])
+            self.assertTrue(result['ready_for_search'])
+            self.assertTrue((Path(folder)/'requirement_screening.json').exists())
+
+    def test_duplicate_quote_with_same_context_retains_all_provenance(self):
+        notices=[dict(id='n1',text='Supply the development plan.'),dict(id='n2',text='Supply the development plan.')]
+        def generate(stage,payload,schema):
+            return {'sections':[dict(category='applicant_requirement',title='Item '+q['source_id'],query='Plan',
+                notice_ids=[q['source_id']],requirement_quote=q['id']) for q in payload['quote_options']]}
+        reviews=[]
+        result=chain.extract_requirements(notices,NS(generation_context=20000,chain_max_sections=8),generate,reviews)
+        self.assertEqual(len(result),1)
+        self.assertEqual(result[0]['duplicate_source_refs'][0]['notice_id'],'n2')
+        self.assertEqual(reviews[0]['reason'],'duplicate_requirement_merged')
+
 
 if __name__=='__main__':
     unittest.main()

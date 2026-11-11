@@ -18,9 +18,10 @@ export async function savePreparation(noticeId: string, signal: AbortSignal) {
   const result = await request<SavedPreparation>('/api/preparations/' + encodeURIComponent(noticeId), { method: 'PUT', signal })
   return { ...result, notice: decorateNotice(result.notice) }
 }
-export function uploadDocument(noticeId: string, file: File, signal: AbortSignal) {
+export function uploadDocument(noticeId: string, file: File, signal: AbortSignal, backgroundProcessing = false) {
   const data = new FormData()
   data.append('file', file, file.name)
+  if (backgroundProcessing) data.append('background_processing', 'true')
   data.append('relative_path', file.webkitRelativePath || file.name)
   return request<Doc>('/api/preparations/' + encodeURIComponent(noticeId) + '/documents', { method: 'POST', body: data, signal })
 }
@@ -52,4 +53,13 @@ export function fetchCompanyInformation(noticeId: string, signal: AbortSignal) {
 }
 export function prepareCompanyInformation(noticeId: string, signal: AbortSignal) {
   return request<CompanyInformationStatus>(`/api/preparations/${encodeURIComponent(noticeId)}/company-information`, { method: 'POST', signal })
+}
+
+export type UploadProcessingStatus = {
+  documentId: string; versionId: string
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  error: string | null
+}
+export function fetchUploadStatus(downloadUrl: string, signal: AbortSignal) {
+  return request<UploadProcessingStatus>(downloadUrl + '/status', { signal })
 }
