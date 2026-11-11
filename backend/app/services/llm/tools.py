@@ -124,6 +124,8 @@ def get_agent_tools(*, context: AgentContext) -> tuple[AgentTool, ...]:
     """
     from app.services.llm.ljh.doc_draft_tool import build_create_draft_tool
 
+    from app.services.llm.ys.tools import get_draft_tool, get_edit_draft_tool
+
     return (
         AgentTool(
             name="check_ollama_health",
@@ -136,4 +138,6 @@ def get_agent_tools(*, context: AgentContext) -> tuple[AgentTool, ...]:
             context=context,
         ),
         build_create_draft_tool(context),
+        get_draft_tool(context),
+        get_edit_draft_tool(context),
     )
