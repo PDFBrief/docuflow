@@ -647,25 +647,18 @@ def run_selected_pipeline(reports, args, corpus=None, notice_corpus=None):
         return
     from scripts.company_outline_chain import run_chain
     from app.services.company_information.validation import ValidationPending
-    previous=-1;stalled=0
-    while True:
-        try:
-            run_chain(reports, corpus, args, notice_corpus=notice_corpus)
-            break
-        except ValidationPending as error:
-            entries=getattr(error,'checkpoint_entries',0)
-            stalled=stalled+1 if entries<=previous else 0
-            previous=entries
-            if stalled>=3:raise ValueError('검증이 세 차례 진전되지 않았습니다. 모델 응답·처리 한도를 확인하세요.') from error
-            print('검증 결과 저장 완료. 남은 항목을 자동으로 이어서 처리합니다.',flush=True)
+    try:
+        run_chain(reports,corpus,args,notice_corpus=notice_corpus)
+    except ValidationPending as error:
+        raise ValueError('모델 응답을 받지 못해 종료했습니다. 저장된 원문 후보는 유지하며 자동 반복하지 않습니다.') from error
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--audit-snapshot', type=Path, help='Short local requirement/coverage audit from a saved result folder; no DB or embeddings.')
     parser.add_argument('--audit-limit', type=int, default=2)
-    parser.add_argument('--validation-max-calls', type=int, default=6)
-    parser.add_argument('--validation-seconds', type=float, default=90.)
+    parser.add_argument('--validation-max-calls', type=int, default=12, help='Total verification request allowance for one A job; no automatic repeat.')
+    parser.add_argument('--validation-seconds', type=float, default=180., help='Total verification window after candidate storage.')
     parser.add_argument('--pipeline', choices=['outline', 'sources'], default='outline', help='Default: outline -> expanded retrieval -> cited draft. sources keeps the previous evidence-only document.')
     parser.add_argument('--preview-md', action='store_true', help='Optional human-readable previews; primary A output is structured JSON with unit embeddings.')
     parser.add_argument('--critic-rounds', type=int, default=1, help='Legacy option; not used by the original-source outline pipeline.')

@@ -40,6 +40,8 @@ export type CompanyInformationStatus = {
   availableDocumentId?: string | null
   stale: boolean
   unitCount: number
+  verificationCounts?: { verified: number; pending: number; rejected: number } | null
+  reviewItems?: unknown[]
   missingInformation?: unknown[]
   error?: string | null
   stage?: string | null
