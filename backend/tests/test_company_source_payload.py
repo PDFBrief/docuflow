@@ -130,21 +130,5 @@ class SourcePayloadTests(unittest.TestCase):
             self.assertEqual(payload["units"][0]["body"], raw)
 
 
-    def test_unverified_units_remain_stored_but_are_not_exported_as_searchable(self):
-        row,sections,reports=fixture()
-        sections[0]['source_hits'][0]['relevance_review']={'relevance':'candidate','reason':'Embedding match'}
-        payload,evidence,errors=build_source_payload(sections,[row],reports,Mock(),allow_candidates=True)
-        payload['selection_policy']='bounded_candidates_v1'
-        payload['selection_validation']={'ready_for_draft':False,'requirements':[]}
-        with tempfile.TemporaryDirectory() as folder:
-            result=export_payload(Path(folder),payload,evidence,errors,state='completed',preview=True)
-            preview=(Path(folder)/'company_information.md').read_text(encoding='utf-8')
-        self.assertEqual(result['status'],'candidates_saved')
-        self.assertEqual(len(result['units']),1)
-        self.assertEqual(result['searchable_unit_ids'],[])
-        self.assertEqual(result['pending_unit_ids'],[result['units'][0]['id']])
-        self.assertIn('pending',preview)
-
-
 if __name__ == "__main__":
     unittest.main()

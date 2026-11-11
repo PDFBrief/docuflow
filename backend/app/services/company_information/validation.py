@@ -10,7 +10,7 @@ class BudgetExceeded(ValueError):
 
 
 class ValidationPending(RuntimeError):
-    """Legacy interruption signal; A workers terminate without re-enqueueing."""
+    """A work slice finished; the durable worker should enqueue the remainder."""
 
 
 def object_schema(fields):
@@ -45,26 +45,10 @@ def requirement_key(item):
     return hashlib.sha256(json.dumps([item.get('notice_ids',[]),item.get('requirement_quote',''),item.get('query','')],ensure_ascii=False).encode()).hexdigest()
 
 
-def validate_requirements(requirements, notices, corpus, owner, args, generate, *, candidates=None, progress=None, screen_only=False, selected_only=False):
+def validate_requirements(requirements, notices, corpus, owner, args, generate, *, candidates=None, progress=None, screen_only=False):
     from app.services.company_information.builder import fitted_batches, validate_shape, request_size, save, outline_options
     start=time.monotonic();calls=0
-    budget_path=None;budget=None
-    if selected_only:
-        from datetime import datetime,timezone
-        maximum_total=max(0,getattr(args,'validation_max_calls',12))
-        seconds_total=max(0.,getattr(args,'validation_seconds',180.))
-        if getattr(args,'output',None):
-            budget_path=args.output/'candidate-verification-budget.json'
-        budget=json.loads(budget_path.read_text(encoding='utf-8')) if budget_path and budget_path.exists() else {
-            'calls':0,'started_at':datetime.now(timezone.utc).timestamp(),'limit':maximum_total,'seconds':seconds_total}
-        # Persist the initial limits; retries cannot increase this job's allowance.
-        maximum_total=min(maximum_total,budget['limit']);seconds_total=min(seconds_total,budget['seconds'])
-        if budget_path:save(budget_path,budget)
-
     maximum=getattr(args,'validation_max_calls',6);seconds=getattr(args,'validation_seconds',90.)
-    if selected_only:
-        maximum=max(0,maximum_total-budget['calls'])
-        seconds=max(0.,seconds_total-(time.time()-budget['started_at']))
     previous_timeout=getattr(args,'request_timeout_seconds',None)
     previous_deadline=getattr(args,'validation_deadline',None)
     args.validation_deadline=start+seconds
@@ -77,7 +61,7 @@ def validate_requirements(requirements, notices, corpus, owner, args, generate, 
     sources={str(r['paragraph_id']):r for r in unique.values()}
     notice_map={str(r['id']):r['text'] for r in notices}
     # Scope cache to recipe, owner, exact notice, company snapshot and model context.
-    fingerprint=hashlib.sha256(json.dumps(['selected-candidates-v1' if selected_only else 'coverage-v5',str(owner),notices,corpus,
+    fingerprint=hashlib.sha256(json.dumps(['coverage-v5',str(owner),notices,corpus,
         args.generation_context,generation_model_key()],sort_keys=True,ensure_ascii=False,default=str).encode()).hexdigest()
     cache={};path=None
     if getattr(args,'output',None):
@@ -93,11 +77,7 @@ def validate_requirements(requirements, notices, corpus, owner, args, generate, 
             raise ValueError(stage+': question/schema exceeds configured context')
         remaining=seconds-(time.monotonic()-start)
         if calls>=maximum or remaining<=0:raise BudgetExceeded('다음 처리 구간에서 검증을 이어갑니다.')
-        calls+=1
-        if selected_only:
-            budget['calls']+=1
-            if budget_path:save(budget_path,budget)
-        args.request_timeout_seconds=min(previous_timeout or 30.,remaining)
+        calls+=1;args.request_timeout_seconds=min(previous_timeout or 30.,remaining)
         try:answer=generate(stage,payload,schema)
         except (TimeoutError,ConnectionError) as error:raise BudgetExceeded('모델 응답 지연으로 다음 처리 구간에서 재시도합니다.') from error
         except Exception as error:
@@ -140,10 +120,7 @@ def validate_requirements(requirements, notices, corpus, owner, args, generate, 
                 if screen_only:
                     record['status']='screened';continue
                 best={part:{'part':part,'status':'not_found','source_id':'','quote':'','reason':'Not yet checked'} for part in parts}
-                selected_ids=[p for p in (candidates or {}).get(requirement_key(item),(candidates or {}).get(item['title'],[])) if p in sources]
-                ordered=list(dict.fromkeys(selected_ids+([] if selected_only else list(sources))))
-                record['search_scope']='selected_candidates' if selected_only else 'all_uploaded_sources'
-                record['selected_source_count']=len(ordered)
+                ordered=list(dict.fromkeys([p for p in (candidates or {}).get(requirement_key(item),(candidates or {}).get(item['title'],[])) if p in sources]+list(sources)))
                 # Quote the source body, not synthetic heading text added to embedding input.
                 rows=[{'id':pid,'document':sources[pid]['name'],'text':sources[pid]['content']} for pid in ordered]
                 payload=lambda batch:{'question':verdict['question'],'required_parts':parts,'company_sources':batch,'quote_options':outline_options(batch)}
@@ -193,14 +170,14 @@ def validate_requirements(requirements, notices, corpus, owner, args, generate, 
                     except BudgetExceeded:raise
                     except Exception as error:
                         failed=True;errors.append(str(error))
-                record['scan_complete']=bool(ordered) and not failed and checked==len(batches)
+                record['scan_complete']=bool(sources) and not failed and checked==len(batches)
                 statuses=[v['status'] for v in best.values()]
                 if all(s=='supported' for s in statuses):record['status']='supported'
                 elif any(s in ('supported','partial') for s in statuses):record['status']='partial'
-                elif record['scan_complete']:record['status']='not_found_in_selected_sources' if selected_only else 'not_found_in_uploaded_sources'
+                elif record['scan_complete']:record['status']='not_found_in_uploaded_sources'
                 if errors:record['reason']='; '.join(dict.fromkeys(errors));record['error_code']='evidence_validation_failed'
             except BudgetExceeded as error:
-                pending=True;record.update(reason='검증 한도에 도달하여 후보로 보관합니다.' if selected_only else str(error),error_code='verification_limit' if selected_only else 'continuation_pending',continuation_pending=not selected_only)
+                pending=True;record.update(reason=str(error),error_code='continuation_pending',continuation_pending=True)
                 if record['parts'] and any(p['status']!='not_found' for p in record['parts']):record['status']='partial'
             except Exception as error:
                 record.update(reason=str(error),error_code='validation_error')
@@ -210,8 +187,7 @@ def validate_requirements(requirements, notices, corpus, owner, args, generate, 
     if progress:progress('validation',sum(r['status'] in ('supported','not_applicable','screened') or r['scan_complete'] for r in outcomes),len(requirements))
     valid=[r for r in outcomes if r['status']!='not_applicable']
     ready=bool(valid) and all(r['status']=='supported' for r in valid)
-    return {'requirements':outcomes,'ready_for_draft':ready,'continuation_pending':pending and not selected_only,'verification_limit_reached':pending if selected_only else False,'model_calls':calls,
-        'total_verification_calls':budget['calls'] if selected_only else calls,
+    return {'requirements':outcomes,'ready_for_draft':ready,'continuation_pending':pending,'model_calls':calls,
         'elapsed_seconds':time.monotonic()-start,'max_calls':maximum,'time_budget_seconds':seconds,
         'checkpoint_entries':len(cache),'duplicate_source_ids':duplicates,
         'judgment_limit':'Two model judgments with exact source quotes; not independent fact validation.'}

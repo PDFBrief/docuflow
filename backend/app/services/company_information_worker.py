@@ -29,13 +29,21 @@ def work_once(factory=None,processor=None):
     try:
         (processor or process_job)(identifier,token,factory)
     except ValidationPending as error:
-        # A validation slice must never restart the whole A-generation pipeline.
         with factory() as db:
             row=db.scalar(select(A).where(A.id==identifier,A.status=='running',A.locked_by==token).with_for_update())
             if row:
-                row.status='needs_review';row.locked_by=None;row.lease_expires_at=None;row.finished_at=now()
-                row.error_message='처리를 완료하지 못했습니다. 저장된 후보는 유지하며 자동 반복 실행은 하지 않습니다.'
-                row.diagnostics={**(row.diagnostics or {}),'stage':'needs_review','error_type':type(error).__name__}
+                diagnostic=dict(row.diagnostics or {})
+                entries=getattr(error,'checkpoint_entries',0)
+                stalled=diagnostic.get('stalled_slices',0)+1 if entries<=diagnostic.get('checkpoint_entries',0) else 0
+                row.status='queued' if stalled<3 else 'needs_review'
+                row.locked_by=None;row.lease_expires_at=None
+                row.attempts=max(0,row.attempts-1)
+                row.error_message=None if stalled<3 else '검증이 세 차례 진전되지 않았습니다. 모델 응답과 처리 한도 설정을 확인해야 합니다.'
+                row.finished_at=None if stalled<3 else now()
+                row.diagnostics={**diagnostic,'stage':'validation_continuation_pending' if stalled<3 else 'needs_review',
+                    'checkpoint_entries':entries,'stalled_slices':stalled,
+                    'continuation_slices':diagnostic.get('continuation_slices',0)+1,
+                    'progress':{**diagnostic.get('progress',{}),'label':'남은 근거 자동 검증 중' if stalled<3 else '검증 중단 — 모델 응답 확인 필요'}}
             db.commit()
     except Exception as error:
         log.exception('회사정보 생성 실패 | id=%s',identifier)
