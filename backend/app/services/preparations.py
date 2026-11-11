@@ -155,7 +155,7 @@ def preparation_views(db, owner_id, pairs):
         .where(
             Document.owner_id == owner_id,
             Document.preparation_id.in_(identifiers),
-            Document.source_type == "user_upload",
+            Document.source_type.in_(["user_upload", "generated"]),
             Document.deleted_at.is_(None),
         )
         .order_by(Document.created_at, Document.id)
@@ -164,7 +164,9 @@ def preparation_views(db, owner_id, pairs):
 
     ready_versions = completed_embedding_version_ids(db) if rows else set()
     for doc, version, category in rows:
-        if version.id not in ready_versions or version.extraction_status != "completed":
+        if version.extraction_status != "completed":
+            continue
+        if doc.source_type == "user_upload" and version.id not in ready_versions:
             continue
         documents.setdefault(doc.preparation_id, []).append(
             document_view(doc, version, category)
@@ -809,7 +811,7 @@ def owned_original(db, owner_id, preparation_id, document_id):
             Document.id == document_id,
             Document.owner_id == owner_id,
             Document.preparation_id == preparation_id,
-            Document.source_type == "user_upload",
+            Document.source_type.in_(["user_upload", "generated"]),
             Document.deleted_at.is_(None),
         )
     ).first()

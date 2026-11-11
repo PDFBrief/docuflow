@@ -8,11 +8,12 @@ Planned graph:
   announcement_sources -> retrieve_applicant_evidence
     -> generate_grounded_sections -> persist_complete | persist_partial
 
-The graph persists editable sections and citations. Exporting a document file
-and retrieving announcement attachments remain follow-up work.
+The graph searches user/company/announcement sources, persists editable sections
+and citations, and exports the draft in the selected form's file format.
 """
 
 import json
+from pathlib import Path
 from typing import Annotated, Literal, TypedDict
 from uuid import UUID
 
@@ -49,6 +50,7 @@ class CreateDraftInput(ToolInput):
 
     instruction: str = Field(default="", max_length=2000)
     form_document_id: UUID | None = None
+    include_announcement_sources: bool = True
 
 
 class FormCandidate(TypedDict):
@@ -758,11 +760,18 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                     DocumentBlock, DocumentBlock.id == DocumentParagraphBlock.block_id
                 )
                 .where(
-                    Document.owner_id == ctx.user_id,
-                    Document.preparation_id == prep.id,
-                    Document.source_type == "user_upload",
+                    or_(
+                        (Document.source_type == "user_upload")
+                        & (Document.owner_id == ctx.user_id)
+                        & (Document.preparation_id == prep.id),
+                        (Document.source_type == "announcement")
+                        & (Document.announcement_id == ctx.announcement_id)
+                        if state.get("include_announcement_sources", True)
+                        else False,
+                    ),
                     Document.deleted_at.is_(None),
                     DocumentVersion.is_current.is_(True),
+                    DocumentVersion.id != state["selected_form"]["version_id"],
                     document_paragraph_embeddings.c.model_id == model,
                     document_paragraph_embeddings.c.dimensions
                     == embedded["dimensions"],
@@ -779,7 +788,11 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                     block_id=block.id,
                     page_number=block.page_number,
                     excerpt=paragraph.content[:500],
-                    source_type="applicant",
+                    source_type=(
+                        "announcement"
+                        if doc.source_type == "announcement"
+                        else "applicant"
+                    ),
                 )
                 if source not in sources:
                     sources.append(source)
@@ -1173,6 +1186,526 @@ def persist_draft_node(context: AgentContext, result: DraftWorkflowState) -> dic
     return persisted_result
 
 
+def _draft_section_lines(sections: list[dict]) -> tuple[list[str], str]:
+    """Build the human-readable lines shared by format-specific exporters."""
+    lines: list[str] = []
+    plain: list[str] = []
+    for section in sections:
+        label = section["field_label"]
+        content = section.get("content", "").strip() or "[작성할 정보가 확인되지 않았습니다.]"
+        lines.extend([label, content])
+        plain.extend([label, content])
+        missing = section.get("missing_information", [])
+        if missing:
+            lines.append("확인 및 보완 필요")
+            plain.append("확인 및 보완 필요")
+            for item in missing:
+                lines.append(f"• {item}")
+                plain.append(f"- {item}")
+        sources = section.get("sources", [])
+        if sources:
+            citations = []
+            for source in sources:
+                page = source.get("page_number")
+                location = f", p. {page}" if page else ""
+                citations.append(
+                    f"{source.get('source_type') or '자료'}: "
+                    f"{source.get('document_id')}{location}"
+                )
+            citation_line = "근거: " + "; ".join(citations)
+            lines.append(citation_line)
+            plain.append(citation_line)
+        lines.append("")
+        plain.append("")
+    return lines, "\n".join(plain).strip()
+
+
+def _render_docx(template_path: Path, title: str, sections: list[dict]) -> bytes:
+    from io import BytesIO
+    from docx import Document as DocxDocument
+    from docx.shared import Pt
+
+    document = DocxDocument(str(template_path))
+    document.add_page_break()
+    document.add_heading(title, level=0)
+    document.add_paragraph("초안 작성 내용 · 사용자 검토 및 보완 필요")
+    for section in sections:
+        document.add_heading(section["field_label"], level=2)
+        content = section.get("content", "").strip()
+        paragraph = document.add_paragraph(
+            content or "[작성할 정보가 확인되지 않았습니다.]"
+        )
+        if not content:
+            for run in paragraph.runs:
+                run.italic = True
+        if section.get("missing_information"):
+            document.add_heading("확인 및 보완 필요", level=3)
+            for item in section["missing_information"]:
+                document.add_paragraph(item, style="List Bullet")
+        if section.get("sources"):
+            _, text = _draft_section_lines([section])
+            citation = document.add_paragraph(
+                next(line for line in text.splitlines() if line.startswith("근거:"))
+            )
+            for run in citation.runs:
+                run.font.size = Pt(8)
+    output = BytesIO()
+    document.save(output)
+    return output.getvalue()
+
+
+def _render_xlsx(template_path: Path, sections: list[dict]) -> tuple[bytes, str]:
+    from io import BytesIO
+    from openpyxl import load_workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    workbook = load_workbook(template_path)
+    base, name, suffix = "초안", "초안", 1
+    while name in workbook.sheetnames:
+        suffix += 1
+        name = f"{base} ({suffix})"
+    sheet = workbook.create_sheet(name)
+    sheet.append(["신청 항목", "초안 내용", "확인 및 보완 필요", "근거"])
+    for cell in sheet[1]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="315B7D")
+        cell.alignment = Alignment(wrap_text=True, vertical="top")
+    plain_lines = []
+    for section in sections:
+        sources = []
+        for source in section.get("sources", []):
+            page = source.get("page_number")
+            sources.append(
+                f"{source.get('source_type') or '자료'} {source.get('document_id')}"
+                + (f" p.{page}" if page else "")
+            )
+        content = section.get("content", "").strip() or "[작성할 정보가 확인되지 않았습니다.]"
+        missing = "\n".join(section.get("missing_information", []))
+        evidence = "\n".join(sources)
+        sheet.append([section["field_label"], content, missing, evidence])
+        plain_lines.extend([section["field_label"], content, missing, evidence])
+    for column, width in {"A": 28, "B": 70, "C": 48, "D": 52}.items():
+        sheet.column_dimensions[column].width = width
+    for row in sheet.iter_rows(min_row=2):
+        for cell in row:
+            cell.alignment = Alignment(wrap_text=True, vertical="top")
+    sheet.freeze_panes = "A2"
+    output = BytesIO()
+    workbook.save(output)
+    workbook.close()
+    return output.getvalue(), "\n".join(plain_lines)
+
+
+def _render_xls(template_path: Path, sections: list[dict]) -> tuple[bytes, str]:
+    """Copy legacy XLS cell values and add a draft worksheet in BIFF8 format."""
+    import xlrd
+    import xlwt
+    from io import BytesIO
+
+    source = xlrd.open_workbook(str(template_path), on_demand=True)
+    source_sheets = source.sheets()
+    existing_names = {sheet.name for sheet in source_sheets}
+    workbook = xlwt.Workbook(encoding="utf-8")
+    for source_sheet in source_sheets:
+        target_sheet = workbook.add_sheet(source_sheet.name[:31])
+        for row_index in range(source_sheet.nrows):
+            for column_index in range(source_sheet.ncols):
+                target_sheet.write(
+                    row_index, column_index,
+                    source_sheet.cell_value(row_index, column_index),
+                )
+    source.release_resources()
+
+    draft_name = "Draft"
+    draft_suffix = 1
+    while draft_name in existing_names:
+        draft_suffix += 1
+        draft_name = f"Draft {draft_suffix}"
+    draft_sheet = workbook.add_sheet(draft_name[:31])
+    header_style = xlwt.easyxf(
+        "font: bold on; pattern: pattern solid, fore_colour ice_blue;"
+    )
+    headers = ["?? ??", "?? ??", "?? ? ?? ??", "??"]
+    for column, label in enumerate(headers):
+        draft_sheet.write(0, column, label, header_style)
+    plain_lines = []
+    for row_index, section in enumerate(sections, start=1):
+        sources = [
+            f"{source.get('source_type') or '??'} {source.get('document_id')}"
+            for source in section.get("sources", [])
+        ]
+        values = [
+            section["field_label"],
+            section.get("content", "").strip() or "[??? ??? ???? ?????.]",
+            "\n".join(section.get("missing_information", [])),
+            "\n".join(sources),
+        ]
+        for column, value in enumerate(values):
+            draft_sheet.write(row_index, column, str(value)[:32767])
+        plain_lines.extend(str(value) for value in values)
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue(), "\n".join(plain_lines)
+
+def _render_hwpx(template_path: Path, title: str, sections: list[dict], suffix: str) -> bytes:
+    from tempfile import TemporaryDirectory
+    from hwpx import HwpxDocument
+
+    document = HwpxDocument.open(template_path)
+    document.add_heading(title, level=1)
+    document.add_paragraph("초안 작성 내용 · 사용자 검토 및 보완 필요")
+    for section in sections:
+        document.add_heading(section["field_label"], level=2)
+        document.add_paragraph(
+            section.get("content", "").strip()
+            or "[작성할 정보가 확인되지 않았습니다.]"
+        )
+        for item in section.get("missing_information", []):
+            document.add_paragraph(f"확인 및 보완 필요: {item}")
+        for line in _draft_section_lines([section])[0]:
+            if line.startswith("근거:"):
+                document.add_paragraph(line)
+    with TemporaryDirectory(prefix="draft-export-") as directory:
+        target = Path(directory) / f"draft{suffix}"
+        document.save_to_path(target, fallback="error")
+        return target.read_bytes()
+
+
+def _render_pptx(template_path: Path, title: str, sections: list[dict]) -> tuple[bytes, str]:
+    from io import BytesIO
+    from pptx import Presentation
+    from pptx.util import Inches, Pt
+
+    presentation = Presentation(str(template_path))
+    layout = presentation.slide_layouts[6]
+    all_lines = [title]
+    for section in sections:
+        slide = presentation.slides.add_slide(layout)
+        heading = slide.shapes.add_textbox(Inches(0.7), Inches(0.35), Inches(12), Inches(0.8))
+        heading.text_frame.text = section["field_label"]
+        heading.text_frame.paragraphs[0].font.size = Pt(28)
+        body_text = section.get("content", "").strip() or "[작성할 정보가 확인되지 않았습니다.]"
+        body = slide.shapes.add_textbox(Inches(0.8), Inches(1.4), Inches(11.5), Inches(4.8))
+        body.text_frame.word_wrap = True
+        body.text_frame.text = body_text
+        if section.get("missing_information"):
+            body.text_frame.add_paragraph().text = "확인 및 보완 필요: " + "; ".join(section["missing_information"])
+        if section.get("sources"):
+            source_text = "; ".join(str(s.get("document_id")) for s in section["sources"])
+            body.text_frame.add_paragraph().text = "근거: " + source_text
+        all_lines.extend([section["field_label"], body_text])
+    output = BytesIO()
+    presentation.save(output)
+    return output.getvalue(), "\n".join(all_lines)
+
+
+def _korean_font(size: int):
+    import os
+    from PIL import ImageFont
+
+    candidates = [
+        os.getenv("DRAFT_KOREAN_FONT"),
+        r"C:\Windows\Fonts\malgun.ttf",
+        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return ImageFont.truetype(candidate, size)
+    raise ToolFailure("unavailable", "이 서버에 한글 문서용 글꼴이 없어 원본 형식 파일을 만들 수 없습니다.")
+
+
+def _text_page_images(title: str, sections: list[dict]):
+    from PIL import Image, ImageDraw
+
+    width, height, margin, line_height = 1600, 2200, 110, 58
+    font, small = _korean_font(34), _korean_font(25)
+    pages = []
+    image = Image.new("RGB", (width, height), "white")
+    draw = ImageDraw.Draw(image)
+    y = margin
+    lines = [title, "초안 작성 내용 · 사용자 검토 및 보완 필요", ""]
+    for section in sections:
+        lines.append(section["field_label"])
+        lines.append(section.get("content", "").strip() or "[작성할 정보가 확인되지 않았습니다.]")
+        lines.extend(f"확인 및 보완 필요: {item}" for item in section.get("missing_information", []))
+        lines.extend(_draft_section_lines([section])[0][2:])
+    for line_index, line in enumerate(lines):
+        selected_font = font if line_index < 2 or line_index % 5 == 0 else small
+        wrapped = []
+        current = ""
+        for char in line:
+            if current and draw.textlength(current + char, font=selected_font) > width - 2 * margin:
+                wrapped.append(current)
+                current = char
+            else:
+                current += char
+        wrapped.append(current)
+        for item in wrapped:
+            if y + line_height > height - margin:
+                pages.append(image)
+                image = Image.new("RGB", (width, height), "white")
+                draw = ImageDraw.Draw(image)
+                y = margin
+            draw.text((margin, y), item, fill="black", font=selected_font)
+            y += line_height
+    pages.append(image)
+    return pages
+
+
+def _render_pdf(template_path: Path, title: str, sections: list[dict]) -> tuple[bytes, str]:
+    from io import BytesIO
+    from PIL import Image
+    from pypdf import PdfReader, PdfWriter
+
+    pages = _text_page_images(title, sections)
+    appended = BytesIO()
+    pages[0].save(appended, format="PDF", save_all=True, append_images=pages[1:], resolution=160)
+    output = BytesIO()
+    writer = PdfWriter()
+    writer.append_pages_from_reader(PdfReader(str(template_path)))
+    writer.append_pages_from_reader(PdfReader(appended))
+    writer.write(output)
+    for page in pages:
+        page.close()
+    _, full_text = _draft_section_lines(sections)
+    return output.getvalue(), f"{title}\n{full_text}"
+
+
+def render_draft_file(template_path: Path, title: str, sections: list[dict]):
+    """Append draft content to the original template while retaining its format."""
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+
+    suffix = template_path.suffix.lower()
+    if suffix == ".docx":
+        content = _render_docx(template_path, title, sections)
+        _, full_text = _draft_section_lines(sections)
+    elif suffix == ".xlsx":
+        content, full_text = _render_xlsx(template_path, sections)
+    elif suffix == ".xls":
+        content, full_text = _render_xls(template_path, sections)
+    elif suffix in {".hwp", ".hwpx"}:
+        content = _render_hwpx(template_path, title, sections, suffix)
+        _, full_text = _draft_section_lines(sections)
+    elif suffix == ".pptx":
+        content, full_text = _render_pptx(template_path, title, sections)
+    elif suffix == ".pdf":
+        content, full_text = _render_pdf(template_path, title, sections)
+    elif suffix in {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}:
+        pages = _text_page_images(title, sections)
+        with Image.open(template_path) as source:
+            original = source.convert("RGB")
+            original.thumbnail((1500, 1200))
+        width = max(1600, original.width + 200)
+        height = original.height + sum(page.height for page in pages)
+        combined = Image.new("RGB", (width, height), "white")
+        combined.paste(original, ((width - original.width) // 2, 40))
+        y = original.height + 80
+        for page in pages:
+            combined.paste(page, (0, y))
+            y += page.height
+            page.close()
+        output = BytesIO()
+        fmt = {".jpg": "JPEG", ".jpeg": "JPEG", ".tif": "TIFF", ".tiff": "TIFF"}.get(suffix, suffix[1:].upper())
+        if fmt == "GIF":
+            fmt = "GIF"
+        combined.save(output, format=fmt)
+        combined.close()
+        original.close()
+        content = output.getvalue()
+        _, full_text = _draft_section_lines(sections)
+    else:
+        raise ToolFailure("invalid_arguments", f"선택한 신청서 형식({suffix or '확장자 없음'})의 초안 파일 생성을 지원하지 않습니다.")
+    mime_type = {
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".xls": "application/vnd.ms-excel",
+        ".hwp": "application/x-hwp",
+        ".hwpx": "application/vnd.hancom.hwpx",
+        ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".pdf": "application/pdf",
+        ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+        ".bmp": "image/bmp", ".gif": "image/gif", ".tif": "image/tiff", ".tiff": "image/tiff",
+    }[suffix]
+    return content, full_text, suffix, mime_type
+
+
+def create_draft_file_node(
+    context: AgentContext, draft_id: UUID, sections: list[dict]
+) -> dict:
+    """Append the draft to its original format and register the resulting file."""
+    import hashlib
+    import os
+    import tempfile
+    from uuid import uuid4
+
+    from app.database import get_session_factory
+    from app.models import Document, DocumentVersion, Draft
+    from app.services.notice_store import storage_path
+
+    with get_session_factory()() as db:
+        draft = db.scalar(select(Draft).where(
+            Draft.id == draft_id,
+            Draft.owner_id == context.user_id,
+            Draft.preparation_id.is_not(None),
+        ))
+        if draft is None:
+            raise ToolFailure("not_found", "??? ??? ?? ? ????.")
+        preparation = _require_current_scope(db, context)
+        if draft.preparation_id != preparation.id:
+            raise ToolFailure("permission_denied", "??? ?? ??? ?? ??? ??? ????.")
+        form_version = db.get(DocumentVersion, draft.form_version_id)
+        form_document = db.get(Document, form_version.document_id) if form_version else None
+        if form_version is None or form_document is None or not form_version.is_current:
+            raise ToolFailure("not_found", "??? ?? ???? ?? ? ????.")
+        template_path = storage_path(form_version.storage_key)
+        if not template_path.is_file():
+            raise ToolFailure("not_found", "?? ??? ??? ?? ? ????.")
+        title = draft.title
+        output_id = draft.output_document_id
+        revision = draft.revision
+
+    content, full_text, suffix, mime_type = render_draft_file(
+        template_path, title, sections
+    )
+    checksum = hashlib.sha256(content).hexdigest()
+    file_name = f"application-draft-{draft_id}{suffix}"
+    relative_path = f"generated/drafts/{draft_id}/{file_name}"
+    created_path: Path | None = None
+    temporary_path: Path | None = None
+    repair_existing = False
+    output = {}
+
+    try:
+        with get_session_factory()() as db, db.begin():
+            preparation = _require_current_scope(db, context)
+            draft = db.scalar(select(Draft).where(
+                Draft.id == draft_id,
+                Draft.owner_id == context.user_id,
+                Draft.preparation_id == preparation.id,
+            ).with_for_update())
+            if draft is None:
+                raise ToolFailure("not_found", "??? ??? ?? ? ????.")
+
+            generated = None
+            existing_version = None
+            if draft.output_document_id:
+                generated = db.scalar(select(Document).where(
+                    Document.id == draft.output_document_id,
+                    Document.owner_id == context.user_id,
+                    Document.preparation_id == preparation.id,
+                    Document.source_type == "generated",
+                    Document.deleted_at.is_(None),
+                ))
+                existing_version = db.scalar(select(DocumentVersion).where(
+                    DocumentVersion.document_id == draft.output_document_id,
+                    DocumentVersion.is_current.is_(True),
+                ))
+                if generated is None or existing_version is None:
+                    raise ToolFailure("unavailable", "??? ?? ?? ??? ???? ?????.", retryable=True)
+                current_path = storage_path(existing_version.storage_key)
+                if Path(generated.name).suffix.lower() == suffix and current_path.is_file():
+                    return {
+                        "output_document_id": str(generated.id),
+                        "download_url": f"/api/preparations/{preparation.id}/files/{generated.id}",
+                        "file_name": generated.name,
+                    }
+                if Path(generated.name).suffix.lower() == suffix:
+                    # Restore a missing blob at its existing immutable storage key.
+                    repair_existing = True
+                    storage_key = existing_version.storage_key
+                    output_id = generated.id
+                else:
+                    # The saved source form's format changed after an earlier export.
+                    output_id = generated.id
+                    generated.name = file_name
+                    generated.relative_path = relative_path
+                    all_versions = db.scalars(select(DocumentVersion).where(
+                        DocumentVersion.document_id == generated.id
+                    )).all()
+                    for old_version in all_versions:
+                        old_version.is_current = False
+                    version_id = uuid4()
+                    storage_key = (
+                        f"users/{context.user_id}/generated/drafts/{draft_id}/"
+                        f"revision-{revision}-{version_id}{suffix}"
+                    )
+                    db.add(DocumentVersion(
+                        id=version_id,
+                        document_id=generated.id,
+                        version_number=max((v.version_number for v in all_versions), default=0) + 1,
+                        sha256=checksum,
+                        storage_key=storage_key,
+                        mime_type=mime_type,
+                        byte_size=len(content),
+                        is_current=True,
+                        extraction_status="completed",
+                        full_text=full_text,
+                        artifacts={"generated": {"kind": "document_draft", "draft_id": str(draft_id), "revision": revision}},
+                    ))
+            else:
+                output_id = uuid4()
+                version_id = uuid4()
+                storage_key = (
+                    f"users/{context.user_id}/generated/drafts/{draft_id}/"
+                    f"revision-{revision}-{version_id}{suffix}"
+                )
+                generated = Document(
+                    id=output_id,
+                    owner_id=context.user_id,
+                    folder_id=preparation.folder_id,
+                    preparation_id=preparation.id,
+                    source_type="generated",
+                    name=file_name,
+                    relative_path=relative_path,
+                )
+                db.add(generated)
+                db.flush()
+                db.add(DocumentVersion(
+                    id=version_id,
+                    document_id=output_id,
+                    version_number=1,
+                    sha256=checksum,
+                    storage_key=storage_key,
+                    mime_type=mime_type,
+                    byte_size=len(content),
+                    is_current=True,
+                    extraction_status="completed",
+                    full_text=full_text,
+                    artifacts={"generated": {"kind": "document_draft", "draft_id": str(draft_id), "revision": revision}},
+                ))
+            draft.output_document_id = output_id
+            db.flush()
+
+            target = storage_path(storage_key)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                dir=target.parent, prefix="draft-", suffix=".tmp", delete=False
+            ) as staged:
+                temporary_path = Path(staged.name)
+                staged.write(content)
+                staged.flush()
+                os.fsync(staged.fileno())
+            os.replace(temporary_path, target)
+            temporary_path = None
+            if not repair_existing:
+                created_path = target
+            output = {
+                "output_document_id": str(output_id),
+                "download_url": f"/api/preparations/{preparation.id}/files/{output_id}",
+                "file_name": file_name,
+            }
+    except BaseException:
+        if created_path is not None:
+            created_path.unlink(missing_ok=True)
+        raise
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+    return output
+
 def create_draft_handler(
     context: AgentContext,
     input_data: CreateDraftInput,
@@ -1219,11 +1752,14 @@ def create_draft_handler(
             "context": context,
             "instruction": input_data.instruction,
             "form_document_id": input_data.form_document_id,
-            "include_announcement_sources": False,
+            "include_announcement_sources": input_data.include_announcement_sources,
         }
     )
     if result.get("sections"):
         saved = persist_draft_node(context, result)
+        file_info = create_draft_file_node(
+            context, UUID(saved["draft_id"]), saved["sections"]
+        )
         missing = saved["missing_information"]
         persisted_sources = [
             ToolSource.model_validate(source)
@@ -1240,6 +1776,7 @@ def create_draft_handler(
                 "revision": saved["revision"],
                 "preparation_id": saved["preparation_id"],
                 "form_document_id": saved["form_document_id"],
+                **file_info,
                 "sections": saved["sections"],
             },
             sources=list(source_map.values()),
@@ -1263,9 +1800,9 @@ def build_create_draft_tool(context: AgentContext) -> AgentTool:
     return AgentTool(
         name="create_document_draft",
         description=(
-            "Prepare a draft from an application form and verified information "
-            "in the current user's documents. Unsupported fields must be returned "
-            "as missing information, never invented."
+            "Create and save a draft in the selected application's original file format, using relevant "
+            "applicant documents, a ready company summary, and optionally announcement "
+            "attachments. Return the saved draft and download URL; never invent unsupported facts."
         ),
         input_model=CreateDraftInput,
         handler=create_draft_handler,
