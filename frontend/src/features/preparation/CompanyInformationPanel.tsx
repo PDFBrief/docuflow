@@ -7,7 +7,7 @@ import type { CompanyInformationStatus } from '../../services/preparations'
 type Props = { noticeId: string; documents: Doc[]; uploading: boolean }
 const labels: Record<string, string> = {
   not_created: '회사정보를 준비해 주세요', queued: '회사정보 준비 대기 중', running: '회사정보를 준비하고 있습니다',
-  ready: '회사정보 준비 완료', needs_review: '회사정보 선별 확인이 필요합니다', failed: '회사정보 준비에 실패했습니다',
+  ready: '회사정보 준비 완료', needs_review: '회사정보 준비 종료 · 근거 확인 필요', failed: '회사정보 준비에 실패했습니다',
   superseded: '자료가 변경되어 다시 준비해야 합니다',
 }
 
@@ -72,10 +72,11 @@ export function CompanyInformationPanel({ noticeId, documents, uploading }: Prop
           aria-valuetext={percent === undefined ? progressLabel : `${progressLabel}, ${percent}%`} />
         <small>단계 기준 진행률</small>
       </div>}
-      {status?.unitCount ? <small>저장된 정보 {status.unitCount}개</small> : null}
+      {status?.verificationCounts ? <small>저장된 원문 {status.unitCount}개 · 검증된 근거 {status.verificationCounts.verified}개 · 미검증 후보 {status.verificationCounts.pending}개 · 제외 {status.verificationCounts.rejected}개</small> : status?.unitCount ? <small>저장된 정보 {status.unitCount}개</small> : null}
       {status?.readyForDraft && !status.stale && <p className="company-information-ready">초안 작성에 사용할 수 있습니다.
-        {status.missingInformation?.length ? ' 부족한 정보는 초안 작성 시 별도로 확인합니다.' : ''}</p>}
-      {busy && <p role="status">자료 선별·원문 저장·임베딩 확인 중입니다. 이 화면을 닫아도 작업은 계속됩니다.</p>}
+        {status.verificationCounts?.pending ? ' 미검증 후보는 자동 초안 검색에서 제외됩니다.' : status.missingInformation?.length ? ' 부족한 정보는 초안 작성 시 별도로 확인합니다.' : ''}</p>}
+      {!!status?.reviewItems?.length && <p>미확인 항목 {status.reviewItems.length}개가 있습니다. 회사 자료에 정보가 없다는 뜻은 아닙니다.</p>}
+      {busy && <p role="status">관련 원문 선별·저장 및 한도 내 검증 중입니다. 이 화면을 닫아도 작업은 계속됩니다.</p>}
       {status?.error && <p>{status.error}</p>}
       {error && <p role="alert">{error}</p>}
     </div>

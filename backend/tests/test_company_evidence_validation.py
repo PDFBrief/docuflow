@@ -4,6 +4,7 @@ import sys
 from types import SimpleNamespace as NS
 import unittest
 import tempfile
+import json
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from scripts.company_evidence_validation import validate_requirements
 
@@ -220,6 +221,43 @@ class CoverageTests(unittest.TestCase):
         record=validate_requirements([item],notices,corpus,'u',args(),lambda *a:self.fail('No model call'))['requirements'][0]
         self.assertEqual(record['status'],'validation_incomplete')
         self.assertIn('Program context',record['reason'])
+
+
+    def test_bounded_verification_never_scans_outside_selected_candidates(self):
+        item,notices,corpus=fixture()
+        header={**corpus[0],'paragraph_id':'header','content':'Unrelated heading','embedding_text':'Unrelated heading'}
+        corpus.append(header);scanned=[]
+        def generate(stage,payload,schema):
+            if stage=='coverage_check':scanned.extend(r['id'] for r in payload['company_sources'])
+            return verdict(stage,payload,schema,status='not_found')
+        result=validate_requirements([item],notices,corpus,'u',args(),generate,candidates={item['title']:['header']},selected_only=True)
+        self.assertEqual(scanned,['header'])
+        self.assertEqual(result['requirements'][0]['status'],'not_found_in_selected_sources')
+        self.assertFalse(result['continuation_pending'])
+
+    def test_bounded_verification_cannot_reset_allowance_on_restart(self):
+        item,notices,corpus=fixture();calls=[]
+        def generate(stage,payload,schema):calls.append(stage);return verdict(stage,payload,schema)
+        with tempfile.TemporaryDirectory() as directory:
+            settings=args(1);settings.output=Path(directory)
+            for _ in range(3):
+                result=validate_requirements([item],notices,corpus,'u',settings,generate,candidates={item['title']:['p']},selected_only=True)
+                self.assertFalse(result['continuation_pending'])
+                self.assertTrue(result['verification_limit_reached'])
+                self.assertEqual(result['total_verification_calls'],1)
+        self.assertEqual(calls,['requirement_check'])
+
+    def test_bounded_wall_budget_expiry_preserves_unverified_candidates(self):
+        from unittest.mock import patch
+        item,notices,corpus=fixture()
+        with tempfile.TemporaryDirectory() as directory:
+            settings=args();settings.output=Path(directory)
+            (settings.output/'candidate-verification-budget.json').write_text(json.dumps({
+                'calls':0,'started_at':0,'limit':6,'seconds':10}),encoding='utf-8')
+            result=validate_requirements([item],notices,corpus,'u',settings,lambda *a:self.fail('Expired budget must not call a model'),
+                candidates={item['title']:['p']},selected_only=True)
+        self.assertEqual(result['requirements'][0]['status'],'validation_incomplete')
+        self.assertFalse(result['continuation_pending']);self.assertTrue(result['verification_limit_reached'])
 
 
 if __name__=='__main__':unittest.main()

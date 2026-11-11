@@ -52,8 +52,8 @@ class ChainTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             calls, embedded=self.run_fixture(directory)
             p=Path(directory)
-            self.assertEqual(calls,['outline','requirement_check','rerank','coverage_check','evidence_check'])
-            self.assertEqual(embedded,['시험에 필요한 회사 비용은?', '시험 준비 비용 시험과 인증에 필요한 사업 내용을 설명한다.'])
+            self.assertEqual(calls,['outline','requirement_check','coverage_check','evidence_check'])
+            self.assertEqual(embedded,['신규 제품 시험 비용', '시험 준비 비용 시험과 인증에 필요한 사업 내용을 설명한다.'])
             hits=json.loads((p/'expanded_retrieval.json').read_text(encoding='utf-8'))[0]
             self.assertEqual(hits['new_paragraph_ids'],['p2'])
             self.assertEqual(hits['hits'][0]['page_number'],9)
@@ -82,7 +82,7 @@ class ChainTests(unittest.TestCase):
             self.assertEqual(unit['embedding_text'], '가상 자료. 신규 제품 시험 비용은 30만 원이다.')
             self.assertTrue(unit['embedding_reused'])
             self.assertEqual(len(embedded), 2)
-            self.assertEqual(calls, ['outline', 'requirement_check', 'rerank', 'coverage_check', 'evidence_check'])
+            self.assertEqual(calls, ['outline', 'requirement_check', 'coverage_check', 'evidence_check'])
 
     def test_empty_outline_fails_explicitly_but_keeps_source_document(self):
         reports,corpus=fixture()
@@ -161,19 +161,25 @@ class ChainTests(unittest.TestCase):
         self.assertGreater(len(pieces),1);self.assertEqual(''.join(pieces),notice['text'])
 
 
-    def test_misclassified_heading_is_screened_before_any_company_search(self):
-        reports,corpus=fixture();calls=[]
+    def test_invalid_requirement_is_rejected_after_candidates_are_stored(self):
+        reports,corpus=fixture();calls=[];stored=[]
         def generate(stage,payload,schema):
             calls.append(stage)
-            if stage=='outline':return {'sections':[dict(category='company_information',title='Form heading',query='Form heading',
+            if stage=='outline':return {'sections':[dict(category='applicant_requirement',title='Form heading',query='Form heading',
                 notice_ids=['n1'],requirement_quote=payload['quote_options'][0]['id'])]}
-            if stage=='requirement_check':return dict(answer_kind='heading',valid=False,question='',reason='Heading only',required_parts=[])
-            self.fail('Company search must not run for a rejected question')
+            if stage=='requirement_check':
+                self.assertTrue(stored)
+                return dict(answer_kind='heading',valid=False,question='',reason='Heading only',required_parts=[])
+            self.fail('No evidence check for an invalid requirement')
         with tempfile.TemporaryDirectory() as directory:
             args=NS(output=Path(directory),top_k=1,generation_context=8192,chain_max_sections=8)
-            with self.assertRaisesRegex(ValueError,'구체적 요구사항'):
-                chain.run_chain(reports,corpus,args,generate=generate,embed=lambda _:self.fail('No embedding for rejected questions'))
+            chain.run_chain(reports,corpus,args,generate=generate,embed=lambda _:dict(model='fixture',dimensions=2,embedding=[0.,1.]),
+                on_candidates=lambda payload,evidence:stored.append(payload))
+            result=json.loads((Path(directory)/'company_information.json').read_text(encoding='utf-8'))
         self.assertEqual(calls,['outline','requirement_check'])
+        self.assertTrue(stored[0]['units'])
+        self.assertFalse(result['ready_for_search'])
+        self.assertTrue(all(link['verification_status']=='rejected' for unit in result['units'] for link in unit['requirement_links']))
 
 
     def test_plans_needs_strategy_budget_and_unlisted_requirements_are_retained(self):
@@ -227,6 +233,63 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(len(result['units']),1)
         self.assertEqual(result['units'][0]['body'],corpus[1]['content'])
         self.assertNotIn(context,result['units'][0]['body'])
+
+
+    def test_62_requirements_and_114_paragraphs_finish_with_only_12_verification_calls(self):
+        notices=[dict(id=f'n{i}',version_id='nv',text=f'Describe applicant proposal item {i}.') for i in range(62)]
+        corpus=[dict(document_id='d',owner_id='owner',name='Company source',paragraph_id=f'p{i:03d}',version_id='v',
+            page_number=i//4+1,paragraph_index=i,content=f'Company proposal evidence {i}.',embedding_text=f'Company proposal evidence {i}.',
+            model_name='fixture',dimensions=2,vector=[1.,0.]) for i in range(114)]
+        reports=[dict(owner_id='owner',document_id='d',paragraph_matches=[],announcement_id='notice')]
+        for n in notices:n['announcement_id']='notice'
+        verification=[];saved=[]
+        def generate(stage,payload,schema):
+            if stage=='outline':return {'sections':[dict(category='applicant_requirement',title=q['text'],query=q['text'],
+                notice_ids=[q['source_id']],requirement_quote=q['id']) for q in payload['quote_options']]}
+            self.assertTrue(saved,'Candidates must exist before the first verification call')
+            verification.append(stage)
+            if stage=='requirement_check':return dict(answer_kind='applicant_response',valid=True,question='What proposal evidence is documented?',reason='Required proposal',required_parts=['P1'])
+            if stage=='coverage_check':
+                self.assertTrue(all(r['id'] in ('p000','p001','p002') for r in payload['company_sources']))
+                return {'answers':[dict(part=payload['required_parts'][0],status='supported',source_id='p000',
+                    quote=next(q['id'] for q in payload['quote_options'] if q['source_id']=='p000'),reason='Proposal evidence')]}
+            if stage=='evidence_check':return dict(answers_question=True,all_parts_supported=True,context_preserved=True,reason='Original preserved')
+            self.fail(stage)
+        with tempfile.TemporaryDirectory() as directory:
+            args=NS(output=Path(directory),top_k=3,generation_context=8192,chain_max_sections=100,
+                validation_max_calls=12,validation_seconds=180,generation_attempts=2)
+            chain.run_chain(reports,corpus,args,generate=generate,embed=lambda _:dict(model='fixture',dimensions=2,embedding=[1.,0.]),
+                notice_corpus=notices,on_candidates=lambda payload,evidence:saved.append(payload))
+            result=json.loads((Path(directory)/'company_information.json').read_text(encoding='utf-8'))
+            budget=json.loads((Path(directory)/'candidate-verification-budget.json').read_text(encoding='utf-8'))
+        self.assertLessEqual(len(verification),12);self.assertEqual(budget['calls'],len(verification))
+        self.assertEqual(len(result['selection_validation']['requirements']),62)
+        self.assertTrue(result['ready_for_search'])
+        self.assertTrue(result['selection_validation']['verification_limit_reached'])
+        self.assertTrue(any(link['verification_status']=='pending' for u in result['units'] for link in u['requirement_links']))
+        self.assertTrue(saved[0]['units'])
+
+
+    def test_initial_embedding_candidates_survive_outline_timeout(self):
+        import httpx
+        from app.services.company_information.validation import ValidationPending
+        reports,corpus=fixture();stored=[]
+        def generate(*args):
+            self.assertTrue(stored,'Stored-vector candidates must exist before outline generation')
+            raise httpx.ReadTimeout('slow local model')
+        with tempfile.TemporaryDirectory() as directory:
+            settings=NS(output=Path(directory),generation_context=8192,chain_max_sections=8,top_k=3,preview_md=True)
+            chain.run_chain(reports,corpus,settings,generate=generate,embed=lambda _:self.fail('Reuse existing vectors'),
+                on_candidates=lambda payload,evidence:stored.append(payload))
+            candidate=json.loads((Path(directory)/'candidate_information.json').read_text(encoding='utf-8'))
+            final=json.loads((Path(directory)/'company_information.json').read_text(encoding='utf-8'))
+        self.assertTrue(candidate['units']);self.assertEqual(final['units'],candidate['units'])
+        self.assertEqual(final['searchable_unit_ids'],[])
+        self.assertEqual(final['units'][0]['body'],corpus[0]['content'])
+        self.assertEqual(final['units'][0]['status'],'pending')
+        self.assertEqual(final['status'],'candidates_saved')
+        self.assertFalse(final['ready_for_draft'])
+        self.assertTrue(final['selection_validation']['refinement_incomplete'])
 
 
 if __name__=='__main__':

@@ -213,7 +213,7 @@ def build_payload(sections, corpus, reports, embed, *, expected=None):
     )
 
 
-def build_source_payload(sections, corpus, reports, embed, *, expected=None):
+def build_source_payload(sections, corpus, reports, embed, *, expected=None, allow_candidates=False):
     """Select canonical original paragraphs; AI headings are metadata, never source facts."""
     documents, units, evidence, reviews, by_id = {}, [], {}, [], {}
     for section in sections:
@@ -244,7 +244,7 @@ def build_source_payload(sections, corpus, reports, embed, *, expected=None):
         for hit in section.get("source_hits", []):
             try:
                 decision = hit.get("relevance_review", {})
-                if decision.get("relevance") not in ("direct", "partial"):
+                if decision.get("relevance") not in ("direct", "partial") and not (allow_candidates and decision.get("relevance")=="candidate"):
                     raise ValueError("Source lacks a relevance selection.")
                 matches = [
                     r
@@ -270,6 +270,7 @@ def build_source_payload(sections, corpus, reports, embed, *, expected=None):
                     "topic": section["title"],
                     "requirement": section["requirement"],
                     "relevance_review": decision,
+                    **({"verification_status":hit.get("verification_status","pending"),"similarity":hit.get("cosine")} if allow_candidates else {}),
                 }
                 if uid in by_id:
                     unit = by_id[uid]
@@ -354,6 +355,11 @@ def build_source_payload(sections, corpus, reports, embed, *, expected=None):
                         "error": str(error),
                     }
                 )
+    if allow_candidates:
+        for unit in units:
+            states={link.get('verification_status','pending') for link in unit['requirement_links']}
+            unit['status']='verified' if 'verified' in states else 'pending' if 'pending' in states else 'rejected'
+            unit['verification']['relevance_is_model_judgment']=unit['status']=='verified'
     for document in documents.values():
         owned = [u for u in units if u["document_id"] == document["id"]]
         document["content_hash"] = digest(
@@ -377,22 +383,25 @@ def build_source_payload(sections, corpus, reports, embed, *, expected=None):
 
 
 def export_payload(output, payload, evidence, reviews, *, state, preview=False):
-    # A running/failed chain must never advertise a finished searchable result.
-    ready = bool(payload["units"]) and state in (
-        "completed",
-        "completed_with_review_items",
-    )
-    assessment = payload.get("selection_validation")
-    if assessment and any(
-        r["status"] in ("invalid_requirement", "validation_incomplete")
-        for r in assessment["requirements"]
-    ):
-        ready = False
+    # A candidate is stored data, not implicitly approved evidence.
+    completed=state in ('completed','completed_with_review_items')
+    assessment=payload.get('selection_validation')
+    bounded=payload.get('selection_policy')=='bounded_candidates_v1'
+    searchable_ids=[unit['id'] for unit in payload['units'] if any(
+        link.get('verification_status')=='verified' for link in unit.get('requirement_links',[]))] if bounded else []
+    if bounded:
+        ready=completed and bool(searchable_ids)
+    else:
+        ready=bool(payload['units']) and completed
+        if assessment and any(r['status'] in ('invalid_requirement','validation_incomplete') for r in assessment['requirements']):
+            ready=False
     status = (
         ("ready_with_review_items" if reviews else "ready")
         if ready
         else ("building" if state == "running" else "not_ready")
     )
+    if bounded and completed and payload['units'] and not ready:
+        status='candidates_saved'
     if ready and assessment and not assessment["ready_for_draft"]:
         status = "partial_information"
     payload = {
@@ -405,6 +414,9 @@ def export_payload(output, payload, evidence, reviews, *, state, preview=False):
         "review_count": len(reviews),
         "ready_for_draft": bool(assessment and ready and assessment["ready_for_draft"]),
     }
+    if bounded:
+        payload['searchable_unit_ids']=searchable_ids if ready else []
+        payload['pending_unit_ids']=[u['id'] for u in payload['units'] if u.get('status')=='pending']
     for name, value in [
         ("company_information.json", payload),
         ("evidence.json", {"sources": evidence}),
@@ -442,6 +454,7 @@ def export_payload(output, payload, evidence, reviews, *, state, preview=False):
                     + "쪽",
                     "연결된 개요 항목: " + ", ".join(unit["related_topics"]),
                     "출처 단락: " + ref["paragraph_id"],
+                    "검증 상태: "+unit.get("status","unknown"),
                     unit["body"],
                 ]
                 if unit["context"] != unit["body"]:

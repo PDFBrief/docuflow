@@ -34,7 +34,7 @@ def snapshot(db,prep,*,verify_vectors=False):
         ((Document.source_type=='announcement')&(Document.announcement_id==prep.announcement_id))
     ).order_by(Document.id)).all()
     ready=completed_embedding_version_ids(db) if verify_vectors else None
-    result={'company':[],'notice':[],'recipe':'company-source-a-v3','generator':os.getenv('COMPANY_INFORMATION_MODEL') or os.getenv('LLM_MODEL_NAME','qwen3:1.7b'),'model':os.getenv('SUMMARY_EMBEDDING_MODEL','bge-m3:latest')}
+    result={'company':[],'notice':[],'recipe':'company-source-a-v4','generator':os.getenv('COMPANY_INFORMATION_MODEL') or os.getenv('LLM_MODEL_NAME','qwen3:1.7b'),'model':os.getenv('SUMMARY_EMBEDDING_MODEL','bge-m3:latest')}
     for doc,version in rows:
         if doc.name.lower().endswith('.zip'):continue
         result['company' if doc.source_type=='user_upload' else 'notice'].append({
@@ -82,6 +82,8 @@ def status_view(db,owner,announcement):
     return {'id':str(latest.id),'version':latest.version,'status':latest.status,'unitCount':latest.unit_count,
         'readyForDraft':good is not None,'availableDocumentId':str(good.id) if good else None,
         'stale':latest.snapshot_hash!=digest,'missingInformation':latest.missing_information,
+        'verificationCounts':(latest.diagnostics or {}).get('verification_counts'),
+        'reviewItems':(latest.diagnostics or {}).get('review_items',[]),
         'error':latest.error_message,'stage':(latest.diagnostics or {}).get('stage'),
         'progress':(latest.diagnostics or {}).get('progress', {'percent':0,'label':'처리 대기 중'} if latest.status=='queued' else {'percent':100,'label':'회사정보 준비 완료'} if latest.status=='ready' else None),
         'createdAt':latest.created_at.isoformat(),'finishedAt':latest.finished_at.isoformat() if latest.finished_at else None}
@@ -116,12 +118,14 @@ def heartbeat(db,identifier,token,stage=None,progress=None):
 def coverage_publishable(payload):
     assessment=payload.get('selection_validation',{})
     requirements=assessment.get('requirements',[])
+    if payload.get('selection_policy')=='bounded_candidates_v1':
+        return any(any(link.get('verification_status')=='verified' for link in unit.get('requirement_links',[])) for unit in payload.get('units',[]))
     if not payload.get('units') or not requirements or assessment.get('extraction_incomplete'):return False
     return all(r['status'] in ('supported','not_applicable') or (r['status'] in ('partial','not_found_in_uploaded_sources') and r.get('scan_complete'))
                for r in requirements)
 
 
-def publish(db,identifier,token,payload,evidence):
+def publish(db,identifier,token,payload,evidence,*,finalize=True):
     job=db.get(A,identifier)
     if job is None:return False
     prep=owned_preparation(db,job.owner_id,job.announcement_id,lock=True)
@@ -135,7 +139,9 @@ def publish(db,identifier,token,payload,evidence):
     missing=[]
     requirements=payload.get('selection_validation',{}).get('requirements',[])
     for r in requirements:
-        if r['status'] not in ('supported','not_applicable'):missing.append(r)
+        if r['status'] not in ('supported','not_applicable') and (payload.get('selection_policy')!='bounded_candidates_v1' or (r['status']=='not_found_in_uploaded_sources' and r.get('scan_complete'))):missing.append(r)
+    from sqlalchemy import delete
+    db.execute(delete(Unit).where(Unit.document_id==job.id,Unit.owner_id==job.owner_id))
     for position,unit in enumerate(payload.get('units',[])):
         if str(unit['owner_id'])!=str(job.owner_id):raise ValueError('Company information owner mismatch')
         if job.snapshot.get('model') and unit['embedding_model']!=job.snapshot['model']:
@@ -159,13 +165,26 @@ def publish(db,identifier,token,payload,evidence):
             embedding_model=unit['embedding_model'],dimensions=unit['dimensions'],embedding=unit['embedding'],
             source_refs=refs,requirement_links=unit['requirement_links']))
     job.unit_count=len(payload.get('units',[]));job.requirements=requirements;job.missing_information=missing
+    if payload.get('selection_policy')=='bounded_candidates_v1':
+        counts={'verified':0,'pending':0,'rejected':0}
+        for unit in payload.get('units',[]):
+            states={link.get('verification_status','pending') for link in unit.get('requirement_links',[])}
+            counts['verified' if 'verified' in states else 'pending' if 'pending' in states else 'rejected']+=1
+        job.diagnostics={**(job.diagnostics or {}),'selection_policy':'bounded_candidates_v1',
+            'verification_counts':counts,'selection_validation':payload.get('selection_validation',{}),
+            'review_items':[r for r in requirements if r['status'] not in ('supported','not_applicable')]}
+        if not finalize:
+            job.diagnostics={**job.diagnostics,'stage':'candidates_stored'}
+            db.flush();return True
     job.status='ready' if coverage_publishable(payload) else 'needs_review'
     unresolved=[r for r in requirements if r['status'] not in ('supported','not_applicable') and not (r['status'] in ('partial','not_found_in_uploaded_sources') and r.get('scan_complete'))]
     details='; '.join(r.get('requirement',{}).get('title','항목')+': '+r.get('reason','근거 확인 미완료') for r in unresolved[:3])
     job.error_message=None if job.status=='ready' else ('회사정보 검증 미완료: '+(details or '요구사항 추출 또는 채택 근거를 확인하지 못했습니다.'))
+    if payload.get('selection_policy')=='bounded_candidates_v1':
+        job.error_message=None if job.status=='ready' else ('관련 원문 후보는 저장했습니다. 한도 내에 검증된 근거가 없어 자동 초안 검색은 보류합니다.' if job.unit_count else '관련 원문 후보를 구성하지 못했습니다. 검색 결과와 원문 상태를 확인해 주세요.')
     job.finished_at=now();job.locked_by=None;job.lease_expires_at=None
     job.diagnostics={**(job.diagnostics or {}),'stage':job.status,'selection_validation':payload.get('selection_validation',{}),
-        'progress':{'percent':100 if job.status=='ready' else 99,'label':'회사정보 준비 완료' if job.status=='ready' else '선별 결과 확인 필요'}}
+        'progress':{'percent':100 if job.status=='ready' or payload.get('selection_policy')=='bounded_candidates_v1' else 99,'label':'회사정보 준비 완료' if job.status=='ready' else '원문 후보 저장 완료 · 검증 확인 필요'}}
     db.flush();return True
 
 
@@ -178,7 +197,7 @@ def process_job(identifier,token,session_factory,*,builder=None):
     def report_progress(stage,completed,total):
         nonlocal current_percent
         stages={'loading':(1,10,'자료 확인'), 'requirements':(10,35,'공고 요구사항 분석'),
-            'retrieval':(35,65,'회사자료 검색·선별'), 'validation':(65,90,'근거·부족 정보 확인'), 'storage':(90,99,'임베딩 확인·저장')}
+            'retrieval':(35,65,'회사자료 검색·선별'), 'validation':(65,90,'선별 후보 한도 내 검증'), 'storage':(90,99,'임베딩 확인·저장')}
         start,end,label=stages[stage]
         percent=start+int((end-start)*min(1,max(0,completed/max(1,total))))
         current_percent=max(current_percent,percent)
@@ -221,7 +240,12 @@ def process_job(identifier,token,session_factory,*,builder=None):
     def embed(value):
         check('embedding');return embed_summary(value)
     check('selecting_sources')
-    (builder or run_chain)(reports,corpus,args,generate=generate,embed=embed,notice_corpus=notices,progress=report_progress)
+    def store_candidates(payload,evidence):
+        with session_factory() as candidate_db:
+            if not publish(candidate_db,identifier,token,payload,evidence,finalize=False):raise RuntimeError('회사정보 작업이 취소되거나 대체되었습니다.')
+            candidate_db.commit()
+    options={'on_candidates':store_candidates} if builder is None else {}
+    (builder or run_chain)(reports,corpus,args,generate=generate,embed=embed,notice_corpus=notices,progress=report_progress,**options)
     report_progress('storage',1,1)
     payload=json.loads((args.output/'company_information.json').read_text(encoding='utf-8'))
     evidence=json.loads((args.output/'evidence.json').read_text(encoding='utf-8'))['sources']
@@ -237,8 +261,9 @@ def search_units(db,owner,announcement,query_vector,model,limit=5):
     distance=Unit.embedding.cosine_distance(query_vector)
     compatible=db.scalar(select(func.count()).select_from(Unit).where(Unit.document_id==job.id,Unit.owner_id==owner,Unit.embedding_model==model,Unit.dimensions==len(query_vector)))
     if not compatible:raise HTTPException(422,'검색 벡터의 모델·차원이 회사정보 임베딩과 일치하지 않습니다.')
+    verification_filter=Unit.requirement_links.contains([{'verification_status':'verified'}]) if (job.diagnostics or {}).get('selection_policy')=='bounded_candidates_v1' else True
     rows=db.execute(select(Unit,(1-distance).label('similarity')).where(Unit.document_id==job.id,Unit.owner_id==owner,
-        Unit.embedding_model==model,Unit.dimensions==len(query_vector)).order_by(distance,Unit.position).limit(limit)).all()
+        Unit.embedding_model==model,Unit.dimensions==len(query_vector),verification_filter).order_by(distance,Unit.position).limit(limit)).all()
     return {'documentId':str(job.id),'version':job.version,'missingInformation':job.missing_information,
         'items':[{'id':str(u.id),'content':u.content,'context':u.context,'similarity':float(score),
                   'sourceRefs':u.source_refs,'requirementLinks':u.requirement_links} for u,score in rows]}

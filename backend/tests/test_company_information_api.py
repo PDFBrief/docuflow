@@ -188,7 +188,7 @@ class APITests(unittest.TestCase):
             self.assertTrue(work_once(self.factory,process))
         self.assertTrue(self.client.get(self.url).json()['readyForDraft'])
 
-    def test_shared_source_pipeline_runs_through_worker_to_real_vector_storage(self):
+    def run_shared_source_pipeline(self,verification_calls=3,outline_timeout=False):
         self.client.post(self.url)
         payload,_=self.payload();body=payload['units'][0]['body']
         notice=dict(id='n1',version_id=self.state['notice'][0]['version_id'],announcement_id=self.notice,
@@ -196,64 +196,77 @@ class APITests(unittest.TestCase):
         paragraph=dict(owner_id=str(self.owner),company_paragraph_id=str(self.pid),company_name='source',company_page=1,
                        company_content=body,company_input=body,notice_content=notice['text'],notice_paragraph_id='n1',
                        notice_version_id=notice['version_id'],notice_name='Notice',notice_page=1)
-        report=dict(document_id=self.did,announcement_id=self.notice,document_matches=[],paragraph_matches=[])
+        report=dict(document_id=self.did,announcement_id=self.notice,document_matches=[],paragraph_matches=[paragraph] if outline_timeout else [])
         corpus=[dict(document_id=str(self.did),owner_id=str(self.owner),name='source',paragraph_id=str(self.pid),version_id=str(self.vid),
                      page_number=1,paragraph_index=0,content=body,embedding_text=body,model_name='fixture',dimensions=2,vector=[1.,0.])]
         stages=[]
         def generate(stage,request,schema,args):
             stages.append(stage)
+            if stage!='outline':
+                with self.factory() as db:
+                    self.assertGreater(db.scalar(select(func.count()).select_from(Unit)),0)
+                    self.assertEqual(db.scalar(select(A.status)),'running')
+            if stage=='outline' and outline_timeout:
+                import httpx
+                raise httpx.ReadTimeout('fixture slow model')
             if stage=='outline':return {'sections':[dict(category='company_information',title='Pilot plan',query='Company pilot plan',notice_ids=['n1'],requirement_quote=request['quote_options'][0]['id'])]}
             if stage=='rerank':return {'judgments':[dict(source_id=str(self.pid),relevance='direct',reason='Pilot plan evidence')]}
             if stage=='requirement_check':return dict(answer_kind='company_fact',valid=True,question='What is the company pilot plan?',reason='Company information required',required_parts=['P1'])
             if stage=='coverage_check':return {'answers':[dict(part=notice['text'],status='supported',source_id=str(self.pid),quote=request['quote_options'][0]['id'],reason='Original plan')]}
             if stage=='evidence_check':return dict(answers_question=True,all_parts_supported=True,context_preserved=True,reason='Confirmed plan')
             self.fail('Unexpected generation stage '+stage)
-        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'COMPANY_INFORMATION_VALIDATION_CALLS':'1'}),patch('app.services.notice_store.storage_root',return_value=Path(folder)), \
+        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'COMPANY_INFORMATION_VALIDATION_CALLS':str(verification_calls)}),patch('app.services.notice_store.storage_root',return_value=Path(folder)), \
              patch('app.services.company_information.retrieval.hierarchical_compare',return_value=report), \
              patch('app.services.company_information.builder.load_corpus',return_value=corpus), \
              patch('app.services.company_information.builder.load_notice_corpus',return_value=[notice]), \
              patch('app.services.company_information.builder.model_request',side_effect=generate), \
              patch('app.services.summary_embedding.embed_summary',return_value={'model':'fixture','dimensions':2,'embedding':[1.,0.]}):
-            for _ in range(2):
-                self.assertTrue(work_once(self.factory))
-                self.assertEqual(self.client.get(self.url).json()['status'],'queued')
             self.assertTrue(work_once(self.factory))
-        self.assertEqual(stages.count('requirement_check'),1)
-        self.assertEqual(stages.count('coverage_check'),1)
-        self.assertEqual(stages.count('evidence_check'),1)
+            self.assertFalse(work_once(self.factory))
+        self.assertEqual(stages.count('requirement_check'),0 if outline_timeout else 1)
+        self.assertEqual(stages.count('coverage_check'),1 if verification_calls>=2 and not outline_timeout else 0)
+        self.assertEqual(stages.count('evidence_check'),1 if verification_calls>=3 and not outline_timeout else 0)
         state=self.client.get(self.url).json()
+        if verification_calls<3 or outline_timeout:
+            self.assertFalse(state['readyForDraft']);self.assertEqual(state['status'],'needs_review')
+            self.assertGreater(state['unitCount'],0);self.assertEqual(state['verificationCounts']['pending'],1)
+            self.assertEqual(state['missingInformation'],[])
+            self.assertEqual(self.client.post(self.url+'/search',json={'embedding':[1.,0.],'model':'fixture'}).status_code,409)
+            return
         self.assertTrue(state['readyForDraft'],state)
         result=self.client.post(self.url+'/search',json={'embedding':[1.,0.],'model':'fixture'})
         self.assertEqual(result.json()['items'][0]['content'],body)
 
 
-    def test_budget_exhaustion_requeues_same_job_then_publishes_without_new_click(self):
-        from app.services.company_information.validation import ValidationPending
-        self.client.post(self.url);calls=[]
-        def processor(identifier,token,factory):
-            calls.append(identifier)
-            if len(calls)==1:
-                error=ValidationPending('next slice');error.checkpoint_entries=2;raise error
-            payload,evidence=self.payload()
-            with factory() as db:svc.publish(db,identifier,token,payload,evidence);db.commit()
-        self.assertTrue(work_once(self.factory,processor))
-        state=self.client.get(self.url).json()
-        self.assertEqual(state['status'],'queued');self.assertIsNone(state['error'])
-        self.assertFalse(state['readyForDraft'])
-        self.assertTrue(work_once(self.factory,processor))
-        self.assertEqual(calls[0],calls[1])
-        self.assertTrue(self.client.get(self.url).json()['readyForDraft'])
+    def test_shared_pipeline_persists_before_verification_and_publishes_verified_sources(self):
+        self.run_shared_source_pipeline(3)
 
-    def test_no_progress_does_not_loop_forever(self):
+    def test_budget_end_keeps_candidates_and_finishes_without_another_work_slice(self):
+        self.run_shared_source_pipeline(1)
+
+    def test_validation_pending_never_requeues_the_whole_generation(self):
         from app.services.company_information.validation import ValidationPending
         self.client.post(self.url)
-        def processor(*args):
-            error=ValidationPending('no progress');error.checkpoint_entries=0;raise error
-        for _ in range(3):self.assertTrue(work_once(self.factory,processor))
-        state=self.client.get(self.url).json()
-        self.assertEqual(state['status'],'needs_review')
-        self.assertIn('세 차례',state['error']);self.assertFalse(state['readyForDraft'])
+        def processor(*args):raise ValidationPending('interrupted')
+        self.assertTrue(work_once(self.factory,processor))
+        self.assertEqual(self.client.get(self.url).json()['status'],'needs_review')
         self.assertFalse(work_once(self.factory,processor))
+
+    def test_pending_candidates_do_not_leak_into_ready_draft_search(self):
+        job,token=self.claimed();payload,evidence=self.payload()
+        payload['selection_policy']='bounded_candidates_v1'
+        verified=payload['units'][0];verified['requirement_links']=[{'verification_status':'verified'}]
+        pending=copy.deepcopy(verified);pending['requirement_links']=[{'verification_status':'pending'}]
+        payload['units'].append(pending)
+        with self.factory() as db:svc.publish(db,job,token,payload,evidence);db.commit()
+        state=self.client.get(self.url).json()
+        self.assertTrue(state['readyForDraft']);self.assertEqual(state['verificationCounts'],{'verified':1,'pending':1,'rejected':0})
+        result=self.client.post(self.url+'/search',json={'embedding':[1.,0.],'model':'fixture'})
+        self.assertEqual(result.status_code,200)
+        self.assertEqual(len(result.json()['items']),1)
+
+    def test_outline_timeout_keeps_database_candidates_and_finishes_job(self):
+        self.run_shared_source_pipeline(3,outline_timeout=True)
 
 
 if __name__=='__main__':unittest.main()
