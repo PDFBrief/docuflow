@@ -1427,23 +1427,16 @@ def _render_xlsx_filled(template_path: Path, sections: list[dict]) -> tuple[byte
 
 
 def _render_xls_filled(template_path: Path, sections: list[dict]) -> tuple[bytes, str, int]:
-    """Write only verified blank cells into a same-format legacy XLS copy."""
+    """Fill a legacy XLS while copying its workbook and cell styles."""
     import xlrd
-    import xlwt
+    from xlutils.copy import copy as copy_workbook
     from io import BytesIO
 
-    source = xlrd.open_workbook(str(template_path), on_demand=True)
+    source = xlrd.open_workbook(
+        str(template_path), formatting_info=True, on_demand=True
+    )
     source_sheets = source.sheets()
-    workbook = xlwt.Workbook(encoding="utf-8")
-    output_sheets = []
-    for source_sheet in source_sheets:
-        target_sheet = workbook.add_sheet(source_sheet.name[:31])
-        output_sheets.append(target_sheet)
-        for row_index in range(source_sheet.nrows):
-            for column_index in range(source_sheet.ncols):
-                target_sheet.write(
-                    row_index, column_index, source_sheet.cell_value(row_index, column_index)
-                )
+    workbook = copy_workbook(source)
     applied = 0
     for section in sections:
         target = section.get("fill_target")
@@ -1469,7 +1462,17 @@ def _render_xls_filled(template_path: Path, sections: list[dict]) -> tuple[bytes
         )
         if not _is_blank_slot(current):
             continue
-        output_sheets[sheet_index].write(row, column, content)
+        # xlutils carries the original XF style table over. xlwt's write()
+        # uses its default style for the replacement, so restore this cell's
+        # original XF index after changing its value.
+        try:
+            style_index = original_sheet.cell_xf_index(row, column)
+        except IndexError:
+            style_index = 15  # Excel's default cell style.
+        output_sheet = workbook.get_sheet(sheet_index)
+        output_sheet.write(row, column, content)
+        output_cell = output_sheet._Worksheet__rows[row]._Row__cells[column]
+        output_cell.xf_idx = style_index
         applied += 1
     source.release_resources()
     output = BytesIO()
