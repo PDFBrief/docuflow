@@ -1,3 +1,4 @@
+import { DOCUMENT_UPLOAD_ACCEPT } from '../../services/uploadFiles';
 import { useEffect, useRef, useState } from "react";
 import { Button } from "../../components/common/Button";
 import { Icon } from "../../components/common/Icon";
@@ -74,7 +75,7 @@ export function DocumentUpload({
         disabled={uploading}
         type="file"
         multiple
-        accept=".zip,.pdf,.png,.jpg,.jpeg,.hwp,.hwpx,.docx,.xls,.xlsx,.pptx"
+        accept={DOCUMENT_UPLOAD_ACCEPT}
         hidden
         onChange={(e) => {
           onFilesSelected(e.target.files);

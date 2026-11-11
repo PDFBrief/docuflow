@@ -222,4 +222,44 @@ class CoverageTests(unittest.TestCase):
         self.assertIn('Program context',record['reason'])
 
 
+    def test_resume_skips_processed_source_fragments_even_if_response_cache_is_evicted(self):
+        item,notices,corpus=fixture()
+        corpus[0]['content']=corpus[0]['embedding_text']=''.join(f'Row {i} | no establishment answer here.\n' for i in range(600))
+        observed=[];stages=[]
+        def generate(stage,payload,schema):
+            stages.append(stage)
+            if stage=='coverage_check':observed.extend(r['source_start'] for r in payload['company_sources'])
+            return verdict(stage,payload,schema,status='not_found')
+        with tempfile.TemporaryDirectory() as directory:
+            settings=args(2);settings.output=Path(directory)
+            first=validate_requirements([item],notices,corpus,'u',settings,generate)
+            self.assertTrue(first['continuation_pending'])
+            self.assertEqual(first['verification_progress']['processed_batches'],1)
+            first_start=observed[0]
+            for f in (settings.output/'validation-checkpoints').glob('*.json'):f.unlink()
+            for _ in range(50):
+                result=validate_requirements([item],notices,corpus,'u',settings,generate)
+                if not result['continuation_pending']:break
+            else:self.fail('Finite input never finished')
+        self.assertEqual(stages.count('requirement_check'),1)
+        self.assertEqual(observed.count(first_start),1)
+        self.assertEqual(observed,sorted(set(observed)))
+        self.assertEqual(result['requirements'][0]['status'],'not_found_in_uploaded_sources')
+
+    def test_progress_counts_finished_requirements_instead_of_loop_position(self):
+        item,notices,corpus=fixture();second={**item,'title':'Second','query':'Second question'}
+        with tempfile.TemporaryDirectory() as directory:
+            settings=args(1);settings.output=Path(directory);events=[]
+            result=validate_requirements([item,second],notices,corpus,'u',settings,verdict,
+                progress=lambda stage,done,total:events.append((done,total)))
+            self.assertTrue(result['continuation_pending'])
+            self.assertEqual(events[-1],(0,2))
+            self.assertEqual(result['verification_progress']['completed_requirements'],0)
+            for _ in range(6):
+                result=validate_requirements([item,second],notices,corpus,'u',settings,verdict)
+                if not result['continuation_pending']:break
+            self.assertEqual(result['verification_progress']['completed_requirements'],2)
+            self.assertTrue(result['ready_for_draft'])
+
+
 if __name__=='__main__':unittest.main()

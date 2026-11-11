@@ -65,12 +65,13 @@ export function CompanyInformationPanel({ noticeId, documents, uploading }: Prop
       <p>현재 업로드한 자료로 이 공고에 사용할 회사정보를 준비합니다.</p>
       {status && status.status !== 'not_created' && <div className="company-information-progress">
         <div className="company-information-progress-label">
-          <span>{progressLabel}{status.progress?.total ? ` (${status.progress.completed ?? 0}/${status.progress.total})` : ''}</span>
+          <span>{progressLabel}{status.progress?.total ? ` (${status.progress.completed_requirements !== undefined ? '판정 완료 ' : ''}${status.progress.completed ?? 0}/${status.progress.total})` : ''}</span>
           <span>{percent === undefined ? '진행 중' : `${percent}%`}</span>
         </div>
         <progress max={100} value={percent} aria-label="회사정보 준비 진행률"
           aria-valuetext={percent === undefined ? progressLabel : `${progressLabel}, ${percent}%`} />
         <small>단계 기준 진행률</small>
+        {status.progress?.processed_batches !== undefined && <small>원문 묶음 처리 {status.progress.processed_batches}개 · 현재 확인된 검사 대상 {status.progress.known_batches ?? 0}개</small>}
       </div>}
       {status?.verificationCounts ? <small>저장된 원문 {status.unitCount}개 · 검증된 근거 {status.verificationCounts.verified}개 · 미검증 후보 {status.verificationCounts.pending}개 · 제외 {status.verificationCounts.rejected}개</small> : status?.unitCount ? <small>저장된 정보 {status.unitCount}개</small> : null}
       {status?.readyForDraft && !status.stale && <p className="company-information-ready">초안 작성에 사용할 수 있습니다.

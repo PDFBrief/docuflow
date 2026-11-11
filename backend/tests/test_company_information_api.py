@@ -183,7 +183,7 @@ class APITests(unittest.TestCase):
             args.output.mkdir(parents=True,exist_ok=True)
             (args.output/'company_information.json').write_text(json.dumps(payload),encoding='utf-8')
             (args.output/'evidence.json').write_text(json.dumps({'sources':evidence}),encoding='utf-8')
-        with tempfile.TemporaryDirectory() as folder,patch('app.services.notice_store.storage_root',return_value=Path(folder)),patch('app.services.company_information.retrieval.hierarchical_compare',return_value=report),patch('app.services.company_information.builder.load_corpus',return_value=[]),patch('app.services.company_information.builder.load_notice_corpus',return_value=[]):
+        with tempfile.TemporaryDirectory() as folder,patch('app.services.notice_store.storage_root',return_value=Path(folder)),patch('app.services.company_information.retrieval.hierarchical_compare',return_value=report) as compare,patch('app.services.company_information.builder.load_corpus',return_value=[]),patch('app.services.company_information.builder.load_notice_corpus',return_value=[]):
             def process(identifier,token,factory):svc.process_job(identifier,token,factory,builder=build)
             self.assertTrue(work_once(self.factory,process))
         self.assertTrue(self.client.get(self.url).json()['readyForDraft'])
@@ -209,7 +209,7 @@ class APITests(unittest.TestCase):
             if stage=='evidence_check':return dict(answers_question=True,all_parts_supported=True,context_preserved=True,reason='Confirmed plan')
             self.fail('Unexpected generation stage '+stage)
         with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'COMPANY_INFORMATION_VALIDATION_CALLS':'1'}),patch('app.services.notice_store.storage_root',return_value=Path(folder)), \
-             patch('app.services.company_information.retrieval.hierarchical_compare',return_value=report), \
+             patch('app.services.company_information.retrieval.hierarchical_compare',return_value=report) as compare, \
              patch('app.services.company_information.builder.load_corpus',return_value=corpus), \
              patch('app.services.company_information.builder.load_notice_corpus',return_value=[notice]), \
              patch('app.services.company_information.builder.model_request',side_effect=generate), \
@@ -218,6 +218,9 @@ class APITests(unittest.TestCase):
                 self.assertTrue(work_once(self.factory))
                 self.assertEqual(self.client.get(self.url).json()['status'],'queued')
             self.assertTrue(work_once(self.factory))
+        self.assertEqual(compare.call_count,1)
+        self.assertEqual(stages.count('outline'),1)
+        self.assertEqual(stages.count('rerank'),1)
         self.assertEqual(stages.count('requirement_check'),1)
         self.assertEqual(stages.count('coverage_check'),1)
         self.assertEqual(stages.count('evidence_check'),1)
@@ -253,6 +256,20 @@ class APITests(unittest.TestCase):
         state=self.client.get(self.url).json()
         self.assertEqual(state['status'],'needs_review')
         self.assertIn('세 차례',state['error']);self.assertFalse(state['readyForDraft'])
+        self.assertFalse(work_once(self.factory,processor))
+
+
+    def test_growing_response_cache_without_real_progress_does_not_retry_forever(self):
+        from app.services.company_information.validation import ValidationPending
+        self.client.post(self.url);entries=[0]
+        def processor(*args):
+            entries[0]+=100
+            error=ValidationPending('cached output without a completed check')
+            error.checkpoint_entries=entries[0];error.completed_work=0;error.progress_phase='coverage'
+            raise error
+        for _ in range(3):self.assertTrue(work_once(self.factory,processor))
+        state=self.client.get(self.url).json()
+        self.assertEqual(state['status'],'needs_review')
         self.assertFalse(work_once(self.factory,processor))
 
 

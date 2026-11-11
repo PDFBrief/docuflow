@@ -34,14 +34,18 @@ def work_once(factory=None,processor=None):
             if row:
                 diagnostic=dict(row.diagnostics or {})
                 entries=getattr(error,'checkpoint_entries',0)
-                stalled=diagnostic.get('stalled_slices',0)+1 if entries<=diagnostic.get('checkpoint_entries',0) else 0
+                completed_work=getattr(error,'completed_work',0)
+                phase=getattr(error,'progress_phase','unknown')
+                same_phase=diagnostic.get('progress_phase',phase)==phase
+                stalled=diagnostic.get('stalled_slices',0)+1 if same_phase and completed_work<=diagnostic.get('completed_work',0) else 0
                 row.status='queued' if stalled<3 else 'needs_review'
                 row.locked_by=None;row.lease_expires_at=None
                 row.attempts=max(0,row.attempts-1)
                 row.error_message=None if stalled<3 else '검증이 세 차례 진전되지 않았습니다. 모델 응답과 처리 한도 설정을 확인해야 합니다.'
                 row.finished_at=None if stalled<3 else now()
                 row.diagnostics={**diagnostic,'stage':'validation_continuation_pending' if stalled<3 else 'needs_review',
-                    'checkpoint_entries':entries,'stalled_slices':stalled,
+                    'checkpoint_entries':entries,'stalled_slices':stalled,'completed_work':completed_work,'progress_phase':phase,
+                    'verification_progress':getattr(error,'verification_progress',[]),
                     'continuation_slices':diagnostic.get('continuation_slices',0)+1,
                     'progress':{**diagnostic.get('progress',{}),'label':'남은 근거 자동 검증 중' if stalled<3 else '검증 중단 — 모델 응답 확인 필요'}}
             db.commit()

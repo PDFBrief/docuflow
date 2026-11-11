@@ -100,6 +100,16 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(first["assistantMessage"]["role"], "assistant")
         self.assertEqual(len(self.client.get(self.path()).json()["messages"]), 2)
 
+    def test_attachment_reference_survives_long_message_and_history(self):
+        reference = f"첨부파일: 신청서.docx\n문서 ID: {uuid.uuid4()} / 버전 ID: {uuid.uuid4()}"
+        content = "신청서 작성 요청 " * 200 + "\n" + reference
+        response = self.send(content)
+        self.assertEqual(response.status_code, 200)
+        sent = self.model.chat.call_args.args[0]
+        self.assertEqual(sent[-1].content, content)
+        history = self.client.get(self.path()).json()["messages"]
+        self.assertEqual(history[0]["content"], content)
+
     def test_pagination_and_no_cache(self):
         for index in range(4):
             self.send(str(index))

@@ -67,6 +67,19 @@ def validate_requirements(requirements, notices, corpus, owner, args, generate, 
     if getattr(args,'output',None):
         path=args.output/'validation-checkpoints'/f'{fingerprint[:24]}.json'
         if path.exists():cache=json.loads(path.read_text(encoding='utf-8'))
+    state_path=args.output/'validation-progress'/f'{fingerprint[:24]}.json' if getattr(args,'output',None) else None
+    states=json.loads(state_path.read_text(encoding='utf-8')) if state_path and state_path.exists() else {}
+    def persist_states():
+        if state_path:save(state_path,states)
+    def work_done():
+        return sum(len(v.get('markers',[]))+v.get('cursor',0)+int(v.get('done',False)) for k in keys for v in [states.get(k,{})])
+    def report():
+        completed=sum(bool(states.get(k,{}).get('done')) for k in keys)
+        args.validation_progress={'completed_requirements':completed,'total_requirements':len(requirements),
+            'processed_batches':sum(states.get(k,{}).get('cursor',0) for k in keys),
+            'known_batches':sum(states.get(k,{}).get('total_batches',0) for k in keys),
+            'completed_work':work_done()}
+        if progress:progress('validation',completed,len(requirements))
     def persist():
         if path:save(path,cache)
     def request(stage,payload,schema):
@@ -88,17 +101,31 @@ def validate_requirements(requirements, notices, corpus, owner, args, generate, 
         validate_shape(answer,schema)
         cache[key]=answer;persist()
         return answer
+    keys=[hashlib.sha256(json.dumps([{k:v for k,v in item.items() if k!='coverage_status'},
+        (candidates or {}).get(requirement_key(item),(candidates or {}).get(item['title'],[]))],sort_keys=True,ensure_ascii=False).encode()).hexdigest() for item in requirements]
     outcomes=[];pending=False
+    report()
     try:
         for requirement_index,item in enumerate(requirements):
-            if progress:progress('validation',requirement_index,len(requirements))
+            state=states.setdefault(keys[requirement_index],{'cursor':0,'markers':[],'done':False})
             record={'requirement':item,'status':'validation_incomplete','parts':[],
                 'scanned_source_ids':[],'total_unique_sources':len(sources),'scan_complete':False}
+            if state.get('record'):
+                record={**state['record'],'requirement':item}
             outcomes.append(record)
+            def checkpoint(marker=None,done=False):
+                if marker and marker not in state['markers']:state['markers'].append(marker)
+                state['record']={k:v for k,v in record.items() if k!='requirement'}
+                state['done']=done
+                persist_states();report()
+            if state.get('done'):continue
+            if pending:
+                record.update(reason='다음 구간에서 남은 검증을 이어갑니다.',error_code='continuation_pending',continuation_pending=True)
+                checkpoint();continue
             quote=item.get('requirement_quote','')
             cited=[notice_map[i] for i in item.get('notice_ids',[]) if i in notice_map]
             if not quote.strip() or not any(quote in t for t in cited) or not any(c.isalpha() for c in quote):
-                record.update(status='invalid_requirement',reason='Requirement quotation is not in the cited notice or is uninformative');continue
+                record.update(status='invalid_requirement',reason='Requirement quotation is not in the cited notice or is uninformative');checkpoint(done=True);continue
             try:
                 # Do not send an entire form/table again: the extracted atomic quote is sufficient.
                 clauses=list(dict.fromkeys(line.strip() for line in quote.splitlines() if any(c.isalpha() for c in line)))
@@ -110,15 +137,16 @@ def validate_requirements(requirements, notices, corpus, owner, args, generate, 
                     if not context.get('text') or context['text'] not in text:raise ValueError('Program context is not in the cited notice')
                     clean['program_context']=context
                 screened=item.get('_screened_verdict') if item.get('_screened_policy')=='applicant-response-v5' and item.get('_screened_model')==generation_model_key() else None
-                verdict=screened or request('requirement_check',{'requirement':clean,'notice_context':[quote],
+                verdict=screened or record.get('screened_verdict') or request('requirement_check',{'requirement':clean,'notice_context':[quote],
                     'criteria':[{'id':k,'text':v} for k,v in options.items()]},requirement_schema(list(options)))
                 if not verdict['valid'] or verdict['answer_kind'] not in ('applicant_response','company_fact'):
-                    record.update(status='not_applicable',reason=verdict['reason']);continue
+                    record.update(status='not_applicable',reason=verdict['reason']);checkpoint('classified',done=True);continue
                 parts=list(dict.fromkeys(options[k] for k in verdict['required_parts']))
                 if not verdict['question'].strip() or not parts:raise ValueError('Requirement checker did not return grounded criteria')
                 record.update(question=verdict['question'],required_parts=parts,screened_verdict=verdict)
                 if screen_only:
-                    record['status']='screened';continue
+                    record['status']='screened';checkpoint('classified',done=True);continue
+                checkpoint('classified')
                 best={part:{'part':part,'status':'not_found','source_id':'','quote':'','reason':'Not yet checked'} for part in parts}
                 ordered=list(dict.fromkeys([p for p in (candidates or {}).get(requirement_key(item),(candidates or {}).get(item['title'],[])) if p in sources]+list(sources)))
                 # Quote the source body, not synthetic heading text added to embedding input.
@@ -130,12 +158,22 @@ def validate_requirements(requirements, notices, corpus, owner, args, generate, 
                         'proposed_answer':{'part':part,'status':'supported','source_id':row['id'],'quote':row['text'],'reason':'x'*1200},
                         'company_source':row},evidence_schema())<=args.generation_context for row in batch for part in parts)
                 batches=fitted_batches('coverage_check',rows,payload,schema,args,extra_fits=review_fits)
-                checked=0;failed=False;errors=[]
-                for batch in batches:
+                plan_hash=hashlib.sha256(json.dumps([verdict['question'],parts,batches],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+                if state.get('plan_hash')!=plan_hash:
+                    state.update(plan_hash=plan_hash,cursor=0,checked=0,failed=False,errors=[],best=best)
+                    state['markers']=['classified']
+                    record.update(parts=[],scanned_source_ids=[])
+                best=state.get('best',best);checked=state.get('checked',0);failed=state.get('failed',False);errors=list(state.get('errors',[]))
+                state['total_batches']=len(batches)
+                checkpoint()
+                for batch_index in range(state['cursor'],len(batches)):
+                    batch=batches[batch_index]
+                    report()
                     try:
                         answer=request('coverage_check',payload(batch),schema(batch))
                         by_part={part:[a for a in answer['answers'] if a['part']==part] for part in parts}
                         if any(len(a)!=1 for a in by_part.values()):raise ValueError('Coverage must assess each part exactly once')
+                        checkpoint('coverage:'+str(batch_index))
                         quote_options={q['id']:q for q in outline_options(batch)}
                         decisions=[]
                         for part,entries in by_part.items():
@@ -155,6 +193,7 @@ def validate_requirements(requirements, notices, corpus, owner, args, generate, 
                                 # If a coverage fragment is too long with the extra envelope, split before
                                 # coverage so the subsequent evidence check still has room.
                                 review=request('evidence_check',review_payload,evidence_schema())
+                                checkpoint('evidence:'+str(batch_index)+':'+part)
                                 if not review['answers_question'] or not review['context_preserved']:
                                     candidate.update(status='not_found',source_id='',quote='',reason=review['reason'])
                                 elif not review['all_parts_supported']:candidate.update(status='partial',reason=review['reason'])
@@ -166,30 +205,38 @@ def validate_requirements(requirements, notices, corpus, owner, args, generate, 
                         checked+=1
                         record['scanned_source_ids']=list(dict.fromkeys(record['scanned_source_ids']+[r['id'] for r in batch]))
                         record['parts']=list(best.values())
+                        state.update(cursor=batch_index+1,checked=checked,best=best,failed=failed,errors=errors)
+                        checkpoint()
                         if all(v['status']=='supported' for v in best.values()):break
                     except BudgetExceeded:raise
                     except Exception as error:
                         failed=True;errors.append(str(error))
+                        state.update(cursor=batch_index+1,checked=checked,best=best,failed=failed,errors=errors)
+                        checkpoint()
                 record['scan_complete']=bool(sources) and not failed and checked==len(batches)
                 statuses=[v['status'] for v in best.values()]
                 if all(s=='supported' for s in statuses):record['status']='supported'
                 elif any(s in ('supported','partial') for s in statuses):record['status']='partial'
                 elif record['scan_complete']:record['status']='not_found_in_uploaded_sources'
+                record.pop('continuation_pending',None);record.pop('reason',None);record.pop('error_code',None)
                 if errors:record['reason']='; '.join(dict.fromkeys(errors));record['error_code']='evidence_validation_failed'
+                checkpoint(done=True)
             except BudgetExceeded as error:
                 pending=True;record.update(reason=str(error),error_code='continuation_pending',continuation_pending=True)
                 if record['parts'] and any(p['status']!='not_found' for p in record['parts']):record['status']='partial'
+                checkpoint()
             except Exception as error:
                 record.update(reason=str(error),error_code='validation_error')
+                checkpoint(done=True)
     finally:
         args.validation_deadline=previous_deadline
         args.request_timeout_seconds=previous_timeout
-    if progress:progress('validation',sum(r['status'] in ('supported','not_applicable','screened') or r['scan_complete'] for r in outcomes),len(requirements))
+    report()
     valid=[r for r in outcomes if r['status']!='not_applicable']
     ready=bool(valid) and all(r['status']=='supported' for r in valid)
     return {'requirements':outcomes,'ready_for_draft':ready,'continuation_pending':pending,'model_calls':calls,
         'elapsed_seconds':time.monotonic()-start,'max_calls':maximum,'time_budget_seconds':seconds,
-        'checkpoint_entries':len(cache),'duplicate_source_ids':duplicates,
+        'checkpoint_entries':len(cache),'completed_work':work_done(),'verification_progress':args.validation_progress,'duplicate_source_ids':duplicates,
         'judgment_limit':'Two model judgments with exact source quotes; not independent fact validation.'}
 
 def audit_snapshot(path,args):

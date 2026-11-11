@@ -170,7 +170,7 @@ def publish(db,identifier,token,payload,evidence):
 
 
 def process_job(identifier,token,session_factory,*,builder=None):
-    from app.services.company_information.builder import run_chain,load_corpus,load_notice_corpus,model_request
+    from app.services.company_information.builder import run_chain,load_corpus,load_notice_corpus,model_request,save
     from app.services.company_information.retrieval import hierarchical_compare
     from app.services.summary_embedding import embed_summary
     from app.services.notice_store import storage_root
@@ -181,9 +181,10 @@ def process_job(identifier,token,session_factory,*,builder=None):
             'retrieval':(35,65,'회사자료 검색·선별'), 'validation':(65,90,'근거·부족 정보 확인'), 'storage':(90,99,'임베딩 확인·저장')}
         start,end,label=stages[stage]
         percent=start+int((end-start)*min(1,max(0,completed/max(1,total))))
-        current_percent=max(current_percent,percent)
+        current_percent=percent if stage=='validation' else max(current_percent,percent)
         with session_factory() as progress_db:
-            if not heartbeat(progress_db,identifier,token,stage,{'percent':current_percent,'label':label,'completed':completed,'total':total}):
+            detail=getattr(args,'validation_progress',{}) if stage=='validation' else {}
+            if not heartbeat(progress_db,identifier,token,stage,{'percent':current_percent,'label':label,'completed':completed,'total':total,**detail}):
                 raise RuntimeError('회사정보 작업이 취소되거나 대체되었습니다.')
             progress_db.commit()
     with session_factory() as db:
@@ -204,14 +205,21 @@ def process_job(identifier,token,session_factory,*,builder=None):
             validation_seconds=float(os.getenv('COMPANY_INFORMATION_VALIDATION_SECONDS','180')),
             request_timeout_seconds=float(os.getenv('COMPANY_INFORMATION_REQUEST_TIMEOUT','45')),
             output=storage_root()/'company-information'/str(owner)/str(prep_id)/str(identifier),validation_manifest=None)
-        # Materialize only primitive records; release DB sessions before any inference.
-        reports=[]
-        report_progress('loading',0,len(ids))
-        for index,did in enumerate(ids,1):
-            reports.append(hierarchical_compare(db.connection(),did,args))
-            report_progress('loading',index,len(ids))
-        for report in reports:report['owner_id']=str(owner)
-        corpus=load_corpus(db.connection(),ids);notices=load_notice_corpus(db.connection(),reports)
+        # Reuse this job's immutable, owner/version-scoped inputs on continuation.
+        inputs_path=args.output/'retrieval-inputs.json'
+        inputs=json.loads(inputs_path.read_text(encoding='utf-8')) if inputs_path.exists() else None
+        if inputs and inputs.get('snapshot_hash')==fingerprint:
+            reports,corpus,notices=inputs['reports'],inputs['corpus'],inputs['notices']
+        else:
+            reports=[]
+            report_progress('loading',0,len(ids))
+            for index,did in enumerate(ids,1):
+                reports.append(hierarchical_compare(db.connection(),did,args))
+                report_progress('loading',index,len(ids))
+            for report in reports:report['owner_id']=str(owner)
+            corpus=load_corpus(db.connection(),ids);notices=load_notice_corpus(db.connection(),reports)
+            save(inputs_path,{'snapshot_hash':fingerprint,'reports':reports,'corpus':corpus,'notices':notices})
+
     def check(stage):
         with session_factory() as db:
             if not heartbeat(db,identifier,token,stage):raise RuntimeError('회사정보 작업이 취소되거나 대체되었습니다.')

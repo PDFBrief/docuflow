@@ -254,7 +254,7 @@ def send_reply(announcement_id, payload, user, db):
                     ModelMessage(
                         role=item.role,
                         content=(
-                            item.content[:1200]
+                            item.content
                             if item.id == message.id
                             else item.content[:200]
                         ),
@@ -264,7 +264,7 @@ def send_reply(announcement_id, payload, user, db):
             try:
                 answer = get_agent_llm().chat(
                     model_messages,
-                    context="첨부파일과 개인 자료는 제공되지 않았습니다.\n" + context,
+                    context="파일 내용은 메시지에 직접 포함되지 않습니다. 첨부 문서 ID가 있으면 권한이 적용된 도구로 조회하세요. 처리 중인 파일은 아직 사용할 수 없을 수 있습니다.\n" + context,
                     tools=get_agent_tools(
                         context=AgentContext(
                             user_id=user.id,

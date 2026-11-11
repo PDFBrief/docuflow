@@ -1,3 +1,4 @@
+import { DOCUMENT_UPLOAD_ACCEPT } from '../../services/uploadFiles';
 import { useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import type { Doc, Notice } from "../../types/workspace";
@@ -209,7 +210,7 @@ export function PersonalFileTree({
         type="file"
         multiple
         hidden
-        accept=".zip,.pdf,.png,.jpg,.jpeg,.hwp,.hwpx,.docx,.xls,.xlsx,.pptx"
+        accept={DOCUMENT_UPLOAD_ACCEPT}
         onChange={(event) => {
           const notice = uploadNotice.current;
           if (notice && event.target.files?.length) {

@@ -1461,3 +1461,8 @@ a.notice-file-chip:hover {
 .company-information-progress progress::-webkit-progress-value { background: #147d65; border-radius: 1rem; transition: width .3s ease; }
 .company-information-progress progress::-moz-progress-bar { background: #147d65; border-radius: 1rem; }
 @media (prefers-reduced-motion: reduce) { .company-information-progress progress::-webkit-progress-value { transition: none; } }
+
+.chat-attachments { list-style: none; padding: 0; margin: 0 0 10px; display: flex; flex-wrap: wrap; gap: 6px; }
+.chat-attachments li { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; padding: 4px 8px; border-radius: 6px; background: #edf5f0; font-size: 11px; }
+.chat-attachments a { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-attachments button { flex: none; padding: 2px 5px; }

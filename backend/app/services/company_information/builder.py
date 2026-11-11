@@ -471,6 +471,12 @@ def run_chain(reports, corpus, args, *, generate=None, embed=None, notice_corpus
         notice_corpus = list({str(r['notice_paragraph_id']): {'id': str(r['notice_paragraph_id']),
             'version_id': str(r['notice_version_id']), 'document': r['notice_name'], 'page': r['notice_page'], 'text': r['notice_content']}
             for d in reports for r in d['paragraph_matches']}.values())
+    from app.services.company_information.validation import generation_model_key
+    retrieval_signature=hashlib.sha256(json.dumps(['retrieval-stage-v1',reports,corpus,notice_corpus,
+        args.top_k,args.chain_max_sections,args.generation_context,generation_model_key()],sort_keys=True,ensure_ascii=False,default=str).encode()).hexdigest()
+    retrieval_cache_path=args.output/'retrieval-stage.json'
+    retrieval_cache=json.loads(retrieval_cache_path.read_text(encoding='utf-8')) if retrieval_cache_path.exists() else None
+    reuse_retrieval=bool(retrieval_cache and retrieval_cache.get('signature')==retrieval_signature)
     save(args.output/'notice_corpus.json', notice_corpus)
     save(args.output/'paragraph_corpus.json', corpus)
     save(args.output/'retrieval.json', {'documents': reports, 'top_k_per_stage': args.top_k,
@@ -505,7 +511,12 @@ def run_chain(reports, corpus, args, *, generate=None, embed=None, notice_corpus
     save(args.output/'critic_history.json', [])
     checkpoint('running')
     try:
-        for owner, sources in seeds.items():
+        if reuse_retrieval:
+            outlines=retrieval_cache['outlines'];expanded=retrieval_cache['expanded'];sections=retrieval_cache['sections']
+            reviews=retrieval_cache['reviews'];queries=retrieval_cache['queries']
+            screening_cost={owner:(0,0.) for owner in seeds}
+            checkpoint('retrieval_restored')
+        for owner, sources in ([] if reuse_retrieval else seeds.items()):
             owned_versions = {str(r['notice_version_id']) for d in reports for r in d['paragraph_matches']
                               if str(r['owner_id']) == owner}
             owned_documents = {str(r['document_id']) for r in corpus if str(r['owner_id']) == owner}
@@ -518,7 +529,11 @@ def run_chain(reports, corpus, args, *, generate=None, embed=None, notice_corpus
             screened=validate_requirements(requirements,scoped_notices,[],owner,args,generate,screen_only=True,
                 progress=(lambda _,done,total:progress('requirements',done,total)) if progress else None)
             screening_cost[owner]=(screened['model_calls'],screened['elapsed_seconds'])
-            if screened['continuation_pending']:raise ValidationPending('남은 요구사항 질문을 자동 확인 중입니다.')
+            if screened['continuation_pending']:
+                error=ValidationPending('남은 요구사항 질문을 자동 확인 중입니다.')
+                error.completed_work=screened.get('completed_work',0)
+                error.progress_phase='screening'
+                raise error
             failures=[r for r in screened['requirements'] if r['status'] not in ('screened','not_applicable')]
             if failures:raise ValueError('요구사항 질문 검증 실패: '+str(failures[0].get('reason','unknown')))
             reviews.extend({'reason':'non_company_requirement','item':r['requirement']} for r in screened['requirements'] if r['status']=='not_applicable')
@@ -561,6 +576,9 @@ def run_chain(reports, corpus, args, *, generate=None, embed=None, notice_corpus
                     continue
                 # The original paragraph is A's content. No draft/critic/rewrite calls.
                 checkpoint('running')
+        if not reuse_retrieval:
+            save(retrieval_cache_path,{'signature':retrieval_signature,'outlines':outlines,'expanded':expanded,
+                'sections':sections,'reviews':reviews,'queries':queries})
         from app.services.company_information.validation import validate_requirements, requirement_key
         for owner in seeds:
             owned_sections = [s for s in sections if s['owner_id'] == owner]
@@ -594,6 +612,9 @@ def run_chain(reports, corpus, args, *, generate=None, embed=None, notice_corpus
             checkpoint('validation_continuation_pending')
             error=ValidationPending('검증 결과를 저장했습니다. 남은 항목을 자동으로 이어서 처리합니다.')
             error.checkpoint_entries=sum(r.get('checkpoint_entries',0) for r in coverage_reports)
+            error.completed_work=sum(r.get('completed_work',0) for r in coverage_reports)
+            error.progress_phase='coverage'
+            error.verification_progress=[r.get('verification_progress',{}) for r in coverage_reports]
             raise error
         checkpoint('validating_information_coverage')
         if progress:progress('storage', 0, 1)
