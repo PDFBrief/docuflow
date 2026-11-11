@@ -1462,7 +1462,24 @@ a.notice-file-chip:hover {
 .company-information-progress progress::-moz-progress-bar { background: #147d65; border-radius: 1rem; }
 @media (prefers-reduced-motion: reduce) { .company-information-progress progress::-webkit-progress-value { transition: none; } }
 
-.chat-attachments { list-style: none; padding: 0; margin: 0 0 10px; display: flex; flex-wrap: wrap; gap: 6px; }
-.chat-attachments li { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; padding: 4px 8px; border-radius: 6px; background: #edf5f0; font-size: 11px; }
-.chat-attachments a { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chat-attachments button { flex: none; padding: 2px 5px; }
+.agent-chat-compose .chat-attachments { list-style: none; padding: 0 0 10px; margin: 0 0 10px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; max-height: 190px; overflow-y: auto; border-bottom: 1px solid #edf1ee; }
+.chat-attachment-card { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 10px; border: 1px solid #dfe9e3; border-radius: 10px; background: #f7faf8; }
+.chat-attachment-icon { display: grid; place-items: center; flex: none; width: 36px; height: 40px; color: #458067; background: #e7f1eb; border-radius: 8px; }
+.chat-attachment-details { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 4px; }
+.chat-attachment-details a, .chat-attachment-details strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #294b3c; font-size: 11px; font-weight: 600; text-decoration: none; }
+.chat-attachment-details a:hover { text-decoration: underline; }
+.chat-attachment-details > span { display: flex; align-items: center; gap: 5px; font-size: 10px; color: #74867c; }
+.chat-attachment-details small { color: #a24737; font-size: 10px; overflow-wrap: anywhere; }
+.chat-attachment-card.processing .chat-attachment-details > span::before, .chat-attachment-card.uploading .chat-attachment-details > span::before { content: ''; width: 8px; height: 8px; border: 1.5px solid #c8dbce; border-top-color: #458067; border-radius: 50%; animation: chat-attachment-spin 1s linear infinite; }
+.chat-attachment-card.failed { border-color: #efcfca; background: #fff8f6; }
+.chat-attachment-card.failed .chat-attachment-details > span { color: #a24737; }
+.chat-attachment-check { display: grid; place-items: center; color: #25845c; }
+.chat-attachment-remove { display: grid; place-items: center; width: 24px; height: 24px; flex: none; padding: 0; border: 0; border-radius: 6px; color: #82968a; background: transparent; cursor: pointer; }
+.chat-attachment-remove:hover { color: #a24737; background: #f4e8e5; }
+.chat-attach-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; flex: none; min-height: 32px; padding: 6px 10px; border: 1px solid #dce7df; border-radius: 8px; background: #f6faf7; color: #47755d; font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; transition: background .15s, border-color .15s; }
+.chat-attach-button:hover:not(:disabled) { background: #eaf3ed; border-color: #a9c8b6; }
+.chat-attach-button:disabled { opacity: .55; cursor: default; }
+.chat-attach-button:focus-visible, .chat-attachment-remove:focus-visible { outline: 2px solid #79a68e; outline-offset: 2px; }
+@keyframes chat-attachment-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .chat-attachment-card.processing .chat-attachment-details > span::before, .chat-attachment-card.uploading .chat-attachment-details > span::before { animation: none; } }
+@media (max-width: 420px) { .chat-compose-toolbar > span { display: none; } }
