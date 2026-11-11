@@ -33,6 +33,7 @@ class ToolSource(BaseModel):
     block_id: UUID | None = None
     page_number: int | None = Field(default=None, ge=1)
     excerpt: str = ""
+    source_type: Literal["applicant", "company", "announcement", "template"] | None = None
 
 
 ErrorCode = Literal[

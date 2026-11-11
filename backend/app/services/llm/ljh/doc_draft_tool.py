@@ -1,163 +1,135 @@
-"""Scaffold for a source-grounded, per-announcement document draft tool.
+"""근거 기반 문서 초안 툴의 공개 진입점입니다."""
 
-Planned graph:
-  authorize_and_inventory
-    -> choose_form | ask_for_form | wait_for_form | fail
-  choose_form -> company_summary
-    -> announcement_sources | extract_form_fields
-  announcement_sources -> extract_form_fields -> retrieve_applicant_evidence
-    -> generate_grounded_sections -> persist_complete | persist_partial
-
-The graph nodes and persistence are intentionally not implemented yet. Keep this
-tool out of the live registry until the source adapters and save transaction exist.
-"""
-
-from typing import Literal, TypedDict
 from uuid import UUID
 
-from pydantic import Field
-
-from app.services.llm.contracts import (
-    AgentContext,
-    ToolInput,
-    ToolResult,
-    ToolSource,
-)
+from app.services.llm.contracts import AgentContext, ToolResult, ToolSource
 from app.services.llm.tools import AgentTool
-
-FormSourceType = Literal["user_upload", "announcement"]
-Readiness = Literal["ready", "pending", "failed", "unknown"]
-
-
-class CreateDraftInput(ToolInput):
-    """Optional user instruction and a form choice from a prior clarification.
-
-    The handler must resolve the ID again inside the authenticated preparation;
-    model-provided IDs are never authorization evidence.
-    """
-
-    instruction: str = Field(default="", max_length=2000)
-    form_document_id: UUID | None = None
-
-
-class FormCandidate(TypedDict):
-    document_id: UUID
-    version_id: UUID
-    source_type: FormSourceType
-    name: str
-    extraction: Readiness
-    embedding: Readiness
-
-
-class DraftSectionState(TypedDict, total=False):
-    field_key: str
-    field_label: str
-    position: int
-    writing_rules: dict
-    content: str
-    sources: list[ToolSource]
-    missing_information: list[str]
-    status: Literal["generated", "needs_input"]
-
-
-class DraftWorkflowState(TypedDict, total=False):
-    # Server-owned scope. Never copy these values from CreateDraftInput.
-    context: AgentContext
-    preparation_id: UUID
-    instruction: str
-
-    # Form inventory / selection and pipeline readiness.
-    form_candidates: list[FormCandidate]
-    selected_form: FormCandidate
-    form_document_id: UUID | None
-
-    # Optional source adapters; company summary storage is not decided yet.
-    company_summary_status: Literal["found", "missing", "unavailable", "unconfigured"]
-    company_summary: dict
-    include_announcement_sources: bool
-    announcement_context: list[dict]
-
-    # Grounded generation and persistence output.
-    applicant_evidence: list[ToolSource]
-    sections: list[DraftSectionState]
-    missing_information: list[str]
-    draft_id: UUID
-    revision: int
-    result: ToolResult
-
-
-def route_after_form_inventory(
-    state: DraftWorkflowState,
-) -> Literal[
-    "ask_for_form", "ask_for_form_selection", "wait_for_form", "load_company_summary"
-]:
-    """Select one in-scope, processed form or stop for a user decision."""
-    candidates = state.get("form_candidates", [])
-    if not candidates:
-        return "ask_for_form"
-
-    selected_id = state.get("form_document_id")
-    if selected_id is None:
-        if len(candidates) != 1:
-            return "ask_for_form_selection"
-        selected = candidates[0]
-    else:
-        selected = next(
-            (
-                candidate
-                for candidate in candidates
-                if candidate["document_id"] == selected_id
-            ),
-            None,
-        )
-        if selected is None:
-            return "ask_for_form_selection"
-
-    if selected["extraction"] == "failed" or selected["embedding"] == "failed":
-        return "ask_for_form"
-    if selected["extraction"] != "ready" or selected["embedding"] != "ready":
-        return "wait_for_form"
-    return "load_company_summary"
-
-
-def route_after_company_summary(
-    state: DraftWorkflowState,
-) -> Literal["load_announcement_sources", "extract_form_fields"]:
-    """Continue with optional announcement evidence, or skip that source."""
-    if state.get("include_announcement_sources", False):
-        return "load_announcement_sources"
-    return "extract_form_fields"
-
-
-def route_after_generation(
-    state: DraftWorkflowState,
-) -> Literal["persist_complete", "persist_partial"]:
-    """Keep a partial draft visible while marking every unsupported field."""
-    if state.get("missing_information"):
-        return "persist_partial"
-    return "persist_complete"
+from .doc_draft_models import CreateDraftInput, DraftWorkflowState
+from .doc_draft_persistence import create_draft_file_node, persist_draft_node
+from .doc_draft_rendering import render_draft_file
+from .doc_draft_workflow import (
+    authorize_and_inventory_node,
+    extract_form_fields_node,
+    form_input_guidance,
+    get_agent_llm,
+    generate_grounded_sections_node,
+    load_selected_form_node,
+    retrieve_evidence_node,
+    route_after_company_information,
+    route_after_company_summary,
+    route_after_form_fields,
+    route_after_form_inventory,
+    route_after_form_load,
+    route_after_generation,
+)
 
 
 def create_draft_handler(
     context: AgentContext,
     input_data: CreateDraftInput,
 ) -> ToolResult:
-    """Placeholder until DB inventory, retrieval, generation, and saving are wired."""
-    del context, input_data
-    return ToolResult.failure(
-        "unavailable",
-        "문서 초안 작성 흐름은 아직 준비 중입니다.",
+    """문서 목록 확인, 항목 추출, 근거 검색, 초안 생성을 차례로 실행합니다."""
+    from langgraph.graph import END, START, StateGraph
+
+    graph = StateGraph(DraftWorkflowState)
+    graph.add_node("inventory", authorize_and_inventory_node)
+    graph.add_node("load_form", load_selected_form_node)
+    graph.add_node("extract_fields", extract_form_fields_node)
+    graph.add_node("retrieve_evidence", retrieve_evidence_node)
+    graph.add_node("generate", generate_grounded_sections_node)
+    graph.add_edge(START, "inventory")
+    graph.add_conditional_edges(
+        "inventory",
+        route_after_form_inventory,
+        {
+            "ask_for_form": END,
+            "ask_for_form_selection": END,
+            "wait_for_form": END,
+            "load_selected_form": "load_form",
+        },
+    )
+    graph.add_conditional_edges(
+        "load_form",
+        route_after_form_load,
+        {
+            "ask_for_form_selection": END,
+            "wait_for_form": END,
+            "ask_for_form": END,
+            "extract_form_fields": "extract_fields",
+        },
+    )
+    graph.add_conditional_edges(
+        "extract_fields",
+        route_after_form_fields,
+        {"ask_for_form": END, "load_company_summary": "retrieve_evidence"},
+    )
+    graph.add_edge("retrieve_evidence", "generate")
+    graph.add_edge("generate", END)
+    result = graph.compile().invoke(
+        {
+            "context": context,
+            "instruction": input_data.instruction,
+            "form_document_id": input_data.form_document_id,
+            "include_announcement_sources": input_data.include_announcement_sources,
+        }
+    )
+    if result.get("sections"):
+        saved = persist_draft_node(context, result)
+        file_info = create_draft_file_node(
+            context, UUID(saved["draft_id"]), saved["sections"]
+        )
+        missing = saved["missing_information"]
+        if file_info["output_document_id"] is None:
+            missing = list(
+                dict.fromkeys(
+                    [
+                        *missing,
+                        "신청서에서 채울 빈칸의 위치를 확인하지 못해 파일을 생성하지 않았습니다. 빈칸이 있는 표나 입력란을 확인할 수 있는 신청서 파일을 제공해 주세요.",
+                    ]
+                )
+            )
+        persisted_sources = [
+            ToolSource.model_validate(source)
+            for section in saved["sections"]
+            for source in section["sources"]
+        ]
+        source_map = {
+            (s.document_id, s.version_id, s.block_id): s for s in persisted_sources
+        }
+        return ToolResult(
+            status="needs_input" if missing else "success",
+            data={
+                "draft_id": saved["draft_id"],
+                "revision": saved["revision"],
+                "preparation_id": saved["preparation_id"],
+                "form_document_id": saved["form_document_id"],
+                **file_info,
+                "sections": saved["sections"],
+            },
+            sources=list(source_map.values()),
+            missing_information=missing,
+        )
+    candidates = result.get("form_candidates", [])
+    missing = [form_input_guidance(result, input_data.form_document_id)]
+    candidates_json = [
+        {k: str(v) if isinstance(v, UUID) else v for k, v in item.items()}
+        for item in candidates
+    ]
+    return ToolResult(
+        status="needs_input",
+        data={"form_candidates": candidates_json},
+        missing_information=missing,
     )
 
 
 def build_create_draft_tool(context: AgentContext) -> AgentTool:
-    """Build the scoped tool instance; do not register it until implementation."""
+    """현재 사용자와 공고 범위에 맞는 문서 초안 툴을 만듭니다."""
     return AgentTool(
         name="create_document_draft",
         description=(
-            "Prepare a draft from an application form and verified information "
-            "in the current user's documents. Unsupported fields must be returned "
-            "as missing information, never invented."
+            "Create and save a draft in the selected application's original file format, using relevant "
+            "applicant documents, a ready company summary, and optionally announcement "
+            "attachments. Return the saved draft and download URL; never invent unsupported facts."
         ),
         input_model=CreateDraftInput,
         handler=create_draft_handler,

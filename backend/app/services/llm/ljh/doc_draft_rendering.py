@@ -1,0 +1,334 @@
+"""확인된 입력 위치를 채우며 신청서 형식을 보존하는 렌더러입니다."""
+
+import re
+from pathlib import Path
+
+from app.services.llm.contracts import ToolFailure
+from .doc_draft_models import _is_blank_slot
+
+def _draft_section_lines(sections: list[dict]) -> tuple[list[str], str]:
+    """파일 형식별 저장 기능이 함께 쓰는 초안 설명 문자열을 만듭니다."""
+    lines: list[str] = []
+    plain: list[str] = []
+    for section in sections:
+        label = section["field_label"]
+        content = section.get("content", "").strip() or "[작성할 정보가 확인되지 않았습니다.]"
+        lines.extend([label, content])
+        plain.extend([label, content])
+        missing = section.get("missing_information", [])
+        if missing:
+            lines.append("확인 및 보완 필요")
+            plain.append("확인 및 보완 필요")
+            for item in missing:
+                lines.append(f"• {item}")
+                plain.append(f"- {item}")
+        sources = section.get("sources", [])
+        if sources:
+            citations = []
+            for source in sources:
+                page = source.get("page_number")
+                location = f", p. {page}" if page else ""
+                citations.append(
+                    f"{source.get('source_type') or '자료'}: "
+                    f"{source.get('document_id')}{location}"
+                )
+            citation_line = "근거: " + "; ".join(citations)
+            lines.append(citation_line)
+            plain.append(citation_line)
+        lines.append("")
+        plain.append("")
+    return lines, "\n".join(plain).strip()
+
+
+def _replace_paragraph_text(paragraph, value: str, marker: str | None = None) -> bool:
+    """확인된 빈칸 표식을 바꾸거나 내용이 없는 문단을 채웁니다."""
+    runs = paragraph.runs
+    current = "".join(run.text for run in runs)
+    if marker:
+        if marker not in current:
+            return False
+        replacement = current.replace(marker, value, 1)
+        if runs:
+            runs[0].text = replacement
+            for run in runs[1:]:
+                run.text = ""
+        else:
+            paragraph.add_run(replacement)
+        return True
+    if current.strip():
+        return False
+    if runs:
+        runs[0].text = value
+    else:
+        paragraph.add_run(value)
+    return True
+
+
+def _render_docx_filled(template_path: Path, sections: list[dict]) -> tuple[bytes, str, int]:
+    from io import BytesIO
+    from docx import Document as DocxDocument
+
+    document = DocxDocument(str(template_path))
+    applied = 0
+    for section in sections:
+        target = section.get("fill_target")
+        content = section.get("content", "").strip()
+        if not target or not content or section.get("value_status") == "filled":
+            continue
+        locator = target.get("source_locator") or {}
+        if target.get("kind") == "table_cell":
+            try:
+                cell = document.tables[int(locator["table_index"])].cell(
+                    int(target["row"]), int(target["column"])
+                )
+            except (KeyError, IndexError, TypeError, ValueError):
+                continue
+            if not _is_blank_slot(cell.text):
+                continue
+            paragraph = cell.paragraphs[0] if cell.paragraphs else cell.add_paragraph()
+            marker = paragraph.text if paragraph.text and _is_blank_slot(paragraph.text) else None
+            applied += _replace_paragraph_text(paragraph, content, marker=marker)
+        elif target.get("kind") == "paragraph_marker":
+            index = locator.get("paragraph_index")
+            marker = target.get("marker")
+            if index is None or not marker or not _is_blank_slot(marker):
+                continue
+            try:
+                paragraph = document.paragraphs[int(index)]
+            except (IndexError, TypeError, ValueError):
+                continue
+            applied += _replace_paragraph_text(paragraph, content, marker=marker)
+    output = BytesIO()
+    document.save(output)
+    _, text = _draft_section_lines(sections)
+    return output.getvalue(), text, applied
+
+
+def _render_xlsx_filled(template_path: Path, sections: list[dict]) -> tuple[bytes, str, int]:
+    from io import BytesIO
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(template_path)
+    applied = 0
+    for section in sections:
+        target = section.get("fill_target")
+        content = section.get("content", "").strip()
+        if not target or not content or section.get("value_status") == "filled":
+            continue
+        locator = target.get("source_locator") or {}
+        if target.get("kind") == "table_cell":
+            path = locator.get("paragraph_path", "")
+            match = re.fullmatch(r"xlsx/sheet/(.+)", path)
+            if not match or match.group(1) not in workbook.sheetnames:
+                continue
+            try:
+                cell = workbook[match.group(1)].cell(
+                    row=int(target["row"]) + 1,
+                    column=int(target["column"]) + 1,
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not _is_blank_slot(cell.value):
+                continue
+            cell.value = content
+            applied += 1
+        elif target.get("kind") == "paragraph_marker":
+            # 추출 단계에서 스프레드시트 블록은 표로 표현됩니다.
+            continue
+    output = BytesIO()
+    workbook.save(output)
+    workbook.close()
+    _, text = _draft_section_lines(sections)
+    return output.getvalue(), text, applied
+
+
+def _render_xls_filled(template_path: Path, sections: list[dict]) -> tuple[bytes, str, int]:
+    """기존 통합 문서와 셀 서식을 복사한 뒤 XLS의 빈 셀을 채웁니다."""
+    import xlrd
+    from xlutils.copy import copy as copy_workbook
+    from io import BytesIO
+
+    source = xlrd.open_workbook(
+        str(template_path), formatting_info=True, on_demand=True
+    )
+    source_sheets = source.sheets()
+    workbook = copy_workbook(source)
+    applied = 0
+    for section in sections:
+        target = section.get("fill_target")
+        content = section.get("content", "").strip()
+        if not target or not content or section.get("value_status") == "filled":
+            continue
+        locator = target.get("source_locator") or {}
+        match = re.fullmatch(r"xls/sheet/(.+)", locator.get("paragraph_path", ""))
+        if target.get("kind") != "table_cell" or not match:
+            continue
+        sheet_index = next(
+            (i for i, source_sheet in enumerate(source_sheets) if source_sheet.name == match.group(1)),
+            None,
+        )
+        if sheet_index is None:
+            continue
+        row, column = int(target["row"]), int(target["column"])
+        original_sheet = source_sheets[sheet_index]
+        current = (
+            original_sheet.cell_value(row, column)
+            if row < original_sheet.nrows and column < original_sheet.ncols
+            else ""
+        )
+        if not _is_blank_slot(current):
+            continue
+        # xlutils가 원본 XF 서식 목록을 복사합니다. xlwt.write()는 새 값에
+        # 기본 서식을 적용하므로 값을 쓴 뒤 해당 셀의 원래 XF 번호를 복원합니다.
+        try:
+            style_index = original_sheet.cell_xf_index(row, column)
+        except IndexError:
+            style_index = 15  # Excel 기본 셀 서식 번호입니다.
+        output_sheet = workbook.get_sheet(sheet_index)
+        output_sheet.write(row, column, content)
+        output_cell = output_sheet._Worksheet__rows[row]._Row__cells[column]
+        output_cell.xf_idx = style_index
+        applied += 1
+    source.release_resources()
+    output = BytesIO()
+    workbook.save(output)
+    _, text = _draft_section_lines(sections)
+    return output.getvalue(), text, applied
+
+
+def _render_hwpx_filled(template_path: Path, sections: list[dict], suffix: str) -> tuple[bytes, str, int]:
+    from tempfile import TemporaryDirectory
+    from hwpx import HwpxDocument
+    from hwpx.table_patch import fill_cells
+
+    with TemporaryDirectory(prefix="draft-fill-") as directory:
+        source_path = template_path
+        if suffix == ".hwp":
+            source_path = Path(directory) / "source.hwpx"
+            HwpxDocument.open(template_path).save_to_path(source_path, fallback="error")
+        cells = []
+        for section in sections:
+            target = section.get("fill_target")
+            content = section.get("content", "").strip()
+            if (
+                not target
+                or target.get("kind") != "table_cell"
+                or not content
+                or section.get("value_status") == "filled"
+            ):
+                continue
+            locator = target.get("source_locator") or {}
+            section_index = locator.get("section_index")
+            table_index = locator.get("table_index_in_section")
+            if section_index is None or table_index is None:
+                continue
+            cells.append({
+                "section_path": f"Contents/section{int(section_index)}.xml",
+                "table_index": int(table_index),
+                "row": int(target["row"]),
+                "col": int(target["column"]),
+                "text": content,
+            })
+        if not cells:
+            return template_path.read_bytes(), _draft_section_lines(sections)[1], 0
+        result = fill_cells(source_path, cells)
+        applied = len(result.applied)
+        output_hwpx = Path(directory) / "filled.hwpx"
+        HwpxDocument.open(result.data).save_to_path(output_hwpx, fallback="error")
+        if suffix == ".hwp":
+            output_hwp = Path(directory) / "filled.hwp"
+            HwpxDocument.open(output_hwpx).save_to_path(output_hwp, fallback="error")
+            content_bytes = output_hwp.read_bytes()
+        else:
+            content_bytes = output_hwpx.read_bytes()
+        return content_bytes, _draft_section_lines(sections)[1], applied
+
+
+def _render_pptx_filled(template_path: Path, sections: list[dict]) -> tuple[bytes, str, int]:
+    from io import BytesIO
+    from pptx import Presentation
+
+    presentation = Presentation(str(template_path))
+    applied = 0
+    for section in sections:
+        target = section.get("fill_target")
+        content = section.get("content", "").strip()
+        if not target or not content or section.get("value_status") == "filled":
+            continue
+        locator = target.get("source_locator") or {}
+        match = re.fullmatch(r"pptx/slide/(\d+)/shape/(\d+)", locator.get("paragraph_path", ""))
+        if not match:
+            continue
+        slide_index, shape_index = int(match.group(1)) - 1, int(match.group(2)) - 1
+        try:
+            shape = presentation.slides[slide_index].shapes[shape_index]
+        except IndexError:
+            continue
+        if target.get("kind") == "table_cell" and shape.has_table:
+            row, column = int(target["row"]), int(target["column"])
+            if row < len(shape.table.rows) and column < len(shape.table.columns):
+                cell = shape.table.cell(row, column)
+                if _is_blank_slot(cell.text):
+                    cell.text = content
+                    applied += 1
+        elif target.get("kind") == "paragraph_marker" and shape.has_text_frame:
+            marker = target.get("marker")
+            if marker and marker in shape.text and _is_blank_slot(marker):
+                shape.text = shape.text.replace(marker, content, 1)
+                applied += 1
+    output = BytesIO()
+    presentation.save(output)
+    return output.getvalue(), _draft_section_lines(sections)[1], applied
+
+
+def _render_pdf_filled(template_path: Path, sections: list[dict]) -> tuple[bytes, str, int]:
+    from io import BytesIO
+    from pypdf import PdfReader, PdfWriter
+
+    reader = PdfReader(str(template_path))
+    fields = reader.get_fields() or {}
+    values = {
+        section["fill_target"]["name"]: section.get("content", "").strip()
+        for section in sections
+        if (section.get("fill_target") or {}).get("kind") == "pdf_acro_field"
+        and section.get("content", "").strip()
+        and section.get("value_status") != "filled"
+    }
+    values = {name: value for name, value in values.items() if name in fields}
+    writer = PdfWriter()
+    writer.clone_document_from_reader(reader)
+    if values:
+        for page in writer.pages:
+            writer.update_page_form_field_values(page, values, auto_regenerate=False)
+    output = BytesIO()
+    writer.write(output)
+    return output.getvalue(), _draft_section_lines(sections)[1], len(values)
+
+
+def render_draft_file(template_path: Path, title: str, sections: list[dict]):
+    """원본 양식에서 확인된 빈칸만 채웁니다. 뒤에 새 페이지를 덧붙이지 않습니다."""
+    suffix = template_path.suffix.lower()
+    renderers = {
+        ".docx": _render_docx_filled,
+        ".xlsx": _render_xlsx_filled,
+        ".xls": _render_xls_filled,
+        ".pptx": _render_pptx_filled,
+        ".pdf": _render_pdf_filled,
+    }
+    if suffix in renderers:
+        content, full_text, applied = renderers[suffix](template_path, sections)
+    elif suffix in {".hwp", ".hwpx"}:
+        content, full_text, applied = _render_hwpx_filled(template_path, sections, suffix)
+    else:
+        raise ToolFailure("invalid_arguments", f"지원하지 않는 신청서 형식입니다: {suffix or '확장자 없음'}")
+    mime_type = {
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".xls": "application/vnd.ms-excel",
+        ".hwp": "application/x-hwp",
+        ".hwpx": "application/vnd.hancom.hwpx",
+        ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".pdf": "application/pdf",
+    }[suffix]
+    return content, full_text, suffix, mime_type, applied
+

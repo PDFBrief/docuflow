@@ -550,7 +550,7 @@ CREATE TABLE draft_section_sources (
 	CONSTRAINT fk_draft_sources_block_version FOREIGN KEY(block_id, version_id) REFERENCES document_blocks (id, version_id) ON DELETE RESTRICT, 
 	CONSTRAINT fk_draft_sources_chunk_version FOREIGN KEY(chunk_id, version_id) REFERENCES chunks (id, version_id) ON DELETE RESTRICT, 
 	CONSTRAINT ck_draft_section_sources_has_locator CHECK (block_id IS NOT NULL OR chunk_id IS NOT NULL), 
-	CONSTRAINT ck_draft_section_sources_source_type CHECK (source_type IN ('company','announcement','template')), 
+	CONSTRAINT ck_draft_section_sources_source_type CHECK (source_type IN ('applicant','company','announcement','template')),
 	CONSTRAINT fk_draft_section_sources_section_id_draft_sections FOREIGN KEY(section_id) REFERENCES draft_sections (id) ON DELETE CASCADE, 
 	CONSTRAINT fk_draft_section_sources_version_id_document_versions FOREIGN KEY(version_id) REFERENCES document_versions (id) ON DELETE RESTRICT
 );

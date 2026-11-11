@@ -10,7 +10,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libgl1 libglib2.0-0 libgomp1 \
+    libgl1 libglib2.0-0 libgomp1 fonts-nanum \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements-server.txt ./

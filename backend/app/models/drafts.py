@@ -118,7 +118,8 @@ class DraftSectionSource(Base):
             "block_id IS NOT NULL OR chunk_id IS NOT NULL", name="has_locator"
         ),
         sa.CheckConstraint(
-            "source_type IN ('company','announcement','template')", name="source_type"
+            "source_type IN ('applicant','company','announcement','template')",
+            name="source_type",
         ),
         {
             "comment": "초안 문장과 기업·공고 근거 연결. 다른 버전의 위치를 잘못 연결하지 못하게 제약."
