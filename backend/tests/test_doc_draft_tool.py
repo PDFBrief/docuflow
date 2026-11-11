@@ -14,6 +14,7 @@ if __package__ in (None, ""):
 from app.services.llm.contracts import ToolFailure
 from app.services.llm.ljh.doc_draft_tool import (
     extract_form_fields_node,
+    form_input_guidance,
     route_after_form_fields,
     route_after_form_load,
 )
@@ -124,6 +125,42 @@ class FormFieldExtractionTests(unittest.TestCase):
             }),
             "load_company_summary",
         )
+
+
+class FormInputGuidanceTests(unittest.TestCase):
+    def setUp(self):
+        self.document_id = uuid4()
+        self.candidate = {
+            "document_id": self.document_id,
+            "name": "application.pdf",
+            "extraction": "ready",
+            "embedding": "ready",
+        }
+
+    def test_asks_to_upload_when_no_form_candidates_exist(self):
+        message = form_input_guidance({"form_candidates": []}, None)
+        self.assertIn("업로드", message)
+
+    def test_asks_user_to_choose_a_form(self):
+        message = form_input_guidance({"form_candidates": [self.candidate]}, None)
+        self.assertIn("지정", message)
+        self.assertIn("신청서", message)
+
+    def test_explains_pending_processing(self):
+        candidate = {**self.candidate, "extraction": "pending"}
+        message = form_input_guidance({"form_candidates": [candidate]}, self.document_id)
+        self.assertIn("진행 중", message)
+
+    def test_explains_when_no_fillable_fields_were_found(self):
+        message = form_input_guidance(
+            {"form_candidates": [self.candidate], "form_field_extraction_status": "no_fields"},
+            self.document_id,
+        )
+        self.assertIn("작성할 항목을 찾지 못했습니다", message)
+
+    def test_explains_an_out_of_scope_or_missing_selection(self):
+        message = form_input_guidance({"form_candidates": [self.candidate]}, uuid4())
+        self.assertIn("다시 선택", message)
 
 
 if __name__ == "__main__":

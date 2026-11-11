@@ -931,6 +931,34 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
     return {"sections": sections, "missing_information": list(dict.fromkeys(missing))}
 
 
+def form_input_guidance(
+    result: DraftWorkflowState, requested_form_id: UUID | None
+) -> str:
+    """Explain why draft generation stopped and what the user can do next."""
+    candidates = result.get("form_candidates", [])
+    if not candidates:
+        return "이 공고의 준비 공간에서 신청서 후보를 찾지 못했습니다. 신청서 파일을 업로드한 뒤 다시 요청해 주세요."
+    if requested_form_id is None:
+        return "초안을 만들 신청서 파일을 지정해 주세요. 아래 후보 중 신청서 양식에 해당하는 파일을 선택하면 됩니다."
+
+    selected = next(
+        (item for item in candidates if item["document_id"] == requested_form_id), None
+    )
+    if selected is None:
+        return "선택한 파일을 현재 준비 공간에서 찾을 수 없습니다. 아래 목록에서 파일을 다시 선택해 주세요."
+    if selected["extraction"] == "failed":
+        return f"'{selected['name']}'의 텍스트를 추출하지 못했습니다. 파일 상태를 확인하거나 읽을 수 있는 신청서 파일을 다시 업로드해 주세요."
+    if selected["embedding"] == "failed":
+        return f"'{selected['name']}'의 검색용 임베딩을 준비하지 못했습니다. 처리를 다시 시도하거나 다른 신청서 파일을 선택해 주세요."
+    if result.get("form_load_status") == "pending" or selected["extraction"] == "pending" or selected["embedding"] == "pending":
+        return f"'{selected['name']}'의 문서 추출 또는 검색 준비가 아직 진행 중입니다. 처리가 완료된 뒤 다시 요청해 주세요."
+    if result.get("form_field_extraction_status") == "no_fields":
+        return f"'{selected['name']}'에서 작성할 항목을 찾지 못했습니다. 빈칸이 포함된 신청서 양식인지 확인하고, 맞는 양식이면 다시 업로드해 주세요."
+    if result.get("form_load_status") == "failed":
+        return result.get("form_load_message") or f"'{selected['name']}'을(를) 읽지 못했습니다. 다른 신청서 파일을 선택해 주세요."
+    return result.get("form_load_message") or "신청서 확인을 마치지 못했습니다. 파일이 신청서 양식인지 확인하고 다시 선택해 주세요."
+
+
 def create_draft_handler(
     context: AgentContext,
     input_data: CreateDraftInput,
@@ -1005,14 +1033,7 @@ def create_draft_handler(
             missing_information=missing,
         )
     candidates = result.get("form_candidates", [])
-    if not candidates:
-        missing = ["??? ??? ???? ???."]
-    elif input_data.form_document_id is None:
-        missing = ["??? ??? ??? ??? ??? ???."]
-    elif result.get("form_load_status") == "pending":
-        missing = ["???? ?? ??? ??? ??? ??? ??? ??? ???."]
-    else:
-        missing = [result.get("form_load_message") or "??? ??? ??? ??? ???."]
+    missing = [form_input_guidance(result, input_data.form_document_id)]
     candidates_json = [
         {k: str(v) if isinstance(v, UUID) else v for k, v in item.items()}
         for item in candidates
