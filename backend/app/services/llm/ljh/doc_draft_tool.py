@@ -14,6 +14,7 @@ and citations, and exports the draft in the selected form's file format.
 
 import json
 from pathlib import Path
+import re
 from typing import Annotated, Literal, TypedDict
 from uuid import UUID
 
@@ -86,6 +87,11 @@ class ParsedFormField(BaseModel):
     source_block_indexes: list[Annotated[int, Field(ge=0)]] = Field(
         min_length=1, max_length=12
     )
+    target_block_index: int | None = Field(default=None, ge=0)
+    target_row: int | None = Field(default=None, ge=0)
+    target_column: int | None = Field(default=None, ge=0)
+    target_marker: str | None = Field(default=None, max_length=100)
+    target_acro_field: str | None = Field(default=None, max_length=255)
 
 
 class ParsedForm(BaseModel):
@@ -104,6 +110,7 @@ class FormFieldState(TypedDict):
     required: bool | None
     value_status: Literal["blank", "filled", "unclear"]
     existing_value: str | None
+    fill_target: dict | None
     sources: list[ToolSource]
 
 
@@ -112,6 +119,8 @@ class DraftSectionState(TypedDict, total=False):
     field_label: str
     position: int
     writing_rules: dict
+    fill_target: dict | None
+    value_status: Literal["blank", "filled", "unclear"]
     content: str
     sources: list[ToolSource]
     missing_information: list[str]
@@ -417,18 +426,40 @@ def load_selected_form_node(state: DraftWorkflowState) -> dict:
             "extraction": "ready",
             "embedding": "ready",
         }
-        form_blocks: list[FormBlock] = [
-            {
-                "block_id": block.id,
-                "block_index": block.block_index,
-                "block_type": block.block_type,
-                "page_number": block.page_number,
-                "content": block.content,
-                "table_data": block.table_data,
-                "source_locator": block.source_locator or {},
-            }
-            for block in blocks
-        ]
+        form_blocks: list[FormBlock] = []
+        section_table_counts: dict[int, int] = {}
+        for block in blocks:
+            locator = dict(block.source_locator or {})
+            if block.block_type == "table" and locator.get("section_index") is not None:
+                section_index = int(locator["section_index"])
+                locator["table_index_in_section"] = section_table_counts.get(
+                    section_index, 0
+                )
+                section_table_counts[section_index] = (
+                    locator["table_index_in_section"] + 1
+                )
+            form_blocks.append(
+                {
+                    "block_id": block.id,
+                    "block_index": block.block_index,
+                    "block_type": block.block_type,
+                    "page_number": block.page_number,
+                    "content": block.content,
+                    "table_data": block.table_data,
+                    "source_locator": locator,
+                }
+            )
+        if document.name.lower().endswith(".pdf"):
+            from pypdf import PdfReader
+            from app.services.notice_store import storage_path
+
+            try:
+                pdf_fields = PdfReader(storage_path(version.storage_key)).get_fields() or {}
+            except Exception as exc:
+                raise ToolFailure(
+                    "unavailable", "PDF 신청서의 입력 칸을 읽지 못했습니다. 파일을 확인해 주세요."
+                ) from exc
+            selected_form["fillable_fields"] = sorted(str(name) for name in pdf_fields)
 
     return {
         "selected_form": selected_form,
@@ -493,6 +524,18 @@ def _normalize_text(value: str) -> str:
     return " ".join(value.casefold().split())
 
 
+def _is_blank_slot(value: object) -> bool:
+    """Accept only empty cells or obvious blank-line markers as fill locations."""
+    text = str(value or "").strip()
+    if not text:
+        return True
+    if len(text) < 2:
+        return False
+    return bool(
+        re.fullmatch(r"[\s_＿.．…·\-–—:：/\\()（）\[\]{}【】]+", text)
+    )
+
+
 def extract_form_fields_node(state: DraftWorkflowState) -> dict:
     """Use Qwen's JSON-schema output to extract fields, preserving block citations."""
     selected = state.get("selected_form")
@@ -508,6 +551,7 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
             "block_type": block["block_type"],
             "content": block["content"],
             "table_data": block["table_data"],
+            "source_locator": block["source_locator"],
         }
         for block in blocks
     ]
@@ -519,9 +563,22 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
         "Set required to null unless the form clearly says the field is required. "
         "Use value_status=blank when the field is visibly empty, filled when a value "
         "is present, and unclear when the scan does not show this reliably. "
+        "For each blank field, identify the exact fill target if possible: use "
+        "target_block_index plus zero-based target_row/target_column for a blank "
+        "table cell, or target_block_index plus target_marker for a visible blank "
+        "marker in paragraph text. For interactive PDFs use target_acro_field only "
+        "from the supplied fillable_pdf_fields list. Never guess coordinates or "
+        "replace a nonblank value. If no safe target is present, leave target fields null. "
         "Only return source_block_indexes that appear in the supplied blocks. "
         "Do not invent fields or values.\n\nFORM BLOCKS:\n"
-        + json.dumps(source_blocks, ensure_ascii=False, default=str)
+        + json.dumps(
+            {
+                "fillable_pdf_fields": selected.get("fillable_fields", []),
+                "blocks": source_blocks,
+            },
+            ensure_ascii=False,
+            default=str,
+        )
     )
     # 너무 긴 양식이 모델 context를 넘지 않도록 이 단계는 크기를 제한합니다.
     if len(user_prompt) > max(2000, llm.context * 3):
@@ -627,6 +684,45 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
             )
             for block in valid_blocks
         ]
+        fill_target = None
+        if field.value_status != "filled":
+            if field.target_acro_field:
+                if field.target_acro_field in selected.get("fillable_fields", []):
+                    fill_target = {
+                        "kind": "pdf_acro_field",
+                        "name": field.target_acro_field,
+                    }
+            elif field.target_block_index in cited_indexes:
+                target_block = source_by_index.get(field.target_block_index)
+                if target_block is not None and target_block["block_type"] == "table":
+                    table = target_block.get("table_data") or []
+                    row, column = field.target_row, field.target_column
+                    if (
+                        row is not None
+                        and column is not None
+                        and row < len(table)
+                        and column < len(table[row])
+                        and _is_blank_slot(table[row][column])
+                    ):
+                        fill_target = {
+                            "kind": "table_cell",
+                            "block_index": field.target_block_index,
+                            "row": row,
+                            "column": column,
+                            "source_locator": target_block["source_locator"],
+                        }
+                elif (
+                    target_block is not None
+                    and field.target_marker
+                    and field.target_marker in target_block["content"]
+                    and _is_blank_slot(field.target_marker)
+                ):
+                    fill_target = {
+                        "kind": "paragraph_marker",
+                        "block_index": field.target_block_index,
+                        "marker": field.target_marker,
+                        "source_locator": target_block["source_locator"],
+                    }
         form_fields.append(
             {
                 "field_key": f"field_{position + 1:03d}",
@@ -636,6 +732,7 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
                 "required": field.required,
                 "value_status": value_status,
                 "existing_value": existing_value,
+                "fill_target": fill_target,
                 "sources": sources,
             }
         )
@@ -925,6 +1022,10 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
         absent = list(item.missing_information)
         if not used and not field["existing_value"]:
             absent.append(f"{field['field_label']}: 확인된 근거 없음")
+        if field["value_status"] != "filled" and field.get("fill_target") is None:
+            absent.append(
+                f"{field['field_label']}: 원본 신청서에서 빈칸 위치를 특정하지 못해 파일에 채우지 못함"
+            )
         absent = list(dict.fromkeys(absent))
         sections.append(
             {
@@ -934,7 +1035,10 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                 "writing_rules": {
                     "rules": field["writing_rules"],
                     "required": field["required"],
+                    "value_status": field["value_status"],
                 },
+                "fill_target": field.get("fill_target"),
+                "value_status": field["value_status"],
                 "content": (
                     item.content.strip() if used or field["existing_value"] else ""
                 ),
@@ -1220,304 +1324,285 @@ def _draft_section_lines(sections: list[dict]) -> tuple[list[str], str]:
     return lines, "\n".join(plain).strip()
 
 
-def _render_docx(template_path: Path, title: str, sections: list[dict]) -> bytes:
+def _replace_paragraph_text(paragraph, value: str, marker: str | None = None) -> bool:
+    """Replace one verified marker, or fill an actually empty paragraph."""
+    runs = paragraph.runs
+    current = "".join(run.text for run in runs)
+    if marker:
+        if marker not in current:
+            return False
+        replacement = current.replace(marker, value, 1)
+        if runs:
+            runs[0].text = replacement
+            for run in runs[1:]:
+                run.text = ""
+        else:
+            paragraph.add_run(replacement)
+        return True
+    if current.strip():
+        return False
+    if runs:
+        runs[0].text = value
+    else:
+        paragraph.add_run(value)
+    return True
+
+
+def _render_docx_filled(template_path: Path, sections: list[dict]) -> tuple[bytes, str, int]:
     from io import BytesIO
     from docx import Document as DocxDocument
-    from docx.shared import Pt
 
     document = DocxDocument(str(template_path))
-    document.add_page_break()
-    document.add_heading(title, level=0)
-    document.add_paragraph("초안 작성 내용 · 사용자 검토 및 보완 필요")
+    applied = 0
     for section in sections:
-        document.add_heading(section["field_label"], level=2)
+        target = section.get("fill_target")
         content = section.get("content", "").strip()
-        paragraph = document.add_paragraph(
-            content or "[작성할 정보가 확인되지 않았습니다.]"
-        )
-        if not content:
-            for run in paragraph.runs:
-                run.italic = True
-        if section.get("missing_information"):
-            document.add_heading("확인 및 보완 필요", level=3)
-            for item in section["missing_information"]:
-                document.add_paragraph(item, style="List Bullet")
-        if section.get("sources"):
-            _, text = _draft_section_lines([section])
-            citation = document.add_paragraph(
-                next(line for line in text.splitlines() if line.startswith("근거:"))
-            )
-            for run in citation.runs:
-                run.font.size = Pt(8)
+        if not target or not content or section.get("value_status") == "filled":
+            continue
+        locator = target.get("source_locator") or {}
+        if target.get("kind") == "table_cell":
+            try:
+                cell = document.tables[int(locator["table_index"])].cell(
+                    int(target["row"]), int(target["column"])
+                )
+            except (KeyError, IndexError, TypeError, ValueError):
+                continue
+            if not _is_blank_slot(cell.text):
+                continue
+            paragraph = cell.paragraphs[0] if cell.paragraphs else cell.add_paragraph()
+            marker = paragraph.text if paragraph.text and _is_blank_slot(paragraph.text) else None
+            applied += _replace_paragraph_text(paragraph, content, marker=marker)
+        elif target.get("kind") == "paragraph_marker":
+            index = locator.get("paragraph_index")
+            marker = target.get("marker")
+            if index is None or not marker or not _is_blank_slot(marker):
+                continue
+            try:
+                paragraph = document.paragraphs[int(index)]
+            except (IndexError, TypeError, ValueError):
+                continue
+            applied += _replace_paragraph_text(paragraph, content, marker=marker)
     output = BytesIO()
     document.save(output)
-    return output.getvalue()
+    _, text = _draft_section_lines(sections)
+    return output.getvalue(), text, applied
 
 
-def _render_xlsx(template_path: Path, sections: list[dict]) -> tuple[bytes, str]:
+def _render_xlsx_filled(template_path: Path, sections: list[dict]) -> tuple[bytes, str, int]:
     from io import BytesIO
     from openpyxl import load_workbook
-    from openpyxl.styles import Alignment, Font, PatternFill
 
     workbook = load_workbook(template_path)
-    base, name, suffix = "초안", "초안", 1
-    while name in workbook.sheetnames:
-        suffix += 1
-        name = f"{base} ({suffix})"
-    sheet = workbook.create_sheet(name)
-    sheet.append(["신청 항목", "초안 내용", "확인 및 보완 필요", "근거"])
-    for cell in sheet[1]:
-        cell.font = Font(bold=True, color="FFFFFF")
-        cell.fill = PatternFill("solid", fgColor="315B7D")
-        cell.alignment = Alignment(wrap_text=True, vertical="top")
-    plain_lines = []
+    applied = 0
     for section in sections:
-        sources = []
-        for source in section.get("sources", []):
-            page = source.get("page_number")
-            sources.append(
-                f"{source.get('source_type') or '자료'} {source.get('document_id')}"
-                + (f" p.{page}" if page else "")
-            )
-        content = section.get("content", "").strip() or "[작성할 정보가 확인되지 않았습니다.]"
-        missing = "\n".join(section.get("missing_information", []))
-        evidence = "\n".join(sources)
-        sheet.append([section["field_label"], content, missing, evidence])
-        plain_lines.extend([section["field_label"], content, missing, evidence])
-    for column, width in {"A": 28, "B": 70, "C": 48, "D": 52}.items():
-        sheet.column_dimensions[column].width = width
-    for row in sheet.iter_rows(min_row=2):
-        for cell in row:
-            cell.alignment = Alignment(wrap_text=True, vertical="top")
-    sheet.freeze_panes = "A2"
+        target = section.get("fill_target")
+        content = section.get("content", "").strip()
+        if not target or not content or section.get("value_status") == "filled":
+            continue
+        locator = target.get("source_locator") or {}
+        if target.get("kind") == "table_cell":
+            path = locator.get("paragraph_path", "")
+            match = re.fullmatch(r"xlsx/sheet/(.+)", path)
+            if not match or match.group(1) not in workbook.sheetnames:
+                continue
+            try:
+                cell = workbook[match.group(1)].cell(
+                    row=int(target["row"]) + 1,
+                    column=int(target["column"]) + 1,
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not _is_blank_slot(cell.value):
+                continue
+            cell.value = content
+            applied += 1
+        elif target.get("kind") == "paragraph_marker":
+            # Spreadsheet blocks are represented as tables by the extractor.
+            continue
     output = BytesIO()
     workbook.save(output)
     workbook.close()
-    return output.getvalue(), "\n".join(plain_lines)
+    _, text = _draft_section_lines(sections)
+    return output.getvalue(), text, applied
 
 
-def _render_xls(template_path: Path, sections: list[dict]) -> tuple[bytes, str]:
-    """Copy legacy XLS cell values and add a draft worksheet in BIFF8 format."""
+def _render_xls_filled(template_path: Path, sections: list[dict]) -> tuple[bytes, str, int]:
+    """Write only verified blank cells into a same-format legacy XLS copy."""
     import xlrd
     import xlwt
     from io import BytesIO
 
     source = xlrd.open_workbook(str(template_path), on_demand=True)
     source_sheets = source.sheets()
-    existing_names = {sheet.name for sheet in source_sheets}
     workbook = xlwt.Workbook(encoding="utf-8")
+    output_sheets = []
     for source_sheet in source_sheets:
         target_sheet = workbook.add_sheet(source_sheet.name[:31])
+        output_sheets.append(target_sheet)
         for row_index in range(source_sheet.nrows):
             for column_index in range(source_sheet.ncols):
                 target_sheet.write(
-                    row_index, column_index,
-                    source_sheet.cell_value(row_index, column_index),
+                    row_index, column_index, source_sheet.cell_value(row_index, column_index)
                 )
+    applied = 0
+    for section in sections:
+        target = section.get("fill_target")
+        content = section.get("content", "").strip()
+        if not target or not content or section.get("value_status") == "filled":
+            continue
+        locator = target.get("source_locator") or {}
+        match = re.fullmatch(r"xls/sheet/(.+)", locator.get("paragraph_path", ""))
+        if target.get("kind") != "table_cell" or not match:
+            continue
+        sheet_index = next(
+            (i for i, source_sheet in enumerate(source_sheets) if source_sheet.name == match.group(1)),
+            None,
+        )
+        if sheet_index is None:
+            continue
+        row, column = int(target["row"]), int(target["column"])
+        original_sheet = source_sheets[sheet_index]
+        current = (
+            original_sheet.cell_value(row, column)
+            if row < original_sheet.nrows and column < original_sheet.ncols
+            else ""
+        )
+        if not _is_blank_slot(current):
+            continue
+        output_sheets[sheet_index].write(row, column, content)
+        applied += 1
     source.release_resources()
-
-    draft_name = "Draft"
-    draft_suffix = 1
-    while draft_name in existing_names:
-        draft_suffix += 1
-        draft_name = f"Draft {draft_suffix}"
-    draft_sheet = workbook.add_sheet(draft_name[:31])
-    header_style = xlwt.easyxf(
-        "font: bold on; pattern: pattern solid, fore_colour ice_blue;"
-    )
-    headers = ["?? ??", "?? ??", "?? ? ?? ??", "??"]
-    for column, label in enumerate(headers):
-        draft_sheet.write(0, column, label, header_style)
-    plain_lines = []
-    for row_index, section in enumerate(sections, start=1):
-        sources = [
-            f"{source.get('source_type') or '??'} {source.get('document_id')}"
-            for source in section.get("sources", [])
-        ]
-        values = [
-            section["field_label"],
-            section.get("content", "").strip() or "[??? ??? ???? ?????.]",
-            "\n".join(section.get("missing_information", [])),
-            "\n".join(sources),
-        ]
-        for column, value in enumerate(values):
-            draft_sheet.write(row_index, column, str(value)[:32767])
-        plain_lines.extend(str(value) for value in values)
     output = BytesIO()
     workbook.save(output)
-    return output.getvalue(), "\n".join(plain_lines)
+    _, text = _draft_section_lines(sections)
+    return output.getvalue(), text, applied
 
-def _render_hwpx(template_path: Path, title: str, sections: list[dict], suffix: str) -> bytes:
+
+def _render_hwpx_filled(template_path: Path, sections: list[dict], suffix: str) -> tuple[bytes, str, int]:
     from tempfile import TemporaryDirectory
     from hwpx import HwpxDocument
+    from hwpx.table_patch import fill_cells
 
-    document = HwpxDocument.open(template_path)
-    document.add_heading(title, level=1)
-    document.add_paragraph("초안 작성 내용 · 사용자 검토 및 보완 필요")
-    for section in sections:
-        document.add_heading(section["field_label"], level=2)
-        document.add_paragraph(
-            section.get("content", "").strip()
-            or "[작성할 정보가 확인되지 않았습니다.]"
-        )
-        for item in section.get("missing_information", []):
-            document.add_paragraph(f"확인 및 보완 필요: {item}")
-        for line in _draft_section_lines([section])[0]:
-            if line.startswith("근거:"):
-                document.add_paragraph(line)
-    with TemporaryDirectory(prefix="draft-export-") as directory:
-        target = Path(directory) / f"draft{suffix}"
-        document.save_to_path(target, fallback="error")
-        return target.read_bytes()
+    with TemporaryDirectory(prefix="draft-fill-") as directory:
+        source_path = template_path
+        if suffix == ".hwp":
+            source_path = Path(directory) / "source.hwpx"
+            HwpxDocument.open(template_path).save_to_path(source_path, fallback="error")
+        cells = []
+        for section in sections:
+            target = section.get("fill_target")
+            content = section.get("content", "").strip()
+            if (
+                not target
+                or target.get("kind") != "table_cell"
+                or not content
+                or section.get("value_status") == "filled"
+            ):
+                continue
+            locator = target.get("source_locator") or {}
+            section_index = locator.get("section_index")
+            table_index = locator.get("table_index_in_section")
+            if section_index is None or table_index is None:
+                continue
+            cells.append({
+                "section_path": f"Contents/section{int(section_index)}.xml",
+                "table_index": int(table_index),
+                "row": int(target["row"]),
+                "col": int(target["column"]),
+                "text": content,
+            })
+        if not cells:
+            return template_path.read_bytes(), _draft_section_lines(sections)[1], 0
+        result = fill_cells(source_path, cells)
+        applied = len(result.applied)
+        output_hwpx = Path(directory) / "filled.hwpx"
+        HwpxDocument.open(result.data).save_to_path(output_hwpx, fallback="error")
+        if suffix == ".hwp":
+            output_hwp = Path(directory) / "filled.hwp"
+            HwpxDocument.open(output_hwpx).save_to_path(output_hwp, fallback="error")
+            content_bytes = output_hwp.read_bytes()
+        else:
+            content_bytes = output_hwpx.read_bytes()
+        return content_bytes, _draft_section_lines(sections)[1], applied
 
 
-def _render_pptx(template_path: Path, title: str, sections: list[dict]) -> tuple[bytes, str]:
+def _render_pptx_filled(template_path: Path, sections: list[dict]) -> tuple[bytes, str, int]:
     from io import BytesIO
     from pptx import Presentation
-    from pptx.util import Inches, Pt
 
     presentation = Presentation(str(template_path))
-    layout = presentation.slide_layouts[6]
-    all_lines = [title]
+    applied = 0
     for section in sections:
-        slide = presentation.slides.add_slide(layout)
-        heading = slide.shapes.add_textbox(Inches(0.7), Inches(0.35), Inches(12), Inches(0.8))
-        heading.text_frame.text = section["field_label"]
-        heading.text_frame.paragraphs[0].font.size = Pt(28)
-        body_text = section.get("content", "").strip() or "[작성할 정보가 확인되지 않았습니다.]"
-        body = slide.shapes.add_textbox(Inches(0.8), Inches(1.4), Inches(11.5), Inches(4.8))
-        body.text_frame.word_wrap = True
-        body.text_frame.text = body_text
-        if section.get("missing_information"):
-            body.text_frame.add_paragraph().text = "확인 및 보완 필요: " + "; ".join(section["missing_information"])
-        if section.get("sources"):
-            source_text = "; ".join(str(s.get("document_id")) for s in section["sources"])
-            body.text_frame.add_paragraph().text = "근거: " + source_text
-        all_lines.extend([section["field_label"], body_text])
+        target = section.get("fill_target")
+        content = section.get("content", "").strip()
+        if not target or not content or section.get("value_status") == "filled":
+            continue
+        locator = target.get("source_locator") or {}
+        match = re.fullmatch(r"pptx/slide/(\d+)/shape/(\d+)", locator.get("paragraph_path", ""))
+        if not match:
+            continue
+        slide_index, shape_index = int(match.group(1)) - 1, int(match.group(2)) - 1
+        try:
+            shape = presentation.slides[slide_index].shapes[shape_index]
+        except IndexError:
+            continue
+        if target.get("kind") == "table_cell" and shape.has_table:
+            row, column = int(target["row"]), int(target["column"])
+            if row < len(shape.table.rows) and column < len(shape.table.columns):
+                cell = shape.table.cell(row, column)
+                if _is_blank_slot(cell.text):
+                    cell.text = content
+                    applied += 1
+        elif target.get("kind") == "paragraph_marker" and shape.has_text_frame:
+            marker = target.get("marker")
+            if marker and marker in shape.text and _is_blank_slot(marker):
+                shape.text = shape.text.replace(marker, content, 1)
+                applied += 1
     output = BytesIO()
     presentation.save(output)
-    return output.getvalue(), "\n".join(all_lines)
+    return output.getvalue(), _draft_section_lines(sections)[1], applied
 
 
-def _korean_font(size: int):
-    import os
-    from PIL import ImageFont
-
-    candidates = [
-        os.getenv("DRAFT_KOREAN_FONT"),
-        r"C:\Windows\Fonts\malgun.ttf",
-        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-    ]
-    for candidate in candidates:
-        if candidate and Path(candidate).is_file():
-            return ImageFont.truetype(candidate, size)
-    raise ToolFailure("unavailable", "이 서버에 한글 문서용 글꼴이 없어 원본 형식 파일을 만들 수 없습니다.")
-
-
-def _text_page_images(title: str, sections: list[dict]):
-    from PIL import Image, ImageDraw
-
-    width, height, margin, line_height = 1600, 2200, 110, 58
-    font, small = _korean_font(34), _korean_font(25)
-    pages = []
-    image = Image.new("RGB", (width, height), "white")
-    draw = ImageDraw.Draw(image)
-    y = margin
-    lines = [title, "초안 작성 내용 · 사용자 검토 및 보완 필요", ""]
-    for section in sections:
-        lines.append(section["field_label"])
-        lines.append(section.get("content", "").strip() or "[작성할 정보가 확인되지 않았습니다.]")
-        lines.extend(f"확인 및 보완 필요: {item}" for item in section.get("missing_information", []))
-        lines.extend(_draft_section_lines([section])[0][2:])
-    for line_index, line in enumerate(lines):
-        selected_font = font if line_index < 2 or line_index % 5 == 0 else small
-        wrapped = []
-        current = ""
-        for char in line:
-            if current and draw.textlength(current + char, font=selected_font) > width - 2 * margin:
-                wrapped.append(current)
-                current = char
-            else:
-                current += char
-        wrapped.append(current)
-        for item in wrapped:
-            if y + line_height > height - margin:
-                pages.append(image)
-                image = Image.new("RGB", (width, height), "white")
-                draw = ImageDraw.Draw(image)
-                y = margin
-            draw.text((margin, y), item, fill="black", font=selected_font)
-            y += line_height
-    pages.append(image)
-    return pages
-
-
-def _render_pdf(template_path: Path, title: str, sections: list[dict]) -> tuple[bytes, str]:
+def _render_pdf_filled(template_path: Path, sections: list[dict]) -> tuple[bytes, str, int]:
     from io import BytesIO
-    from PIL import Image
     from pypdf import PdfReader, PdfWriter
 
-    pages = _text_page_images(title, sections)
-    appended = BytesIO()
-    pages[0].save(appended, format="PDF", save_all=True, append_images=pages[1:], resolution=160)
-    output = BytesIO()
+    reader = PdfReader(str(template_path))
+    fields = reader.get_fields() or {}
+    values = {
+        section["fill_target"]["name"]: section.get("content", "").strip()
+        for section in sections
+        if (section.get("fill_target") or {}).get("kind") == "pdf_acro_field"
+        and section.get("content", "").strip()
+        and section.get("value_status") != "filled"
+    }
+    values = {name: value for name, value in values.items() if name in fields}
     writer = PdfWriter()
-    writer.append_pages_from_reader(PdfReader(str(template_path)))
-    writer.append_pages_from_reader(PdfReader(appended))
+    writer.clone_document_from_reader(reader)
+    if values:
+        for page in writer.pages:
+            writer.update_page_form_field_values(page, values, auto_regenerate=False)
+    output = BytesIO()
     writer.write(output)
-    for page in pages:
-        page.close()
-    _, full_text = _draft_section_lines(sections)
-    return output.getvalue(), f"{title}\n{full_text}"
+    return output.getvalue(), _draft_section_lines(sections)[1], len(values)
 
 
 def render_draft_file(template_path: Path, title: str, sections: list[dict]):
-    """Append draft content to the original template while retaining its format."""
-    from io import BytesIO
-    from PIL import Image, ImageDraw
-
+    """Fill verified blank locations in the original template; never append pages."""
     suffix = template_path.suffix.lower()
-    if suffix == ".docx":
-        content = _render_docx(template_path, title, sections)
-        _, full_text = _draft_section_lines(sections)
-    elif suffix == ".xlsx":
-        content, full_text = _render_xlsx(template_path, sections)
-    elif suffix == ".xls":
-        content, full_text = _render_xls(template_path, sections)
+    renderers = {
+        ".docx": _render_docx_filled,
+        ".xlsx": _render_xlsx_filled,
+        ".xls": _render_xls_filled,
+        ".pptx": _render_pptx_filled,
+        ".pdf": _render_pdf_filled,
+    }
+    if suffix in renderers:
+        content, full_text, applied = renderers[suffix](template_path, sections)
     elif suffix in {".hwp", ".hwpx"}:
-        content = _render_hwpx(template_path, title, sections, suffix)
-        _, full_text = _draft_section_lines(sections)
-    elif suffix == ".pptx":
-        content, full_text = _render_pptx(template_path, title, sections)
-    elif suffix == ".pdf":
-        content, full_text = _render_pdf(template_path, title, sections)
-    elif suffix in {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}:
-        pages = _text_page_images(title, sections)
-        with Image.open(template_path) as source:
-            original = source.convert("RGB")
-            original.thumbnail((1500, 1200))
-        width = max(1600, original.width + 200)
-        height = original.height + sum(page.height for page in pages)
-        combined = Image.new("RGB", (width, height), "white")
-        combined.paste(original, ((width - original.width) // 2, 40))
-        y = original.height + 80
-        for page in pages:
-            combined.paste(page, (0, y))
-            y += page.height
-            page.close()
-        output = BytesIO()
-        fmt = {".jpg": "JPEG", ".jpeg": "JPEG", ".tif": "TIFF", ".tiff": "TIFF"}.get(suffix, suffix[1:].upper())
-        if fmt == "GIF":
-            fmt = "GIF"
-        combined.save(output, format=fmt)
-        combined.close()
-        original.close()
-        content = output.getvalue()
-        _, full_text = _draft_section_lines(sections)
+        content, full_text, applied = _render_hwpx_filled(template_path, sections, suffix)
     else:
-        raise ToolFailure("invalid_arguments", f"선택한 신청서 형식({suffix or '확장자 없음'})의 초안 파일 생성을 지원하지 않습니다.")
+        raise ToolFailure("invalid_arguments", f"지원하지 않는 신청서 형식입니다: {suffix or '확장자 없음'}")
     mime_type = {
         ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1526,16 +1611,13 @@ def render_draft_file(template_path: Path, title: str, sections: list[dict]):
         ".hwpx": "application/vnd.hancom.hwpx",
         ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         ".pdf": "application/pdf",
-        ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-        ".bmp": "image/bmp", ".gif": "image/gif", ".tif": "image/tiff", ".tiff": "image/tiff",
     }[suffix]
-    return content, full_text, suffix, mime_type
-
+    return content, full_text, suffix, mime_type, applied
 
 def create_draft_file_node(
     context: AgentContext, draft_id: UUID, sections: list[dict]
 ) -> dict:
-    """Append the draft to its original format and register the resulting file."""
+    """Fill verified blank locations and register the resulting application file."""
     import hashlib
     import os
     import tempfile
@@ -1567,9 +1649,11 @@ def create_draft_file_node(
         output_id = draft.output_document_id
         revision = draft.revision
 
-    content, full_text, suffix, mime_type = render_draft_file(
+    content, full_text, suffix, mime_type, applied = render_draft_file(
         template_path, title, sections
     )
+    if applied == 0:
+        return {"output_document_id": None, "download_url": None, "file_name": None}
     checksum = hashlib.sha256(content).hexdigest()
     file_name = f"application-draft-{draft_id}{suffix}"
     relative_path = f"generated/drafts/{draft_id}/{file_name}"
@@ -1606,13 +1690,18 @@ def create_draft_file_node(
                 if generated is None or existing_version is None:
                     raise ToolFailure("unavailable", "??? ?? ?? ??? ???? ?????.", retryable=True)
                 current_path = storage_path(existing_version.storage_key)
-                if Path(generated.name).suffix.lower() == suffix and current_path.is_file():
+                generated_artifact = (existing_version.artifacts or {}).get("generated", {})
+                if (
+                    Path(generated.name).suffix.lower() == suffix
+                    and current_path.is_file()
+                    and generated_artifact.get("revision") == revision
+                ):
                     return {
                         "output_document_id": str(generated.id),
                         "download_url": f"/api/preparations/{preparation.id}/files/{generated.id}",
                         "file_name": generated.name,
                     }
-                if Path(generated.name).suffix.lower() == suffix:
+                if Path(generated.name).suffix.lower() == suffix and not current_path.is_file():
                     # Restore a missing blob at its existing immutable storage key.
                     repair_existing = True
                     storage_key = existing_version.storage_key
@@ -1761,6 +1850,11 @@ def create_draft_handler(
             context, UUID(saved["draft_id"]), saved["sections"]
         )
         missing = saved["missing_information"]
+        if file_info["output_document_id"] is None:
+            missing = list(dict.fromkeys([
+                *missing,
+                "신청서에서 채울 빈칸의 위치를 확인하지 못해 파일을 생성하지 않았습니다. 빈칸이 있는 표나 입력란을 확인할 수 있는 신청서 파일을 제공해 주세요.",
+            ]))
         persisted_sources = [
             ToolSource.model_validate(source)
             for section in saved["sections"]

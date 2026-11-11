@@ -167,91 +167,74 @@ class FormInputGuidanceTests(unittest.TestCase):
 
 
 class DraftDocxTests(unittest.TestCase):
-    def setUp(self):
-        self.sections = [{
-            "field_label": "사업 내용",
-            "content": "지역 제조업체용 자동화 장비를 개발합니다.",
-            "missing_information": ["매출액 확인 필요"],
-            "sources": [{"source_type": "applicant", "document_id": "doc-1", "page_number": 2}],
+    def _section(self, target, value_status="blank"):
+        return [{
+            "field_label": "Project description",
+            "content": "Grounded draft value",
+            "missing_information": [],
+            "sources": [],
+            "fill_target": target,
+            "value_status": value_status,
         }]
 
-    def test_docx_export_keeps_template_and_adds_draft_content(self):
+    def test_docx_fills_only_the_verified_blank_table_cell(self):
         from docx import Document as DocxDocument
         from tempfile import TemporaryDirectory
 
         with TemporaryDirectory() as directory:
             template = Path(directory) / "application.docx"
             original = DocxDocument()
-            original.add_paragraph("원본 신청서 내용")
+            table = original.add_table(rows=1, cols=2)
+            table.cell(0, 0).text = "Description"
             original.save(template)
-            payload, full_text, suffix, mime_type = render_draft_file(
-                template, "지원 신청서 초안", self.sections
+            target = {"kind": "table_cell", "row": 0, "column": 1,
+                      "source_locator": {"table_index": 0}}
+            payload, _text, suffix, _mime, applied = render_draft_file(
+                template, "Draft", self._section(target)
             )
         rendered = DocxDocument(BytesIO(payload))
-        paragraphs = "\n".join(paragraph.text for paragraph in rendered.paragraphs)
         self.assertEqual(suffix, ".docx")
-        self.assertEqual(mime_type, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-        self.assertIn("원본 신청서 내용", paragraphs)
-        self.assertIn("사업 내용", paragraphs)
-        self.assertIn("지역 제조업체용 자동화 장비를 개발합니다.", paragraphs)
-        self.assertIn("매출액 확인 필요", paragraphs)
-        self.assertIn("doc-1, p. 2", paragraphs)
-        self.assertIn("매출액 확인 필요", full_text)
+        self.assertEqual(applied, 1)
+        self.assertEqual(len(rendered.tables), 1)
+        self.assertEqual(rendered.tables[0].cell(0, 1).text, "Grounded draft value")
 
-    def test_xlsx_export_keeps_template_and_adds_draft_sheet(self):
+    def test_xlsx_fills_verified_blank_cell_without_adding_a_sheet(self):
         from openpyxl import Workbook, load_workbook
         from tempfile import TemporaryDirectory
 
         with TemporaryDirectory() as directory:
             template = Path(directory) / "application.xlsx"
             workbook = Workbook()
-            workbook.active["A1"] = "원본 신청서 내용"
+            workbook.active["A1"] = "Description"
             workbook.save(template)
-            payload, full_text, suffix, _mime_type = render_draft_file(
-                template, "지원 신청서 초안", self.sections
+            target = {"kind": "table_cell", "row": 0, "column": 1,
+                      "source_locator": {"paragraph_path": "xlsx/sheet/Sheet"}}
+            payload, _text, _suffix, _mime, applied = render_draft_file(
+                template, "Draft", self._section(target)
             )
-        output = BytesIO(payload)
-        rendered = load_workbook(output, data_only=True)
-        self.assertEqual(suffix, ".xlsx")
-        self.assertEqual(rendered["Sheet"]["A1"].value, "원본 신청서 내용")
-        draft_sheet = next(sheet for sheet in rendered.worksheets if sheet.title != "Sheet")
-        self.assertEqual(draft_sheet["A2"].value, "사업 내용")
-        self.assertIn("매출액 확인 필요", draft_sheet["C2"].value)
-        self.assertIn("매출액 확인 필요", full_text)
+        rendered = load_workbook(BytesIO(payload), data_only=True)
+        self.assertEqual(applied, 1)
+        self.assertEqual(rendered.sheetnames, ["Sheet"])
+        self.assertEqual(rendered["Sheet"]["B1"].value, "Grounded draft value")
 
-    def test_hwpx_export_keeps_the_original_format(self):
+    def test_hwpx_without_a_verified_target_is_not_given_appended_content(self):
         from hwpx import HwpxDocument
         from tempfile import TemporaryDirectory
 
         with TemporaryDirectory() as directory:
             template = Path(directory) / "application.hwpx"
             original = HwpxDocument.new()
-            original.add_paragraph("원본 신청서 내용")
+            original.add_paragraph("Original application")
             original.save_to_path(template)
-            payload, _full_text, suffix, mime_type = render_draft_file(
-                template, "지원 신청서 초안", self.sections
+            payload, _text, suffix, _mime, applied = render_draft_file(
+                template, "Draft", self._section(None)
             )
+            original_bytes = template.read_bytes()
         self.assertEqual(suffix, ".hwpx")
-        self.assertEqual(mime_type, "application/vnd.hancom.hwpx")
-        self.assertTrue(payload.startswith(b"PK"))
+        self.assertEqual(applied, 0)
+        self.assertEqual(payload, original_bytes)
 
-    def test_hwp_export_keeps_the_original_format(self):
-        from hwpx import HwpxDocument
-        from tempfile import TemporaryDirectory
-
-        with TemporaryDirectory() as directory:
-            template = Path(directory) / "application.hwp"
-            original = HwpxDocument.new()
-            original.add_paragraph("원본 신청서 내용")
-            original.save_to_path(template, fallback="error")
-            payload, _full_text, suffix, mime_type = render_draft_file(
-                template, "지원 신청서 초안", self.sections
-            )
-        self.assertEqual(suffix, ".hwp")
-        self.assertEqual(mime_type, "application/x-hwp")
-        self.assertTrue(payload.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"))
-
-    def test_pdf_export_appends_draft_pages_to_original_pdf(self):
+    def test_pdf_without_acroform_does_not_append_pages(self):
         from pypdf import PdfReader, PdfWriter
         from tempfile import TemporaryDirectory
 
@@ -261,37 +244,14 @@ class DraftDocxTests(unittest.TestCase):
             writer.add_blank_page(width=612, height=792)
             with template.open("wb") as stream:
                 writer.write(stream)
-            payload, _full_text, suffix, mime_type = render_draft_file(
-                template, "지원 신청서 초안", self.sections
+            payload, _text, suffix, _mime, applied = render_draft_file(
+                template, "Draft", self._section(None)
             )
         self.assertEqual(suffix, ".pdf")
-        self.assertEqual(mime_type, "application/pdf")
-        self.assertEqual(len(PdfReader(BytesIO(payload)).pages), 2)
+        self.assertEqual(applied, 0)
+        self.assertEqual(len(PdfReader(BytesIO(payload)).pages), 1)
 
-    def test_pptx_export_appends_draft_slides_to_original_presentation(self):
-        from pptx import Presentation
-        from pptx.util import Inches
-        from tempfile import TemporaryDirectory
-
-        with TemporaryDirectory() as directory:
-            template = Path(directory) / "application.pptx"
-            original = Presentation()
-            slide = original.slides.add_slide(original.slide_layouts[6])
-            slide.shapes.add_textbox(Inches(1), Inches(1), Inches(4), Inches(1)).text_frame.text = "원본 신청서"
-            original.save(template)
-            payload, _full_text, suffix, mime_type = render_draft_file(
-                template, "지원 신청서 초안", self.sections
-            )
-        rendered = Presentation(BytesIO(payload))
-        self.assertEqual(suffix, ".pptx")
-        self.assertEqual(mime_type, "application/vnd.openxmlformats-officedocument.presentationml.presentation")
-        self.assertEqual(len(rendered.slides), 2)
-
-    @unittest.skipUnless(
-        importlib.util.find_spec("xlrd") and importlib.util.find_spec("xlwt"),
-        "xlrd and xlwt are installed from the backend requirements",
-    )
-    def test_xls_export_keeps_legacy_excel_format(self):
+    def test_xls_fills_verified_blank_cell_in_legacy_format(self):
         import xlrd
         import xlwt
         from tempfile import TemporaryDirectory
@@ -299,31 +259,27 @@ class DraftDocxTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             template = Path(directory) / "application.xls"
             workbook = xlwt.Workbook()
-            workbook.add_sheet("Application").write(0, 0, "Original application")
+            workbook.add_sheet("Application").write(0, 0, "Description")
             workbook.save(str(template))
-            payload, _full_text, suffix, mime_type = render_draft_file(
-                template, "Draft", self.sections
+            target = {"kind": "table_cell", "row": 0, "column": 1,
+                      "source_locator": {"paragraph_path": "xls/sheet/Application"}}
+            payload, _text, suffix, _mime, applied = render_draft_file(
+                template, "Draft", self._section(target)
             )
         rendered = xlrd.open_workbook(file_contents=payload)
         self.assertEqual(suffix, ".xls")
-        self.assertEqual(mime_type, "application/vnd.ms-excel")
-        self.assertEqual(rendered.sheet_by_name("Application").cell_value(0, 0), "Original application")
-        self.assertIn("Draft", rendered.sheet_names())
+        self.assertEqual(applied, 1)
+        self.assertEqual(rendered.sheet_by_name("Application").cell_value(0, 1), "Grounded draft value")
 
-    def test_image_export_keeps_image_format_and_source_image(self):
+    def test_image_input_is_rejected_instead_of_returning_a_fake_draft(self):
         from PIL import Image
         from tempfile import TemporaryDirectory
 
         with TemporaryDirectory() as directory:
             template = Path(directory) / "application.png"
             Image.new("RGB", (80, 60), "red").save(template)
-            payload, _full_text, suffix, mime_type = render_draft_file(
-                template, "지원 신청서 초안", self.sections
-            )
-        self.assertEqual(suffix, ".png")
-        self.assertEqual(mime_type, "image/png")
-        self.assertTrue(payload.startswith(b"\x89PNG\r\n\x1a\n"))
-
+            with self.assertRaises(Exception):
+                render_draft_file(template, "Draft", self._section(None))
 
 if __name__ == "__main__":
     unittest.main()
