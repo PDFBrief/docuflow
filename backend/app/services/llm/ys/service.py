@@ -11,9 +11,10 @@ from sqlalchemy import select, update, func
 from app.database import get_session_factory
 from app.models.announcements import Preparation
 from app.models.drafts import Draft, DraftSection, DraftRevision
+from app.models.documents import DocumentVersion
 from app.services.llm.contracts import AgentContext, ToolFailure, ToolResult
 from .prompts import REWRITE_SYSTEM_PROMPT
-from .schemas import EditDraftInput
+from .schemas import EditDraftInput, GetDraftInput
 
 
 class RewriteResult(BaseModel):
@@ -92,10 +93,90 @@ def scoped_draft(db, context, draft_id):
         Draft.id == draft_id, Draft.owner_id == context.user_id,
         Preparation.owner_id == context.user_id,
         Preparation.announcement_id == context.announcement_id,
+        Preparation.status != "archived",
     ))
     if draft is None:
         raise ToolFailure("not_found", "현재 공고에서 수정 가능한 초안을 찾지 못했습니다.")
     return draft
+
+
+def get_draft(context: AgentContext, arguments: GetDraftInput, *, session_factory=None):
+    factory = session_factory or get_session_factory()
+    with factory() as db:
+        if arguments.draft_id is not None:
+            draft = scoped_draft(db, context, arguments.draft_id)
+        else:
+            query = select(Draft).join(Preparation, Preparation.id == Draft.preparation_id).where(
+                Draft.owner_id == context.user_id,
+                Preparation.owner_id == context.user_id,
+                Preparation.announcement_id == context.announcement_id,
+                Preparation.status != "archived",
+            )
+            if arguments.draft_title:
+                query = query.where(Draft.title.contains(arguments.draft_title, autoescape=True))
+            drafts = list(db.scalars(query.order_by(Draft.updated_at.desc(), Draft.id).limit(21)))
+            if not drafts:
+                raise ToolFailure("not_found", "현재 공고에서 조회할 초안을 찾지 못했습니다. 초안을 먼저 생성해 주세요.")
+            if len(drafts) != 1:
+                return ToolResult(status="needs_input", data={
+                    "drafts": [{"draft_id": str(d.id), "title": d.title[:500],
+                                "revision": d.revision, "status": d.status} for d in drafts[:20]],
+                    "has_more": len(drafts) > 20,
+                }, missing_information=["수정할 초안을 제목으로 지정해 주세요."])
+            draft = drafts[0]
+
+        query = select(DraftSection).where(DraftSection.draft_id == draft.id)
+        if arguments.section_id is not None:
+            query = query.where(DraftSection.id == arguments.section_id)
+        sections = list(db.scalars(query.order_by(DraftSection.position, DraftSection.id)))
+        if arguments.text:
+            sections = [s for s in sections if arguments.text in s.content or arguments.text in s.field_label]
+        if not sections:
+            return ToolResult(status="needs_input", data={"draft_id": str(draft.id), "revision": draft.revision},
+                              missing_information=["해당 항목이나 문구를 찾지 못했습니다. 수정할 항목명 또는 원문을 확인해 주세요."])
+
+        entries = []
+        for section in sections[:20]:
+            detailed = len(sections) == 1
+            first = section.content.find(arguments.text) if arguments.text else 0
+            start = max(0, first - 500) if detailed else 0
+            limit = 8000 if detailed else 160
+            end = min(len(section.content), start + limit)
+            entry = {"section_id": str(section.id), "field_key": section.field_key,
+                     "field_label": section.field_label[:300], "revision": section.revision,
+                     "position": section.position, "status": section.status,
+                     "content": section.content[start:end], "content_start_offset": start,
+                     "content_truncated": start != 0 or end != len(section.content)}
+            if detailed and arguments.text:
+                matches = []
+                offset = section.content.find(arguments.text)
+                while offset >= 0 and len(matches) < 20:
+                    matches.append({"start_offset": offset,
+                                    "context": section.content[max(0, offset - 80):offset + len(arguments.text) + 80][:300]})
+                    offset = section.content.find(arguments.text, offset + 1)
+                entry["matches"] = matches
+                entry["has_more_matches"] = offset >= 0
+            entries.append(entry)
+        result = ToolResult(status="success", data={
+            "draft_id": str(draft.id), "title": draft.title[:500], "revision": draft.revision,
+            "status": draft.status, "editable": draft.status in ("editing", "review"),
+            "sections": entries, "matched_sections": len(sections), "has_more_sections": len(sections) > 20,
+        })
+        # The registry rejects oversized JSON rather than truncating it. Reduce
+        # previews while keeping canonical IDs and absolute offsets usable.
+        while len(result.model_dump_json()) > 20000:
+            if len(entries) > 1:
+                entries.pop()
+                result.data["has_more_sections"] = True
+            else:
+                entry = entries[0]
+                if len(entry.get("matches", [])) > 1:
+                    entry["matches"].pop()
+                    entry["has_more_matches"] = True
+                else:
+                    entry["content"] = entry["content"][:len(entry["content"]) // 2]
+                    entry["content_truncated"] = True
+        return result
 
 
 def snapshot(draft, sections):
@@ -185,6 +266,11 @@ def edit_draft(context: AgentContext, arguments: EditDraftInput, *, session_fact
         current.revision += 1
         current.status = "user_edited"
         current.updated_at = func.now()
+        if draft.output_document_id is not None:
+            db.execute(update(DocumentVersion).where(
+                DocumentVersion.document_id == draft.output_document_id,
+                DocumentVersion.is_current.is_(True),
+            ).values(is_current=False))
         db.refresh(draft)
         result = ToolResult(status="success", data={
             "operation": "edit_draft", "changed": True, "draft_id": str(draft.id),

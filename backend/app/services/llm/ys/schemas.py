@@ -7,6 +7,13 @@ from pydantic import Field, model_validator
 from app.services.llm.contracts import ToolInput
 
 
+class GetDraftInput(ToolInput):
+    draft_id: UUID | None = Field(default=None, description="조회 결과에서 확인한 초안 ID.")
+    draft_title: str = Field(default="", max_length=500, description="초안을 구분할 제목. 생략하면 현재 공고의 초안을 조회한다.")
+    section_id: UUID | None = Field(default=None, description="원문을 읽을 항목 ID.")
+    text: str = Field(default="", max_length=8000, description="찾을 항목명 또는 정확한 원문. 중복 문구의 위치도 반환한다.")
+
+
 class EditTarget(ToolInput):
     section_id: UUID = Field(description="수정할 기존 DraftSection의 ID. 추측하지 않는다.")
     original_text: str = Field(
