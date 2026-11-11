@@ -5,19 +5,14 @@ import { Button } from '../../components/common/Button'
 import { Icon } from '../../components/common/Icon'
 import { deleteChatTurn, fetchChat, sendChat } from '../../services/chat'
 import type { ChatMessage } from '../../types/chat'
-import { fetchUploadStatus, uploadDocument } from '../../services/preparations'
+import { uploadDocument } from '../../services/preparations'
 import { DOCUMENT_UPLOAD_ACCEPT, isSupportedUpload } from '../../services/uploadFiles'
 import type { Doc, Notice } from '../../types/workspace'
-
-type Attachment = {
-  key: string; file: File; document?: Doc; sent?: boolean
-  status: 'uploading' | 'processing' | 'ready' | 'failed'; error?: string
-}
 
 export function AgentChatPanel({ notice }: { notice: Notice }) {
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [draft, setDraft] = useState('')
-  const [attachments, setAttachments] = useState<Attachment[]>([])
+  const [attachments, setAttachments] = useState<Doc[]>([])
   const [uploading, setUploading] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
   const uploadController = useRef<AbortController | null>(null)
@@ -61,74 +56,35 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
       : list.current.scrollHeight - preserveHeight.current
     preserveHeight.current = null
   }, [messages])
-  useEffect(() => {
-    const processing = attachments.filter((item) => item.document && item.status === 'processing')
-    if (!processing.length) return
-    const controller = new AbortController()
-    let timer: ReturnType<typeof setTimeout>
-    const poll = async () => {
-      const results = await Promise.allSettled(processing.map(async (item) => ({
-        key: item.key, result: await fetchUploadStatus(item.document!.downloadUrl, controller.signal),
-      })))
-      if (controller.signal.aborted) return
-      setAttachments((previous) => {
-        let changed = false
-        const next = previous.map((item) => {
-          const response = results.find((entry) => entry.status === 'fulfilled' && entry.value.key === item.key)
-          if (response?.status !== 'fulfilled') return item
-          const { result } = response.value
-          const status = result.status === 'completed' ? 'ready'
-            : ['failed', 'cancelled'].includes(result.status) ? 'failed' : 'processing'
-          if (status === item.status) return item
-          changed = true
-          return { ...item, status, error: result.error || undefined } as Attachment
-        })
-        return changed ? next : previous
-      })
-      timer = setTimeout(() => { void poll() }, 3000)
-    }
-    void poll()
-    return () => { controller.abort(); clearTimeout(timer) }
-  }, [attachments])
   const attachFiles = async (files: FileList | null) => {
-    if (!files?.length || uploading) return
+    if (!files?.length || uploading || sending || deleting) return
     const selected = Array.from(files)
     const unsupported = selected.filter((file) => !isSupportedUpload(file))
     if (unsupported.length) {
       setError('지원하지 않는 확장자입니다: ' + unsupported.map((file) => file.name).join(', '))
       return
     }
-    const items: Attachment[] = selected.map((file) => ({ key: crypto.randomUUID(), file, status: 'uploading' }))
-    setAttachments((previous) => [...previous, ...items])
     const controller = new AbortController()
     uploadController.current = controller
     setUploading(true)
     setError('')
     try {
-      for (const item of items) {
-        try {
-          const document = await uploadDocument(notice.id, item.file, controller.signal, true)
-          if (controller.signal.aborted) return
-          setAttachments((previous) => previous.map((entry) => entry.key === item.key
-            ? { ...entry, document, status: 'processing' } : entry))
-        } catch (reason) {
-          if (controller.signal.aborted) return
-          setAttachments((previous) => previous.map((entry) => entry.key === item.key
-            ? { ...entry, status: 'failed', error: reason instanceof Error ? reason.message : '파일을 업로드하지 못했습니다.' } : entry))
-        }
+      for (const file of selected) {
+        const document = await uploadDocument(notice.id, file, controller.signal)
+        if (controller.signal.aborted) return
+        setAttachments((previous) => [...previous.filter((item) => item.id !== document.id), document])
       }
+    } catch (reason) {
+      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : '파일을 업로드하지 못했습니다.')
     } finally {
       if (!controller.signal.aborted) setUploading(false)
     }
   }
   const submit = async () => {
-    const sendable = attachments.filter((item) => item.document && !item.sent && item.status !== 'failed')
-    const attachmentText = sendable.map((item) => {
-      const file = item.document!
-      return `첨부파일: ${file.name}\n문서 ID: ${file.id} / 버전 ID: ${file.versionId}\n처리 상태: ${item.status === 'ready' ? '완료' : '처리 중 — 완료 후 초안 작성에 사용 가능'}`
-    }).join('\n\n')
-    const content = [draft.trim() || (sendable.length ? '첨부한 신청서 양식을 확인해 주세요.' : ''), attachmentText].filter(Boolean).join('\n\n')
-    if (!content || loading || sending || deleting) return
+    const attachmentText = attachments.map((file) =>
+      `첨부파일: ${file.name}\n문서 ID: ${file.id} / 버전 ID: ${file.versionId}`).join('\n\n')
+    const content = [draft.trim() || (attachments.length ? '첨부한 신청서 양식을 확인해 주세요.' : ''), attachmentText].filter(Boolean).join('\n\n')
+    if (!content || loading || uploading || sending || deleting) return
     if (content.length > 20000) {
       setError('첨부파일 정보를 포함한 메시지가 너무 깁니다. 내용을 줄이거나 파일을 나누어 전송해 주세요.')
       return
@@ -145,7 +101,7 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
       setMessages((previous) => [...previous, ...[message, message.assistantMessage]
         .filter((item) => !previous.some((m) => m.id === item.id))])
       setDraft('')
-      setAttachments((previous) => previous.map((item) => sendable.some((sent) => sent.key === item.key) ? { ...item, sent: true } : item))
+      setAttachments([])
       pending.current = null
     } catch (reason) {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : '메시지를 저장하지 못했습니다.')
@@ -172,7 +128,7 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
     }
   }
   const removeTurn = async (turnId: string) => {
-    if (sending || deleting || loadingOlder || loading) return
+    if (sending || uploading || deleting || loadingOlder || loading) return
     const controller = new AbortController()
     deleteController.current = controller
     setDeleting(turnId)
@@ -224,7 +180,7 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
               </time>
               {message.role === 'assistant' && <Button className="chat-turn-delete"
                 title="사용자 요청과 AI 답변을 함께 삭제" aria-label="이 요청과 답변 삭제"
-                disabled={sending || deleting !== null || loadingOlder || loading}
+                disabled={sending || uploading || deleting !== null || loadingOlder || loading}
                 onClick={() => { void removeTurn(turnId) }}>{deleting === turnId ? '삭제 중…' : '요청·답변 삭제'}</Button>}
             </article>)}
             </div>)}
@@ -234,22 +190,16 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
       {error && <div className="agent-chat-error" role="alert"><span>{error}</span><Button onClick={() => { setLoading(true); setError(''); setRevision((value) => value + 1) }}>기록 다시 불러오기</Button></div>}
       <form className="agent-chat-compose" onSubmit={(event) => { event.preventDefault(); void submit() }}>
         <input ref={fileInput} type="file" hidden multiple accept={DOCUMENT_UPLOAD_ACCEPT}
-          disabled={loading || uploading} aria-label="신청서 파일 선택"
+          disabled={loading || uploading || sending || deleting !== null} aria-label="신청서 파일 선택"
           onChange={(event) => { void attachFiles(event.target.files); event.target.value = '' }} />
-        {attachments.length > 0 && <ul className="chat-attachments" aria-label="첨부파일 처리 상태" aria-live="polite">
-          {attachments.map((item) => <li className={'chat-attachment-card ' + item.status} key={item.key}>
-            <span className="chat-attachment-icon"><Icon name="file" size={21} /></span>
-            <div className="chat-attachment-details">
-              {item.document ? <a href={item.document.downloadUrl} title={item.file.name}>{item.file.name}</a> : <strong title={item.file.name}>{item.file.name}</strong>}
-              <span>{item.status === 'uploading' ? '업로드 중' : item.status === 'processing' ? '문서 분석·임베딩 중' : item.status === 'ready' ? '사용 준비 완료' : '처리 실패'}{item.sent ? ' · 전송됨' : ''}</span>
-              {item.error && <small>{item.error}</small>}
-            </div>
-            {item.status === 'ready' && <span className="chat-attachment-check"><Icon name="check" size={15} /></span>}
-            <Button className="chat-attachment-remove" disabled={sending} aria-label={item.file.name + ' 첨부 목록에서 제거'}
-              title="목록에서 제거 (저장된 파일은 유지)"
-              onClick={() => setAttachments((previous) => previous.filter((entry) => entry.key !== item.key))}><Icon name="close" size={14} /></Button>
+        {attachments.length > 0 && <ul className="chat-attachments" aria-label="전송할 첨부파일">
+          {attachments.map((file) => <li key={file.id}>
+            <a href={file.downloadUrl}>{file.name}</a>
+            <Button disabled={sending || uploading} aria-label={file.name + ' 첨부 취소'}
+              onClick={() => setAttachments((previous) => previous.filter((item) => item.id !== file.id))}>×</Button>
           </li>)}
         </ul>}
+        {uploading && <p role="status">파일 업로드·처리 중입니다. 완료 후 전송할 수 있습니다.</p>}
         <label className="sr-only" htmlFor="agent-chat-input">이 공고의 에이전트에게 메시지</label>
         <textarea id="agent-chat-input" value={draft} maxLength={20000} rows={3} disabled={loading || sending}
           placeholder="이 공고에 대한 질문이나 요청을 적어주세요"
@@ -260,10 +210,10 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
               void submit()
             }
           }} />
-        <div className="chat-compose-toolbar"><Button className="chat-attach-button" disabled={loading || uploading} onClick={() => fileInput.current?.click()} title="상세 페이지와 동일한 파일 형식을 지원합니다">
-          <Icon name="paperclip" size={16} />{uploading ? '업로드 중…' : '파일 첨부'}</Button><span>Enter 전송 · Shift+Enter 줄바꿈</span><Button type="submit" className="chat-send" disabled={loading || sending || deleting !== null || (!draft.trim() && !attachments.some((item) => item.document && !item.sent && item.status !== 'failed'))} aria-label="메시지 전송"><Icon name="arrow" size={16} />{sending ? '답변 기다리는 중' : '전송'}</Button></div>
+        <div><Button disabled={loading || uploading || sending || deleting !== null} onClick={() => fileInput.current?.click()} title="상세 페이지와 동일한 파일 형식을 지원합니다">
+          <Icon name="upload" size={16} />{uploading ? '처리 중…' : '파일 첨부'}</Button><span>Enter 전송 · Shift+Enter 줄바꿈</span><Button type="submit" className="chat-send" disabled={loading || uploading || sending || deleting !== null || (!draft.trim() && !attachments.length)} aria-label="메시지 전송"><Icon name="arrow" size={16} />{sending ? '답변 기다리는 중' : '전송'}</Button></div>
       </form>
-      <p className="agent-chat-note">파일은 백그라운드에서 처리됩니다. 처리 중에도 대화할 수 있어요. 저장된 파일은 내 자료에서 확인할 수 있습니다.</p>
+      <p className="agent-chat-note">첨부파일은 이 공고의 내 자료에도 저장됩니다. 첨부 취소는 전송 목록에서만 제외합니다.</p>
     </section>
   )
 }

@@ -34,7 +34,7 @@ def snapshot(db,prep,*,verify_vectors=False):
         ((Document.source_type=='announcement')&(Document.announcement_id==prep.announcement_id))
     ).order_by(Document.id)).all()
     ready=completed_embedding_version_ids(db) if verify_vectors else None
-    result={'company':[],'notice':[],'recipe':'company-source-a-full-v6','generator':os.getenv('COMPANY_INFORMATION_MODEL') or os.getenv('LLM_MODEL_NAME','qwen3:1.7b'),'model':os.getenv('SUMMARY_EMBEDDING_MODEL','bge-m3:latest')}
+    result={'company':[],'notice':[],'recipe':'company-source-a-full-v5','generator':os.getenv('COMPANY_INFORMATION_MODEL') or os.getenv('LLM_MODEL_NAME','qwen3:1.7b'),'model':os.getenv('SUMMARY_EMBEDDING_MODEL','bge-m3:latest')}
     for doc,version in rows:
         if doc.name.lower().endswith('.zip'):continue
         result['company' if doc.source_type=='user_upload' else 'notice'].append({
@@ -82,7 +82,6 @@ def status_view(db,owner,announcement):
     return {'id':str(latest.id),'version':latest.version,'status':latest.status,'unitCount':latest.unit_count,
         'readyForDraft':good is not None,'availableDocumentId':str(good.id) if good else None,
         'stale':latest.snapshot_hash!=digest,'missingInformation':latest.missing_information,
-        'reviewItems':(latest.diagnostics or {}).get('selection_validation',{}).get('screening_unresolved',[]),
         'error':latest.error_message,'stage':(latest.diagnostics or {}).get('stage'),
         'progress':(latest.diagnostics or {}).get('progress', {'percent':0,'label':'처리 대기 중'} if latest.status=='queued' else {'percent':100,'label':'회사정보 준비 완료'} if latest.status=='ready' else None),
         'createdAt':latest.created_at.isoformat(),'finishedAt':latest.finished_at.isoformat() if latest.finished_at else None}
@@ -134,8 +133,7 @@ def publish(db,identifier,token,payload,evidence):
     from app.services.company_information.payload import valid_embedding,digest as input_digest
     valid_versions={x['version_id'] for x in job.snapshot['company']}
     missing=[]
-    requirements=[*payload.get('selection_validation',{}).get('requirements',[]),
-                  *payload.get('selection_validation',{}).get('screening_unresolved',[])]
+    requirements=payload.get('selection_validation',{}).get('requirements',[])
     for r in requirements:
         if r['status'] not in ('supported','not_applicable'):missing.append(r)
     for position,unit in enumerate(payload.get('units',[])):

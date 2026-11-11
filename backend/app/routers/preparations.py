@@ -85,45 +85,19 @@ async def upload(
     response: Response,
     file: UploadFile = File(...),
     relative_path: str | None = Form(None),
-    background_processing: bool = Form(False),
     user_id: UUID = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_async_db),
 ):
     private(response)
     try:
         return await run_pipeline(
-            db, upload_document, user_id, announcement_id, file, relative_path,
-            defer_processing=background_processing,
+            db, upload_document, user_id, announcement_id, file, relative_path
         )
     except (SQLAlchemyError, OSError, httpx.HTTPError, RuntimeError, ValueError):
         await db.rollback()
         raise HTTPException(
             503, "문서를 저장하거나 처리하지 못했습니다. 잠시 후 다시 시도해 주세요."
         ) from None
-
-
-@router.get("/{preparation_id}/files/{document_id}/status")
-def file_status(
-    preparation_id: UUID, document_id: UUID, response: Response,
-    user: User = Depends(get_current_user), db: Session = Depends(get_db),
-):
-    private(response)
-    row = db.execute(
-        select(Document, DocumentVersion).join(Preparation, Preparation.id == Document.preparation_id)
-        .join(DocumentVersion, (DocumentVersion.document_id == Document.id) & DocumentVersion.is_current.is_(True))
-        .where(Document.id == document_id, Document.preparation_id == preparation_id,
-               Document.owner_id == user.id, Preparation.owner_id == user.id,
-               Preparation.status != "archived", Document.deleted_at.is_(None), Document.source_type == "user_upload")
-    ).first()
-    if row is None:
-        raise HTTPException(404, "파일을 찾을 수 없습니다.")
-    document, version = row
-    job = db.scalar(select(ProcessingJob).where(
-        ProcessingJob.version_id == version.id, ProcessingJob.pipeline_version == "chat-upload-v1",
-        ProcessingJob.stage == "extract"))
-    return {"documentId": str(document.id), "versionId": str(version.id),
-            "status": job.status if job else version.extraction_status,
-            "error": "파일 처리에 실패했습니다. 파일을 확인하고 다시 첨부해 주세요." if job and job.status == "failed" else None}
 
 
 @router.get("/{preparation_id}/files/{document_id}")

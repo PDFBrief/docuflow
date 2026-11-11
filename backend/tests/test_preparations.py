@@ -132,68 +132,6 @@ class PreparationStorageTests(unittest.TestCase):
             data={"relative_path": relative or name},
         )
 
-    def background_upload(self):
-        self.client.put("/api/preparations/" + self.notices[0])
-        response = self.client.post(
-            "/api/preparations/" + self.notices[0] + "/documents",
-            files={"file": ("application.pdf", b"%PDF-background", "application/pdf")},
-            data={"background_processing": "true"},
-        )
-        self.assertEqual(response.status_code, 200, response.text)
-        return response.json()
-
-    def worker_factory(self):
-        return Session(bind=self.conn, join_transaction_mode="create_savepoint", expire_on_commit=False)
-
-    def test_background_upload_returns_without_extracting_and_worker_completes(self):
-        from app.services.chat_upload_worker import work_once
-        with patch("app.services.preparations.process_uploaded_version") as process:
-            doc = self.background_upload()
-            process.assert_not_called()
-        self.assertEqual(self.client.get(doc["downloadUrl"]).content, b"%PDF-background")
-        status_url = doc["downloadUrl"] + "/status"
-        self.assertEqual(self.client.get(status_url).json()["status"], "queued")
-        self.assertTrue(work_once(self.worker_factory))
-        self.assertEqual(self.client.get(status_url).json()["status"], "completed")
-        self.assertFalse(work_once(self.worker_factory))
-        self.owner = self.users[1]
-        self.assertEqual(self.client.get(status_url).status_code, 404)
-
-    def test_background_worker_retries_are_bounded(self):
-        from app.services.chat_upload_worker import work_once, now
-        from sqlalchemy import update
-        doc = self.background_upload()
-        for _ in range(3):
-            self.assertTrue(work_once(self.worker_factory, processor=lambda *args: (_ for _ in ()).throw(RuntimeError("fixture"))))
-            self.conn.execute(update(ProcessingJob).where(
-                ProcessingJob.version_id == uuid.UUID(doc["versionId"])
-            ).values(available_at=now()))
-        self.assertEqual(self.client.get(doc["downloadUrl"] + "/status").json()["status"], "failed")
-        self.assertFalse(work_once(self.worker_factory))
-        self.background_upload()
-        self.assertEqual(self.client.get(doc["downloadUrl"] + "/status").json()["status"], "queued")
-
-    def test_deleted_background_attachment_is_not_processed(self):
-        from app.services.chat_upload_worker import work_once
-        doc = self.background_upload()
-        self.assertEqual(self.client.delete(doc["downloadUrl"]).status_code, 204)
-        with patch("app.services.preparations.process_uploaded_version") as process:
-            work_once(self.worker_factory)
-            process.assert_not_called()
-        self.assertEqual(self.client.get(doc["downloadUrl"] + "/status").status_code, 404)
-
-    def test_replaced_background_version_is_cancelled(self):
-        from app.services.chat_upload_worker import work_once
-        doc = self.background_upload()
-        self.upload(body=b"%PDF-replacement", name="application.pdf")
-        with patch("app.services.preparations.process_uploaded_version") as process:
-            self.assertTrue(work_once(self.worker_factory))
-            process.assert_not_called()
-        status = self.conn.scalar(select(ProcessingJob.status).where(
-            ProcessingJob.version_id == uuid.UUID(doc["versionId"]),
-            ProcessingJob.pipeline_version == "chat-upload-v1"))
-        self.assertEqual(status, "cancelled")
-
     def test_save_is_idempotent_and_user_scoped(self):
         path = "/api/preparations/" + self.notices[0]
         first = self.client.put(path)

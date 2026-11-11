@@ -2,7 +2,6 @@
 
 from app.services.processing_diagnostics import diagnostic_stage, diagnosed
 
-from datetime import datetime, timezone
 import hashlib
 import logging
 import mimetypes
@@ -12,7 +11,7 @@ import re
 import tempfile
 import uuid
 from fastapi import HTTPException
-from sqlalchemy import delete, select, text, update
+from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert
 from app.models import (
     Announcement,
@@ -245,7 +244,7 @@ def validate_upload_path(filename, relative_path):
     return name, "/".join(parts), parts[:-1]
 
 
-def upload_document(db, owner_id, announcement_id, upload, relative_path, *, defer_processing=False):
+def upload_document(db, owner_id, announcement_id, upload, relative_path):
     name, relative, folders = validate_upload_path(upload.filename, relative_path)
     maximum = max(1, int(os.getenv("USER_UPLOAD_MAX_MB", "50"))) * 1024 * 1024
     incoming = storage_root() / "incoming"
@@ -363,23 +362,14 @@ def upload_document(db, owner_id, announcement_id, upload, relative_path, *, def
                 owner_id=owner_id,
                 version_id=version.id,
                 stage="extract",
-                pipeline_version="chat-upload-v1" if defer_processing else "document-v1",
+                pipeline_version="document-v1",
             )
             .on_conflict_do_nothing(
                 index_elements=["version_id", "stage", "pipeline_version"]
             )
         )
-        if defer_processing:
-            # An explicit re-upload may retry a failed/cancelled job; never reset running work.
-            db.execute(update(ProcessingJob).where(
-                ProcessingJob.version_id == version.id,
-                ProcessingJob.pipeline_version == "chat-upload-v1",
-                ProcessingJob.stage == "extract",
-                ProcessingJob.status.in_(["failed", "cancelled"]),
-            ).values(status="queued", attempt=0, cancel_requested=False,
-                     error_message=None, finished_at=None, available_at=datetime.now(timezone.utc)))
         extracted_now = version.full_text is None or not version.full_text.strip()
-        if extracted_now and not defer_processing:
+        if extracted_now:
             process_uploaded_version(
                 db,
                 version.id,
@@ -389,7 +379,7 @@ def upload_document(db, owner_id, announcement_id, upload, relative_path, *, def
                     else storage_path(version.storage_key)
                 ),
             )
-        if not extracted_now and not defer_processing:
+        if not extracted_now:
             from app.services.document_processing import ensure_document_embeddings
 
             ensure_document_embeddings(db, version, atomic=True)

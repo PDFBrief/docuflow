@@ -87,21 +87,6 @@ class APITests(unittest.TestCase):
         self.assertIn('not completed',item['content']);self.assertEqual(item['sourceRefs'][0]['version_id'],str(self.vid))
         self.assertEqual(self.client.post(self.url+'/search',json={'embedding':[1.,0.],'model':'wrong'}).status_code,422)
 
-    def test_unresolved_screening_is_reported_without_blocking_verified_units(self):
-        job,token=self.claimed();payload,evidence=self.payload()
-        unresolved=dict(status='screening_unresolved',requirement={'title':'Unclear form option'},reason='No grounded criteria after one retry')
-        payload['selection_validation']['screening_unresolved']=[unresolved]
-        payload['selection_validation']['ready_for_draft']=False
-        with self.factory() as db:
-            self.assertTrue(svc.publish(db,job,token,payload,evidence));db.commit()
-        result=self.client.get(self.url).json()
-        self.assertEqual(result['status'],'ready')
-        self.assertEqual(result['reviewItems'],[unresolved])
-        self.assertIn(unresolved,result['missingInformation'])
-        response=self.client.post(self.url+'/search',json={'embedding':[1.,0.],'model':'fixture'})
-        self.assertEqual(response.status_code,200)
-        self.assertIn(unresolved,response.json()['missingInformation'])
-
     def test_cross_owner_access_is_denied(self):
         self.ready();self.active=self.other
         self.assertEqual(self.client.get(self.url).status_code,404)
