@@ -76,7 +76,7 @@ export function CompanyInformationPanel({ noticeId, documents, uploading }: Prop
       {status?.readyForDraft && !status.stale && <p className="company-information-ready">초안 작성에 사용할 수 있습니다.
         {status.verificationCounts?.pending ? ' 미검증 후보는 자동 초안 검색에서 제외됩니다.' : status.missingInformation?.length ? ' 부족한 정보는 초안 작성 시 별도로 확인합니다.' : ''}</p>}
       {!!status?.reviewItems?.length && <p>미확인 항목 {status.reviewItems.length}개가 있습니다. 회사 자료에 정보가 없다는 뜻은 아닙니다.</p>}
-      {busy && <p role="status">관련 원문 선별·저장 및 한도 내 검증 중입니다. 이 화면을 닫아도 작업은 계속됩니다.</p>}
+      {busy && <p role="status">공고 관련 원문 검색 및 요구사항 검증 중입니다. 이 화면을 닫아도 작업은 계속됩니다.</p>}
       {status?.error && <p>{status.error}</p>}
       {error && <p role="alert">{error}</p>}
     </div>

@@ -416,37 +416,7 @@ def render_chain(args, sections, seeds):
     (args.output/'retrieval_review.md').write_text('\n\n'.join(lines)+'\n', encoding='utf-8')
 
 
-def initial_candidate_sections(reports, corpus, notices, top_k):
-    """Materialize actual stored-vector hits before any generation request."""
-    notice_map={str(row['id']):row for row in notices}
-    grouped={}
-    for report in reports:
-        for match in report.get('paragraph_matches',[]):
-            owner=str(match['owner_id']);pid=str(match['company_paragraph_id'])
-            notice=notice_map.get(str(match['notice_paragraph_id']))
-            if notice is None:continue
-            rows=[r for r in corpus if str(r['owner_id'])==owner and str(r['paragraph_id'])==pid
-                  and (not match.get('model') or r['model_name']==match['model'])]
-            if not rows:continue
-            row=rows[0]
-            score=float(match.get('similarity',0.))
-            if not math.isfinite(score):continue
-            key=(owner,str(notice['id']))
-            section=grouped.setdefault(key,{'owner_id':owner,'title':'공고 원문 관련 자료 / '+str(notice.get('document','')),
-                'requirement':{'category':'applicant_requirement','title':'공고 원문 관련 자료','query':notice['text'],
-                    'notice_ids':[str(notice['id'])],'requirement_quote':notice['text']},'source_hits':[],'evidence':[],'accepted':[]})
-            hit={**row,'cosine':score,'verification_status':'pending',
-                'relevance_review':{'relevance':'candidate','reason':'Stored notice/company paragraph embedding match'}}
-            existing=next((h for h in section['source_hits'] if str(h['paragraph_id'])==pid),None)
-            if existing is None:section['source_hits'].append(hit)
-            elif score>existing['cosine']:existing.update(hit)
-    for section in grouped.values():
-        section['source_hits']=sorted(section['source_hits'],key=lambda r:(-r['cosine'],str(r['paragraph_id'])))[:top_k]
-        section['evidence']=[reference(hit) for hit in section['source_hits']]
-    return list(grouped.values())
-
-
-def run_chain(reports, corpus, args, *, generate=None, embed=None, notice_corpus=None, progress=None, on_candidates=None):
+def run_chain(reports, corpus, args, *, generate=None, embed=None, notice_corpus=None, progress=None):
     if not corpus:
         raise ValueError('추가 검색용 전체 회사 단락 스냅샷이 없습니다. --remote-docuflow로 새 실행하세요.')
     generate = generate or (lambda stage, payload, schema: model_request(stage, payload, schema, args))
@@ -495,6 +465,7 @@ def run_chain(reports, corpus, args, *, generate=None, embed=None, notice_corpus
     outlines, expanded, sections, reviews, queries = [], [], [], [], []
     source_stats = {}
     coverage_reports = []
+    screening_cost={}
     notice_scope = 'all_paragraphs_in_announcement_attachments' if notice_corpus is not None else 'legacy_selected_notice_paragraphs_only'
     if notice_corpus is None:
         notice_corpus = list({str(r['notice_paragraph_id']): {'id': str(r['notice_paragraph_id']),
@@ -534,15 +505,6 @@ def run_chain(reports, corpus, args, *, generate=None, embed=None, notice_corpus
     save(args.output/'critic_history.json', [])
     checkpoint('running')
     try:
-        initial=initial_candidate_sections(reports,corpus,notice_corpus,args.top_k)
-        if initial:
-            payload,final_evidence,initial_errors=build_source_payload(initial,corpus,reports,embed,allow_candidates=True)
-            payload['selection_policy']='bounded_candidates_v1'
-            payload['selection_validation']={'ready_for_draft':False,'requirements':[{'requirement':section['requirement'],'status':'validation_incomplete','parts':[],'reason':'공고 분석 전 임베딩 검색 후보'} for section in initial]}
-            reviews.extend(initial_errors)
-            save(args.output/'candidate_information.json',payload)
-            export_payload(args.output,payload,final_evidence,reviews,state='running',preview=getattr(args,'preview_md',False))
-            if on_candidates:on_candidates(payload,final_evidence)
         for owner, sources in seeds.items():
             owned_versions = {str(r['notice_version_id']) for d in reports for r in d['paragraph_matches']
                               if str(r['owner_id']) == owner}
@@ -552,11 +514,21 @@ def run_chain(reports, corpus, args, *, generate=None, embed=None, notice_corpus
             scoped_notices = [r for r in notice_corpus if str(r.get('announcement_id', '')) in owned_announcements
                               or (not r.get('announcement_id') and str(r['version_id']) in owned_versions)]
             requirements = extract_requirements(scoped_notices, args, generate, reviews, progress=progress)
+            from app.services.company_information.validation import validate_requirements, ValidationPending, generation_model_key
+            screened=validate_requirements(requirements,scoped_notices,[],owner,args,generate,screen_only=True,
+                progress=(lambda _,done,total:progress('requirements',done,total)) if progress else None)
+            screening_cost[owner]=(screened['model_calls'],screened['elapsed_seconds'])
+            if screened['continuation_pending']:raise ValidationPending('남은 요구사항 질문을 자동 확인 중입니다.')
+            failures=[r for r in screened['requirements'] if r['status'] not in ('screened','not_applicable')]
+            if failures:raise ValueError('요구사항 질문 검증 실패: '+str(failures[0].get('reason','unknown')))
+            reviews.extend({'reason':'non_company_requirement','item':r['requirement']} for r in screened['requirements'] if r['status']=='not_applicable')
+            requirements=[{**r['requirement'],'query':r['question'],'_screened_verdict':r['screened_verdict'],'_screened_policy':'applicant-response-v5','_screened_model':generation_model_key()} for r in screened['requirements'] if r['status']=='screened']
+            if not requirements:raise ValueError('회사정보 검색에 사용할 구체적 요구사항을 확인하지 못했습니다.')
             outlines.append({'owner_id': owner, 'sections': requirements, 'notice_scope': notice_scope})
             checkpoint('running')
             for index, item in enumerate(requirements, 1):
                 if progress:progress('retrieval', index-1, len(requirements))
-                print(f'[관련 원문 검색 {index}/{len(requirements)}] {item["title"]}', flush=True)
+                print(f'[요구사항 검색·재정렬 {index}/{len(requirements)}] {item["title"]}', flush=True)
                 variants = list(dict.fromkeys([' '.join(item['query'].split()),
                     ' '.join((item['title']+' '+item['requirement_quote']).split())]))
                 if item.get('program_context'):
@@ -573,9 +545,8 @@ def run_chain(reports, corpus, args, *, generate=None, embed=None, notice_corpus
                         row['rrf_score'] += 1/(60+rank)
                         row['query_scores'].append({'query': query_text, 'cosine': hit['cosine'], 'rank': rank})
                 candidates = sorted(pool.values(), key=lambda h: (-h['rrf_score'], str(h['paragraph_id'])))[:max(args.top_k*2, 6)]
-                # Retrieval first: verification may review only these selected originals.
-                hits=[{**row,'relevance_review':{'relevance':'candidate','reason':'Embedding retrieval candidate'},'verification_status':'pending'} for row in candidates[:args.top_k]]
-                judgments=[]
+                hits, judgments = rerank_candidates(candidates, item, args, generate)
+                hits = hits[:args.top_k]
                 evidence = {h['paragraph_id']: reference(h) for h in hits}
                 refs = list(evidence.values())
                 if progress:progress('retrieval', index, len(requirements))
@@ -591,57 +562,50 @@ def run_chain(reports, corpus, args, *, generate=None, embed=None, notice_corpus
                 # The original paragraph is A's content. No draft/critic/rewrite calls.
                 checkpoint('running')
         from app.services.company_information.validation import validate_requirements, requirement_key
+        for owner in seeds:
+            owned_sections = [s for s in sections if s['owner_id'] == owner]
+            requirements = [s['requirement'] for s in owned_sections]
+            candidate_ids = {requirement_key(s['requirement']): [str(h['paragraph_id']) for h in s['source_hits']] for s in owned_sections}
+            original_calls=getattr(args,'validation_max_calls',6);original_seconds=getattr(args,'validation_seconds',90.)
+            spent_calls,spent_seconds=screening_cost[owner]
+            args.validation_max_calls=max(0,original_calls-spent_calls);args.validation_seconds=max(0,original_seconds-spent_seconds)
+            try:
+                coverage = validate_requirements(requirements, notice_corpus, corpus, owner, args, generate, candidates=candidate_ids, progress=progress)
+            finally:
+                args.validation_max_calls=original_calls;args.validation_seconds=original_seconds
+            coverage_reports.append({'owner_id': owner, **coverage})
+            for section, record in zip(owned_sections, coverage['requirements']):
+                section['candidate_source_hits'] = section['source_hits']
+                section['source_hits'] = []
+                section['coverage'] = record
+                section['requirement']['coverage_status'] = record['status']
+                for part in record.get('parts', []):
+                    if part['status'] not in ('supported', 'partial'):
+                        continue
+                    row = next((r for r in corpus if str(r['owner_id']) == owner and str(r['paragraph_id']) == part['source_id']
+                                and r['model_name'] == queries[0]['model'] and r['dimensions'] == queries[0]['dimensions']), None)
+                    if row is not None and row['paragraph_id'] not in [r['paragraph_id'] for r in section['source_hits']]:
+                        section['source_hits'].append({**row,'relevance_review':{'relevance':'direct' if part['status']=='supported' else 'partial',
+                            'reason':part['reason'], 'answer_quote':part['quote']}})
+                if record['status'] != 'supported':
+                    reviews.append({'reason':'requirement_not_fully_supported','owner_id':owner,'coverage':record})
+        if any(report.get('continuation_pending') for report in coverage_reports):
+            from app.services.company_information.validation import ValidationPending
+            checkpoint('validation_continuation_pending')
+            error=ValidationPending('검증 결과를 저장했습니다. 남은 항목을 자동으로 이어서 처리합니다.')
+            error.checkpoint_entries=sum(r.get('checkpoint_entries',0) for r in coverage_reports)
+            raise error
+        checkpoint('validating_information_coverage')
+        if progress:progress('storage', 0, 1)
+        checkpoint('assembling_original_source_units')
         expected = {'model': queries[0]['model'], 'dimensions': queries[0]['dimensions']} if queries else None
-        payload,final_evidence,unit_errors=build_source_payload(sections,corpus,reports,embed,expected=expected,allow_candidates=True)
-        payload['selection_policy']='bounded_candidates_v1'
-        payload['selection_validation']={'ready_for_draft':False,'requirements':[{'requirement':s['requirement'],'status':'validation_incomplete','parts':[],'reason':'선별 후보 검증 대기'} for s in sections]}
-        export_payload(args.output,payload,final_evidence,reviews,state='running',preview=getattr(args,'preview_md',False))
-        save(args.output/'candidate_information.json',payload)
-        if on_candidates:on_candidates(payload,final_evidence)
-        checkpoint('candidates_stored')
-        # A single persistent allowance for the entire job, including restarts.
-        configured_calls=getattr(args,'validation_max_calls',12)
-        configured_seconds=getattr(args,'validation_seconds',180.)
-        configured_attempts=getattr(args,'generation_attempts',1)
-        args.generation_attempts=1
-        used_calls=0
-        try:
-            for owner in seeds:
-                owned_sections=[s for s in sections if s['owner_id']==owner]
-                requirements=[s['requirement'] for s in owned_sections]
-                candidate_ids={requirement_key(s['requirement']):[str(h['paragraph_id']) for h in s['source_hits']] for s in owned_sections}
-                args.validation_max_calls=configured_calls
-                args.validation_seconds=configured_seconds
-                coverage=validate_requirements(requirements,notice_corpus,corpus,owner,args,generate,
-                    candidates=candidate_ids,progress=progress,selected_only=True)
-                used_calls+=coverage['model_calls']
-                coverage_reports.append({'owner_id':owner,**coverage})
-                for section,record in zip(owned_sections,coverage['requirements']):
-                    section['coverage']=record
-                    section['requirement']['coverage_status']=record['status']
-                    for hit in section['source_hits']:
-                        positives=[p for p in record.get('parts',[]) if p['status'] in ('supported','partial') and p['source_id']==str(hit['paragraph_id'])]
-                        if positives:
-                            hit['verification_status']='verified'
-                            hit['relevance_review']={'relevance':'direct' if positives[0]['status']=='supported' else 'partial',
-                                'reason':positives[0]['reason'],'answer_quote':positives[0]['quote']}
-                        elif record['status']=='not_applicable' or (record['status']=='not_found_in_selected_sources' and record['scan_complete']):
-                            hit['verification_status']='rejected'
-                        else:hit['verification_status']='pending'
-                    if record['status']!='supported':reviews.append({'reason':'candidate_verification_pending','owner_id':owner,'coverage':record})
-        finally:
-            args.validation_max_calls=configured_calls;args.validation_seconds=configured_seconds
-            args.generation_attempts=configured_attempts
-        checkpoint('verification_finished')
-        if progress:progress('storage',0,1)
-        payload,final_evidence,unit_errors=build_source_payload(sections,corpus,reports,embed,expected=expected,allow_candidates=True)
-        payload['selection_policy']='bounded_candidates_v1'
-        verified=sum(any(link.get('verification_status')=='verified' for link in u['requirement_links']) for u in payload['units'])
-        payload['selection_validation']={'ready_for_draft':verified>0,
-            'requirements':[r for report in coverage_reports for r in report['requirements']],
-            'extraction_incomplete':any(r.get('reason') in ('requirement_limit','notice_paragraphs_exceed_context','requirement_quote_not_in_notice','requirement_not_informative') for r in reviews),'continuation_pending':False,
-            'verification_limit_reached':any(r.get('verification_limit_reached') for r in coverage_reports),
-            'verification_calls':used_calls,'verified_units':verified}
+        payload, final_evidence, unit_errors = build_source_payload(sections, corpus, reports, embed, expected=expected)
+        payload['selection_validation'] = {'ready_for_draft': bool(coverage_reports) and all(r['ready_for_draft'] for r in coverage_reports),
+            'requirements': [r for report in coverage_reports for r in report['requirements']],
+            'continuation_pending': any(r.get('continuation_pending') for r in coverage_reports),
+            'extraction_incomplete': any(r.get('reason') in ('requirement_limit','notice_paragraphs_exceed_context','requirement_quote_not_in_notice','requirement_not_informative') for r in reviews)}
+        if payload['selection_validation']['extraction_incomplete']:
+            payload['selection_validation']['ready_for_draft'] = False
         reviews.extend(unit_errors)
         source_stats.update(unique_units=len(payload['units']),
             reused_vectors=sum(u['embedding_reused'] for u in payload['units']),
@@ -656,13 +620,13 @@ def run_chain(reports, corpus, args, *, generate=None, embed=None, notice_corpus
         from app.services.company_information.validation import ValidationPending
         import httpx
         if isinstance(error,(ValidationPending,httpx.TimeoutException,httpx.NetworkError,TimeoutError,ConnectionError)):
-            pending=error if isinstance(error,ValidationPending) else ValidationPending('모델 응답을 받지 못해 작업을 종료합니다. 저장된 원문 후보는 유지합니다.')
+            pending=error if isinstance(error,ValidationPending) else ValidationPending('모델 응답 지연으로 저장한 구간 다음부터 자동 재시도합니다.')
             pending.checkpoint_entries=len(list((args.output/'chain-cache').glob('*.json')))+len(list((args.output/'query-cache').glob('*.json')))
             for checkpoint_file in (args.output/'validation-checkpoints').glob('*.json'):
                 pending.checkpoint_entries+=len(json.loads(checkpoint_file.read_text(encoding='utf-8')))
-            export_payload(args.output,payload if 'payload' in locals() else empty,final_evidence if 'final_evidence' in locals() else {},reviews,state='failed',preview=getattr(args,'preview_md',False))
+            export_payload(args.output,empty,{},reviews,state='running',preview=getattr(args,'preview_md',False))
             raise pending
         reviews.append({'reason': 'chain_stopped', 'error': str(error)})
-        export_payload(args.output, payload if 'payload' in locals() else empty, final_evidence if 'final_evidence' in locals() else {}, reviews, state='failed', preview=getattr(args, 'preview_md', False))
+        export_payload(args.output, empty, {}, reviews, state='failed', preview=getattr(args, 'preview_md', False))
         checkpoint('failed')
         raise
