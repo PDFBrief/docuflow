@@ -55,8 +55,11 @@ def work_once(factory=None,processor=None):
             row=db.scalar(select(A).where(A.id==identifier,A.status=='running',A.locked_by==token).with_for_update())
             if row:
                 row.status='failed';row.locked_by=None;row.finished_at=now()
-                row.error_message=error.detail if hasattr(error,'detail') else ('회사정보 처리 미완료: '+str(error) if isinstance(error,ValueError) else '회사정보 생성 중 오류가 발생했습니다. 서버 진단을 확인해 주세요.')
-                row.diagnostics={**(row.diagnostics or {}),'stage':'failed','error_type':type(error).__name__}
+                from app.services.company_information.partial import WARNING
+                row.error_message=WARNING
+                row.diagnostics={**(row.diagnostics or {}),'stage':'failed','error_type':type(error).__name__,'incomplete':True,
+                    'generation_failure':{'error_type':type(error).__name__,'message':WARNING},
+                    'progress':{**(row.diagnostics or {}).get('progress',{}),'label':'오류로 중단 · 미완성 결과 확인 필요'}}
             db.commit()
     finally:
         stop.set();thread.join(timeout=5)

@@ -1,19 +1,40 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Doc } from '../../types/workspace'
 import { Button } from '../../components/common/Button'
-import { fetchCompanyInformation, prepareCompanyInformation } from '../../services/preparations'
-import type { CompanyInformationStatus } from '../../services/preparations'
+import { fetchCompanyInformation, prepareCompanyInformation, fetchCompanyInformationResult, companyInformationResultUrl } from '../../services/preparations'
+import type { CompanyInformationStatus, CompanyInformationResult } from '../../services/preparations'
 
 type Props = { noticeId: string; documents: Doc[]; uploading: boolean }
 const labels: Record<string, string> = {
   not_created: '회사정보를 준비해 주세요', queued: '회사정보 준비 대기 중', running: '회사정보를 준비하고 있습니다',
-  ready: '회사정보 준비 완료', needs_review: '회사정보 준비 종료 · 근거 확인 필요', failed: '회사정보 준비에 실패했습니다',
+  ready: '회사정보 준비 완료', needs_review: '회사정보 준비 종료 · 근거 확인 필요', failed: '오류로 인해 완성되지 않은 문서입니다',
   superseded: '자료가 변경되어 다시 준비해야 합니다',
 }
 
 export function CompanyInformationPanel({ noticeId, documents, uploading }: Props) {
   const [status, setStatus] = useState<CompanyInformationStatus | null>(null)
   const [error, setError] = useState('')
+  const [result, setResult] = useState<CompanyInformationResult | null>(null)
+  const [loadingResultId, setLoadingResultId] = useState<string | null>(null)
+  const loadingResult = loadingResultId !== null && loadingResultId === status?.resultDocumentId
+  const resultRequest = useRef<AbortController | null>(null)
+  useEffect(() => {
+    resultRequest.current?.abort()
+    return () => resultRequest.current?.abort()
+  }, [noticeId, status?.id])
+  async function showResult() {
+    if (!status?.resultDocumentId || loadingResult) return
+    const controller = new AbortController(); resultRequest.current?.abort(); resultRequest.current = controller
+    setLoadingResultId(status.resultDocumentId); setError('')
+    try {
+      const value = await fetchCompanyInformationResult(noticeId, status.resultDocumentId, controller.signal)
+      if (!controller.signal.aborted) setResult(value)
+    } catch (reason) {
+      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : '미완성 결과를 불러오지 못했습니다.')
+    } finally {
+      if (!controller.signal.aborted) setLoadingResultId(null)
+    }
+  }
   const [submitting, setSubmitting] = useState(false)
   const request = useRef<AbortController | null>(null)
   const submission = useRef<AbortController | null>(null)
@@ -74,11 +95,21 @@ export function CompanyInformationPanel({ noticeId, documents, uploading }: Prop
         {status.progress?.processed_batches !== undefined && <small>원문 묶음 처리 {status.progress.processed_batches}개 · 현재 확인된 검사 대상 {status.progress.known_batches ?? 0}개</small>}
       </div>}
       {status?.verificationCounts ? <small>저장된 원문 {status.unitCount}개 · 검증된 근거 {status.verificationCounts.verified}개 · 미검증 후보 {status.verificationCounts.pending}개 · 제외 {status.verificationCounts.rejected}개</small> : status?.unitCount ? <small>저장된 정보 {status.unitCount}개</small> : null}
-      {status?.readyForDraft && !status.stale && <p className="company-information-ready">초안 작성에 사용할 수 있습니다.
+      {status?.readyForDraft && status.status !== 'failed' && !status.stale && <p className="company-information-ready">초안 작성에 사용할 수 있습니다.
         {status.verificationCounts?.pending ? ' 미검증 후보는 자동 초안 검색에서 제외됩니다.' : status.missingInformation?.length ? ' 부족한 정보는 초안 작성 시 별도로 확인합니다.' : ''}</p>}
       {!!status?.reviewItems?.length && <p>미확인 항목 {status.reviewItems.length}개가 있습니다. 회사 자료에 정보가 없다는 뜻은 아닙니다.</p>}
       {busy && <p role="status">공고 관련 원문 검색 및 요구사항 검증 중입니다. 이 화면을 닫아도 작업은 계속됩니다.</p>}
       {status?.error && <p>{status.error}</p>}
+      {status?.status === 'failed' && status.resultDocumentId && <div className="company-information-incomplete" role="status">
+        <p>오류 발생 전까지의 결과입니다. 미검증 후보가 포함될 수 있으며, 완성된 문서로 취급하지 않습니다.</p>
+        <div className="company-information-result-actions">
+          <Button className="explorer-button" onClick={() => { void showResult() }} disabled={loadingResult}>
+            {loadingResult ? '불러오는 중…' : '미완성 문서 내용 보기'}
+          </Button>
+          <a href={companyInformationResultUrl(noticeId, status.resultDocumentId) + '.md'}>미완성 문서 다운로드</a>
+        </div>
+        {result?.id === status.resultDocumentId && <pre className="company-information-result" aria-label="오류로 미완성된 회사정보 문서">{result.content}</pre>}
+      </div>}
       {error && <p role="alert">{error}</p>}
     </div>
     <Button className="explorer-button filled" onClick={() => { void prepare() }}

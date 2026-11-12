@@ -37,6 +37,9 @@ export type CompanyInformationStatus = {
   id?: string
   version?: number
   status: 'not_created' | 'queued' | 'running' | 'ready' | 'needs_review' | 'failed' | 'superseded'
+  incomplete?: boolean
+  partialResultAvailable?: boolean
+  resultDocumentId?: string
   readyForDraft: boolean
   availableDocumentId?: string | null
   stale: boolean
@@ -62,4 +65,12 @@ export type UploadProcessingStatus = {
 }
 export function fetchUploadStatus(downloadUrl: string, signal: AbortSignal) {
   return request<UploadProcessingStatus>(downloadUrl + '/status', { signal })
+}
+
+export type CompanyInformationResult = { id: string; status: string; incomplete: boolean; content: string; warning: string | null; unitCount: number }
+export function companyInformationResultUrl(noticeId: string, documentId: string) {
+  return `/api/preparations/${encodeURIComponent(noticeId)}/company-information/${encodeURIComponent(documentId)}/result`
+}
+export function fetchCompanyInformationResult(noticeId: string, documentId: string, signal: AbortSignal) {
+  return request<CompanyInformationResult>(companyInformationResultUrl(noticeId, documentId), { signal })
 }

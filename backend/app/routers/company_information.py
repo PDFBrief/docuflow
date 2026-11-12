@@ -3,6 +3,8 @@
 from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel, Field, ConfigDict
 from sqlalchemy.orm import Session
+from uuid import UUID
+from fastapi.responses import PlainTextResponse
 from app.core.auth import validate_auth_origin
 from app.dependencies import get_current_user, get_db
 from app.services import company_information_service as service
@@ -65,3 +67,17 @@ def search(
     return service.search_units(
         db, user.id, announcement_id, request.embedding, request.model, request.limit
     )
+
+
+@router.get('/{announcement_id}/company-information/{document_id}/result')
+def result(announcement_id:str,document_id:UUID,response:Response,user=Depends(get_current_user),db:Session=Depends(get_db)):
+    private(response)
+    return service.result_view(db,user.id,announcement_id,document_id)
+
+
+@router.get('/{announcement_id}/company-information/{document_id}/result.md')
+def download_result(announcement_id:str,document_id:UUID,user=Depends(get_current_user),db:Session=Depends(get_db)):
+    value=service.result_view(db,user.id,announcement_id,document_id)
+    return PlainTextResponse(value['content'],media_type='text/markdown',headers={
+        'Content-Disposition':'attachment; filename="company-information-'+('incomplete' if value['incomplete'] else 'complete')+'.md"',
+        'Cache-Control':'no-store','Vary':'Cookie','X-Content-Type-Options':'nosniff'})

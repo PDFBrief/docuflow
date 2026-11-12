@@ -48,9 +48,10 @@ class WorkBudget:
         elif phase == 'repair':
             capacity = min(capacity, limits['repair'] - calls.get(phase, 0))
         seconds = limits['seconds'] - self.elapsed()
-        # Early stages may not consume the final three minutes of verification.
-        if phase in ('screening', 'repair', 'rerank'):
-            seconds = min(seconds, max(0., min(120., limits['seconds'] * .4) - self.elapsed()))
+        # Reserve time for later phases: defaults 45s screening / 15s repair /
+        # 60s reranking / 180s evidence. Unused earlier time flows forward.
+        protected = {'screening': .85, 'repair': .8, 'rerank': .6}.get(phase, 0.)
+        seconds = max(0., seconds - limits['seconds'] * protected)
         return max(0, capacity), max(0., seconds)
 
     def log_fields(self, phase):

@@ -8,6 +8,14 @@ from .validation import coverage_schema, evidence_schema, generation_model_key
 
 
 def run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus, progress=None):
+    try:
+        return _run_bounded_chain(reports,corpus,args,generate=generate,embed=embed,notice_corpus=notice_corpus,progress=progress)
+    except Exception as error:
+        from .partial import failed_result
+        return failed_result(reports,corpus,args,error,state={'owners':{}} if 'Bounded A input changed' in str(error) else None)
+
+
+def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus, progress=None):
     from .builder import (extract_requirements, save, search, reference, fitted_batches,
                           outline_options, request_size, rerank_candidates)
     from .screening import screen_requirements
@@ -27,6 +35,7 @@ def run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus, 
     save(args.output/'notice_corpus.json', notice_corpus)
     save(args.output/'paragraph_corpus.json', corpus)
     reviews = []
+    generation_errors=state.setdefault('generation_errors',[])
     callback=progress
     budget=None
     def progress(stage,completed,total):
@@ -53,7 +62,10 @@ def run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus, 
                 invocations.append(stage)
                 with operation(args,stage,timeout=(getattr(args,'request_timeout_seconds',None) * getattr(args,'generation_attempts',2)) if getattr(args,'request_timeout_seconds',None) else None,
                                max_attempts=getattr(args,'generation_attempts',2),notice_fragments=len(payload.get('announcement_sources',[])),budget_exempt=True):
-                    return generate(stage,payload,schema)
+                    try:return generate(stage,payload,schema)
+                    except Exception as error:
+                        error.company_stage=stage
+                        raise
             owned['requirements'] = extract_requirements(scoped, args, extract_generate, reviews, progress)
             owned['extraction_metrics']={'elapsed_seconds':time.monotonic()-started,'invocations':len(invocations),
                                          'note':'Includes cached responses; excluded from downstream work budget'}
@@ -104,6 +116,7 @@ def run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus, 
             for index, item in enumerate(owned['screened']):
                 requirement = item['requirement']
                 if item['status'] != 'screened':
+                    if item['status']=='screening_unresolved':generation_errors.append({'stage':'screening','error_type':'InvalidModelResponse'})
                     records.append({**{k:item[k] for k in ('budget_stop','blocked_stage','initial_error') if k in item},
                                     'requirement': requirement, 'status': item['status'], 'parts': [],
                                     'reason': item.get('reason', ''), 'scan_complete': False})
@@ -115,6 +128,7 @@ def run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus, 
                     try:
                         vector = bounded_embed(query)
                     except Exception as error:
+                        if not isinstance(error,BudgetLimit):generation_errors.append({'stage':'embedding','error_type':type(error).__name__})
                         records.append({'requirement': requirement, 'status': 'budget_exhausted' if isinstance(error,BudgetLimit) else 'validation_error',
                                         'parts': [], 'reason': str(error), 'scan_complete': False})
                         continue
@@ -129,18 +143,19 @@ def run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus, 
                         key = ' '.join(hit['content'].split())
                         if key not in seen:
                             candidates.append(hit); seen.add(key)
-                    if budget.remaining('rerank')[0] and budget.remaining('rerank')[1]:
-                        try:
-                            ranked, _ = rerank_candidates(candidates, requirement, args, checked)
-                            ordered = {str(r['paragraph_id']): r for r in ranked + candidates}
-                            candidates = list(ordered.values())
-                        except BudgetLimit:
-                            pass
                     task.update(candidates=candidates[:6], question=query, required_parts=item['required_parts'],
                                 initial_source_ids=[str(r['paragraph_id']) for r in candidates[:6]])
                     save(state_path, state)
                     emit(args,'retrieval','candidates_selected',requirement_index=index+1,requirements_total=len(owned['screened']),
                          candidates=len(task['candidates']),**budget.log_fields('coverage'))
+                from .reranking import rerank
+                task['candidates'],ranked=rerank(task['candidates'],requirement,args,budget,generate,
+                    state=task.setdefault('rerank',{}),persist=lambda:save(state_path,state))
+                save(state_path,state)
+                if ranked['status']=='failed':
+                    failure={'stage':'rerank','error_type':(ranked.get('errors') or [{'type':'InterruptedRerank'}])[-1]['type'],
+                             'requirement_index':index,'owner_id':owner}
+                    if failure not in generation_errors:generation_errors.append(failure)
                 section['_task'] = task
                 sections.append(section)
         save(args.output/'query_embeddings.json', queries)
@@ -217,11 +232,13 @@ def run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus, 
                 blocked = True
             except Exception as error:
                 task['error'] = str(error); task['done'] = True
+                generation_errors.append({'stage':'validation','error_type':type(error).__name__})
             save(state_path, state)
             if progress: progress('validation', sum(s['_task']['done'] for s in sections), len(sections))
             if not task['done'] and not blocked and (not queue or queue[0] is not section): queue.append(section)
         for section in sections:
             task = section.pop('_task')
+            section['_rerank_status']=task.get('rerank',{}).get('status','skipped')
             parts = list(task['best'].values())
             supported = all(task['best'].get(p, {}).get('status') == 'supported' for p in task['required_parts'])
             status = 'supported' if supported else 'validation_error' if task.get('error') else 'partial' if parts else 'missing_evidence' if task['done'] else 'budget_exhausted'
@@ -239,15 +256,23 @@ def run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus, 
         expected = state.get('expected')
         payload, evidence, errors = build_source_payload(sections, corpus, reports, bounded_embed, expected=expected)
         payload['selection_validation'] = {'policy': 'bounded-v1', 'terminal': True,
-            'requirements': records, 'ready_for_draft': bool(records) and all(r['status'] in ('supported','not_applicable') for r in records),
+            'requirements': records, 'ready_for_draft': bool(records) and all(r['status'] in ('supported','not_applicable') for r in records) and all(s.get('_rerank_status') in ('completed','not_applicable') for s in sections),
             'screening_unresolved': [r for r in records if r['status']=='screening_unresolved'],
             'extraction_incomplete': any(r.get('reason') in ('notice_paragraphs_exceed_context','requirement_quote_not_in_notice') for r in reviews),
             'continuation_pending': False, 'budget': budget.data,
+            'rerank_complete':all(s['_rerank_status'] in ('completed','not_applicable') for s in sections),
+            'rerank_results':[{'status':s['_rerank_status'],'topic':s['title']} for s in sections],
             'outcome': 'completed' if payload['units'] and records and all(r['status'] in ('supported','not_applicable') for r in records) else 'partial' if payload['units'] else 'needs_input'}
         reviews.extend(errors)
+        if errors:generation_errors.append({'stage':'assembly','error_type':'InvalidSourceOrEmbedding'})
         reviews.extend({'reason': 'bounded_requirement_unresolved', 'coverage': r} for r in records if r['status'] not in ('supported','not_applicable'))
         save(args.output/'requirement_coverage.json', records)
         save(args.output/'bounded-state.json', state)
+        if generation_errors:
+            from .partial import failed_result
+            error=RuntimeError('Document generation did not complete');error.company_stage=generation_errors[0]['stage']
+            error.company_error_type=generation_errors[0]['error_type']
+            return failed_result(reports,corpus,args,error,existing=(payload,evidence),state=state)
         with operation(args,'storage',snapshot=lambda:budget.log_fields('coverage')):
             result = export_payload(args.output, payload, evidence, reviews, state='completed_with_review_items' if reviews else 'completed', preview=getattr(args,'preview_md',False))
         emit(args,'storage','result',units=len(payload['units']),requirements=len(records),

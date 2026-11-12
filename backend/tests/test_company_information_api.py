@@ -102,6 +102,44 @@ class APITests(unittest.TestCase):
         self.assertEqual(response.status_code,200)
         self.assertIn(unresolved,response.json()['missingInformation'])
 
+    def test_failed_partial_is_persisted_downloadable_and_excluded_from_search(self):
+        from app.services.company_information.partial import WARNING
+        job,token=self.claimed();payload,evidence=self.payload()
+        payload['generation_failure']={'stage':'rerank','error_type':'ReadTimeout','message':WARNING}
+        payload['units'][0]['requirement_links']=[{'verification_status':'pending'}]
+        with self.factory() as db:
+            self.assertTrue(svc.publish(db,job,token,payload,evidence));db.commit()
+            self.assertEqual(db.get(A,job).status,'failed')
+            self.assertEqual(db.scalar(select(func.count()).select_from(Unit).where(Unit.document_id==job)),1)
+        state=self.client.get(self.url).json();self.assertTrue(state['incomplete']);self.assertFalse(state['readyForDraft'])
+        content=self.client.get(self.url+'/'+str(job)+'/result')
+        self.assertEqual(content.status_code,200);self.assertIn(WARNING,content.json()['content'])
+        self.assertIn(payload['units'][0]['body'],content.json()['content'])
+        download=self.client.get(self.url+'/'+str(job)+'/result.md')
+        self.assertEqual(download.status_code,200);self.assertIn('attachment',download.headers['content-disposition'])
+        self.assertIn(WARNING,download.text)
+        self.assertEqual(self.client.post(self.url+'/search',json={'embedding':[1.,0.],'model':'fixture'}).status_code,409)
+        self.active=self.other
+        self.assertEqual(self.client.get(self.url+'/'+str(job)+'/result').status_code,404)
+        self.assertEqual(self.client.get(self.url+'/'+str(job)+'/result.md').status_code,404)
+
+    def test_worker_materializes_available_sources_when_builder_crashes(self):
+        self.client.post(self.url)
+        with self.factory() as db:body=db.get(DocumentParagraph,self.pid).content
+        report={'document_id':str(self.did),'paragraph_matches':[{'owner_id':str(self.owner),'company_paragraph_id':str(self.pid)}]}
+        corpus=[dict(owner_id=str(self.owner),document_id=str(self.did),version_id=str(self.vid),paragraph_id=str(self.pid),
+                     name='source.pdf',page_number=1,paragraph_index=0,content=body,embedding_text=body,model_name='fixture',dimensions=2,vector=[1.,0.])]
+        def crash(*args,**kwargs):raise RuntimeError('fixture builder crash')
+        with tempfile.TemporaryDirectory() as directory,patch('app.services.notice_store.storage_root',return_value=Path(directory)), \
+             patch('app.services.company_information.retrieval.hierarchical_compare',return_value=report), \
+             patch('app.services.company_information.builder.load_corpus',return_value=corpus), \
+             patch('app.services.company_information.builder.load_notice_corpus',return_value=[]):
+            self.assertTrue(work_once(self.factory,processor=lambda identifier,token,factory:svc.process_job(identifier,token,factory,builder=crash)))
+        state=self.client.get(self.url).json()
+        self.assertEqual(state['status'],'failed');self.assertEqual(state['unitCount'],1)
+        result=self.client.get(self.url+'/'+state['id']+'/result').json()
+        self.assertIn(body,result['content']);self.assertTrue(result['incomplete'])
+
     def test_cross_owner_access_is_denied(self):
         self.ready();self.active=self.other
         self.assertEqual(self.client.get(self.url).status_code,404)
