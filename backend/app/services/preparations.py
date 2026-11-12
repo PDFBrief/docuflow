@@ -608,6 +608,17 @@ def _table_rows_to_list(block: TableBlock):
     ]
 
 
+def _remove_null_characters(value):
+    """Remove NULs that PostgreSQL text and JSONB cannot store."""
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, list):
+        return [_remove_null_characters(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _remove_null_characters(item) for key, item in value.items()}
+    return value
+
+
 # 오류 확인용 코드: 단계별 식별자·소요 시간·원래 예외를 기록한다.
 @diagnosed("extract_and_store_blocks")
 def save_document_blocks(
@@ -732,6 +743,12 @@ def save_document_blocks(
             content = str(block)
             extraction_method = "direct"
             table_data = None
+
+        # Apply at the storage boundary to cover direct extraction, tables,
+        # fresh/cached OCR, and the full text/chunks derived from these rows.
+        content = _remove_null_characters(content)
+        table_data = _remove_null_characters(table_data)
+        locator = _remove_null_characters(locator)
 
         page_number = None
         if getattr(block, "page_index", None) is not None:
