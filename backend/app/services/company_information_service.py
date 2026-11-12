@@ -34,7 +34,7 @@ def snapshot(db,prep,*,verify_vectors=False):
         ((Document.source_type=='announcement')&(Document.announcement_id==prep.announcement_id))
     ).order_by(Document.id)).all()
     ready=completed_embedding_version_ids(db) if verify_vectors else None
-    result={'company':[],'notice':[],'recipe':'company-source-a-bounded-v7','generator':os.getenv('COMPANY_INFORMATION_MODEL') or os.getenv('LLM_MODEL_NAME','qwen3:1.7b'),'model':os.getenv('SUMMARY_EMBEDDING_MODEL','bge-m3:latest'),
+    result={'company':[],'notice':[],'recipe':'company-source-a-bounded-v8','generator':os.getenv('COMPANY_INFORMATION_MODEL') or os.getenv('LLM_MODEL_NAME','qwen3:1.7b'),'model':os.getenv('SUMMARY_EMBEDDING_MODEL','bge-m3:latest'),
             'budget_policy':{'enabled':os.getenv('COMPANY_INFORMATION_BOUNDED_VALIDATION','true'),
                              'calls':int(os.getenv('COMPANY_INFORMATION_WORK_MAX_CALLS','30')),
                              'seconds':float(os.getenv('COMPANY_INFORMATION_WORK_SECONDS','300'))}}

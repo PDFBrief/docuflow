@@ -4,7 +4,10 @@ import time
 
 
 class BudgetLimit(ValueError):
-    pass
+    def __init__(self, message, *, phase=None, kind=None):
+        super().__init__(message)
+        self.phase, self.kind = phase, kind
+
 
 
 class WorkBudget:
@@ -72,7 +75,10 @@ class WorkBudget:
         if count <= 0 or seconds <= 0:
             self.data['last_limit'] = phase; self.save()
             emit(self.args,stage,'limit_reached',**self.log_fields(phase))
-            raise BudgetLimit('작업의 호출 또는 시간 한도에 도달했습니다: ' + phase)
+            kind = ('total_calls' if sum(self.data['calls'].values()) >= self.data['limits']['calls']
+                    else 'total_time' if self.elapsed() >= self.data['limits']['seconds']
+                    else 'stage_calls' if count <= 0 else 'stage_time')
+            raise BudgetLimit('작업의 호출 또는 시간 한도에 도달했습니다: ' + phase, phase=phase, kind=kind)
         old_timeout = getattr(self.args, 'request_timeout_seconds', None)
         old_attempts = getattr(self.args, 'generation_attempts', 1)
         self.args.request_timeout_seconds = min(old_timeout or 45., seconds, 45.)

@@ -52,7 +52,7 @@ class BudgetTests(unittest.TestCase):
 
 
 class BoundedPipelineTests(unittest.TestCase):
-    def run_case(self, mode):
+    def run_case(self, mode, screening_budget=False):
         reports,corpus=fixture(); calls=[]
         notices=[dict(id='n1',version_id='nv',text='Describe the proposed company activity.')]
         def generate(stage,payload,schema):
@@ -67,7 +67,19 @@ class BoundedPipelineTests(unittest.TestCase):
             self.fail(stage)
         with tempfile.TemporaryDirectory() as folder:
             args=NS(output=Path(folder),bounded_validation=True,top_k=3,generation_context=20000,chain_max_sections=8,validation_max_calls=12,validation_seconds=180,generation_attempts=2)
-            result=run_chain(reports,corpus,args,generate=generate,embed=lambda q:dict(model='fixture',dimensions=2,embedding=[0.,1.]),notice_corpus=notices)
+            if screening_budget:
+                from unittest.mock import patch
+                from app.services.company_information.screening import screen_requirements as original
+                def with_unchecked(*values, **kwargs):
+                    response=original(*values, **kwargs)
+                    response['requirements'].append(dict(requirement={**response['requirements'][0]['requirement'],'title':'Not inspected'},
+                        status='budget_exhausted',reason='screening budget exhausted',blocked_stage='screening',
+                        budget_stop={'phase':'screening','kind':'stage_calls','reason':'screening budget exhausted'}))
+                    return response
+                with patch('app.services.company_information.screening.screen_requirements',side_effect=with_unchecked):
+                    result=run_chain(reports,corpus,args,generate=generate,embed=lambda q:dict(model='fixture',dimensions=2,embedding=[0.,1.]),notice_corpus=notices)
+            else:
+                result=run_chain(reports,corpus,args,generate=generate,embed=lambda q:dict(model='fixture',dimensions=2,embedding=[0.,1.]),notice_corpus=notices)
             first_calls=list(calls)
             run_chain(reports,corpus,args,generate=generate,embed=lambda q:dict(model='fixture',dimensions=2,embedding=[0.,1.]),notice_corpus=notices)
             self.assertEqual(calls,first_calls,'Restart should reuse extraction and inference results')
@@ -127,3 +139,14 @@ class BoundedPipelineTests(unittest.TestCase):
         self.assertEqual(len(inspected),9)
         self.assertEqual(result['selection_validation']['requirements'][0]['additional_searches'],1)
         self.assertNotIn('p24',inspected)
+
+    def test_screening_budget_metadata_survives_assembly_and_good_evidence_still_publishes(self):
+        result,_=self.run_case('full',screening_budget=True)
+        self.assertTrue(result['units'])
+        assessment=result['selection_validation']
+        self.assertFalse(assessment['continuation_pending'])
+        self.assertFalse(assessment['ready_for_draft'])
+        stopped=next(r for r in assessment['requirements'] if r['requirement']['title']=='Not inspected')
+        self.assertEqual(stopped['status'],'budget_exhausted')
+        self.assertEqual(stopped['budget_stop']['phase'],'screening')
+        self.assertEqual(stopped['blocked_stage'],'screening')

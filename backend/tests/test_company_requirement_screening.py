@@ -89,3 +89,51 @@ class ScreeningTests(unittest.TestCase):
         def generate(*args): self.fail('Invalid source must not reach the model')
         result=self.run_screen([{**self.req,'requirement_quote':'invented'}],self.notices,generate)
         self.assertEqual(result['requirements'][0]['status'],'invalid_requirement')
+
+    def test_screening_budget_stop_does_not_enter_repair_or_dispatch_more_items(self):
+        from app.services.company_information.budget import BudgetLimit
+        calls=[]
+        def generate(stage,payload,schema):
+            calls.append((stage,payload))
+            raise BudgetLimit('screening allowance exhausted',phase='screening',kind='stage_calls')
+        requirements=[{**self.req,'title':str(i)} for i in range(9)]
+        result=self.run_screen(requirements,self.notices,generate)
+        self.assertEqual(len(calls),1)
+        self.assertEqual(result['model_calls'],0)
+        self.assertFalse(result['continuation_pending'])
+        for record in result['requirements']:
+            self.assertEqual(record['status'],'budget_exhausted')
+            self.assertEqual(record['budget_stop']['phase'],'screening')
+            self.assertNotIn('rechecked',record)
+        resumed=self.run_screen(requirements,self.notices,generate)
+        self.assertEqual(len(calls),1)
+
+    def test_repair_budget_stop_preserves_error_and_allows_fresh_screening(self):
+        from app.services.company_information.budget import BudgetLimit
+        calls=[]
+        def generate(stage,payload,schema):
+            calls.append((stage,payload))
+            if 'previous_answer' in payload:
+                raise BudgetLimit('repair allowance exhausted',phase='repair',kind='stage_calls')
+            if stage=='requirement_check_batch':
+                first=payload['items'][0]['id']=='0'
+                return {'judgments':[{'id':row['id'],'verdict':verdict(required_parts=[] if first else ['P1'])} for row in payload['items']]}
+            return verdict()
+        result=self.run_screen([{**self.req,'title':str(i)} for i in range(9)],self.notices,generate)
+        self.assertEqual(sum('previous_answer' in payload for _,payload in calls),1)
+        self.assertEqual([r['status'] for r in result['requirements']],['budget_exhausted']*4+['screened']*5)
+        self.assertIn('nonempty',result['requirements'][0]['initial_error'])
+        self.assertFalse(result['continuation_pending'])
+
+    def test_global_stop_during_repair_also_stops_fresh_screening(self):
+        from app.services.company_information.budget import BudgetLimit
+        calls=[]
+        def generate(stage,payload,schema):
+            calls.append(stage)
+            if 'previous_answer' in payload:
+                raise BudgetLimit('total budget exhausted',phase='repair',kind='total_calls')
+            return {'judgments':[{'id':row['id'],'verdict':verdict(required_parts=[])} for row in payload['items']]}
+        result=self.run_screen([{**self.req,'title':str(i)} for i in range(9)],self.notices,generate)
+        self.assertEqual(len(calls),2)
+        self.assertTrue(all(r['status']=='budget_exhausted' for r in result['requirements']))
+        self.assertTrue(all(r['budget_stop']['kind']=='total_calls' for r in result['requirements']))
