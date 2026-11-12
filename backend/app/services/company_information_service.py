@@ -34,7 +34,10 @@ def snapshot(db,prep,*,verify_vectors=False):
         ((Document.source_type=='announcement')&(Document.announcement_id==prep.announcement_id))
     ).order_by(Document.id)).all()
     ready=completed_embedding_version_ids(db) if verify_vectors else None
-    result={'company':[],'notice':[],'recipe':'company-source-a-full-v6','generator':os.getenv('COMPANY_INFORMATION_MODEL') or os.getenv('LLM_MODEL_NAME','qwen3:1.7b'),'model':os.getenv('SUMMARY_EMBEDDING_MODEL','bge-m3:latest')}
+    result={'company':[],'notice':[],'recipe':'company-source-a-bounded-v7','generator':os.getenv('COMPANY_INFORMATION_MODEL') or os.getenv('LLM_MODEL_NAME','qwen3:1.7b'),'model':os.getenv('SUMMARY_EMBEDDING_MODEL','bge-m3:latest'),
+            'budget_policy':{'enabled':os.getenv('COMPANY_INFORMATION_BOUNDED_VALIDATION','true'),
+                             'calls':int(os.getenv('COMPANY_INFORMATION_WORK_MAX_CALLS','30')),
+                             'seconds':float(os.getenv('COMPANY_INFORMATION_WORK_SECONDS','300'))}}
     for doc,version in rows:
         if doc.name.lower().endswith('.zip'):continue
         result['company' if doc.source_type=='user_upload' else 'notice'].append({
@@ -82,7 +85,7 @@ def status_view(db,owner,announcement):
     return {'id':str(latest.id),'version':latest.version,'status':latest.status,'unitCount':latest.unit_count,
         'readyForDraft':good is not None,'availableDocumentId':str(good.id) if good else None,
         'stale':latest.snapshot_hash!=digest,'missingInformation':latest.missing_information,
-        'reviewItems':(latest.diagnostics or {}).get('selection_validation',{}).get('screening_unresolved',[]),
+        'reviewItems':latest.missing_information if (latest.diagnostics or {}).get('selection_validation',{}).get('policy')=='bounded-v1' else (latest.diagnostics or {}).get('selection_validation',{}).get('screening_unresolved',[]),
         'error':latest.error_message,'stage':(latest.diagnostics or {}).get('stage'),
         'progress':(latest.diagnostics or {}).get('progress', {'percent':0,'label':'처리 대기 중'} if latest.status=='queued' else {'percent':100,'label':'회사정보 준비 완료'} if latest.status=='ready' else None),
         'createdAt':latest.created_at.isoformat(),'finishedAt':latest.finished_at.isoformat() if latest.finished_at else None}
@@ -118,6 +121,9 @@ def coverage_publishable(payload):
     assessment=payload.get('selection_validation',{})
     requirements=assessment.get('requirements',[])
     if not payload.get('units') or not requirements or assessment.get('extraction_incomplete'):return False
+    if assessment.get('policy')=='bounded-v1' and assessment.get('terminal'):
+        return all(r['status'] in ('supported','not_applicable','partial','missing_evidence',
+                                  'budget_exhausted','screening_unresolved','validation_error','invalid_requirement') for r in requirements)
     return all(r['status'] in ('supported','not_applicable') or (r['status'] in ('partial','not_found_in_uploaded_sources') and r.get('scan_complete'))
                for r in requirements)
 
@@ -134,8 +140,8 @@ def publish(db,identifier,token,payload,evidence):
     from app.services.company_information.payload import valid_embedding,digest as input_digest
     valid_versions={x['version_id'] for x in job.snapshot['company']}
     missing=[]
-    requirements=[*payload.get('selection_validation',{}).get('requirements',[]),
-                  *payload.get('selection_validation',{}).get('screening_unresolved',[])]
+    requirements=list(payload.get('selection_validation',{}).get('requirements',[]))
+    requirements.extend(r for r in payload.get('selection_validation',{}).get('screening_unresolved',[]) if r not in requirements)
     for r in requirements:
         if r['status'] not in ('supported','not_applicable'):missing.append(r)
     for position,unit in enumerate(payload.get('units',[])):
@@ -176,6 +182,7 @@ def process_job(identifier,token,session_factory,*,builder=None):
     from app.services.company_information.retrieval import hierarchical_compare
     from app.services.summary_embedding import embed_summary
     from app.services.notice_store import storage_root
+    from app.services.company_information.progress_logging import emit, operation
     current_percent=0
     def report_progress(stage,completed,total):
         nonlocal current_percent
@@ -203,6 +210,9 @@ def process_job(identifier,token,session_factory,*,builder=None):
         args=SimpleNamespace(announcement_id=announcement,top_k=3,preview_length=0,
             chain_max_sections=int(os.getenv('COMPANY_INFORMATION_MAX_SECTIONS','8')),
             generation_context=int(os.getenv('COMPANY_INFORMATION_CONTEXT','8192')),
+            bounded_validation=os.getenv('COMPANY_INFORMATION_BOUNDED_VALIDATION','true').lower() in ('1','true','yes'),
+            work_max_calls=int(os.getenv('COMPANY_INFORMATION_WORK_MAX_CALLS','30')),
+            work_seconds=float(os.getenv('COMPANY_INFORMATION_WORK_SECONDS','300')),
             generation_attempts=2,preview_md=False,validation_max_calls=int(os.getenv('COMPANY_INFORMATION_VALIDATION_CALLS','12')),
             validation_seconds=float(os.getenv('COMPANY_INFORMATION_VALIDATION_SECONDS','180')),
             request_timeout_seconds=float(os.getenv('COMPANY_INFORMATION_REQUEST_TIMEOUT','45')),
@@ -212,11 +222,13 @@ def process_job(identifier,token,session_factory,*,builder=None):
         inputs=json.loads(inputs_path.read_text(encoding='utf-8')) if inputs_path.exists() else None
         if inputs and inputs.get('snapshot_hash')==fingerprint:
             reports,corpus,notices=inputs['reports'],inputs['corpus'],inputs['notices']
+            emit(args,'loading','cache_hit',documents=len(ids))
         else:
             reports=[]
             report_progress('loading',0,len(ids))
             for index,did in enumerate(ids,1):
-                reports.append(hierarchical_compare(db.connection(),did,args))
+                with operation(args,'loading',document_index=index,documents_total=len(ids)):
+                    reports.append(hierarchical_compare(db.connection(),did,args))
                 report_progress('loading',index,len(ids))
             for report in reports:report['owner_id']=str(owner)
             corpus=load_corpus(db.connection(),ids);notices=load_notice_corpus(db.connection(),reports)
@@ -235,8 +247,10 @@ def process_job(identifier,token,session_factory,*,builder=None):
     report_progress('storage',1,1)
     payload=json.loads((args.output/'company_information.json').read_text(encoding='utf-8'))
     evidence=json.loads((args.output/'evidence.json').read_text(encoding='utf-8'))['sources']
-    with session_factory() as db:
-        publish(db,identifier,token,payload,evidence);db.commit()
+    with operation(args,'database_save',units=len(payload.get('units',[]))):
+        with session_factory() as db:
+            published=publish(db,identifier,token,payload,evidence);db.commit()
+        emit(args,'database_save','result',published=published)
 
 
 def search_units(db,owner,announcement,query_vector,model,limit=5):

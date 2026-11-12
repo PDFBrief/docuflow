@@ -229,10 +229,8 @@ class APITests(unittest.TestCase):
              patch('app.services.company_information.builder.load_notice_corpus',return_value=[notice]), \
              patch('app.services.company_information.builder.model_request',side_effect=generate), \
              patch('app.services.summary_embedding.embed_summary',return_value={'model':'fixture','dimensions':2,'embedding':[1.,0.]}):
-            for _ in range(2):
-                self.assertTrue(work_once(self.factory))
-                self.assertEqual(self.client.get(self.url).json()['status'],'queued')
             self.assertTrue(work_once(self.factory))
+            self.assertFalse(work_once(self.factory), 'Bounded jobs must finish without continuation slices')
         self.assertEqual(compare.call_count,1)
         self.assertEqual(stages.count('outline'),1)
         self.assertEqual(stages.count('rerank'),1)

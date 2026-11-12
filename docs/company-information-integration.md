@@ -110,3 +110,33 @@ sudo docker compose up -d backend web
 - 최종 A에는 정상 요구사항으로 검증한 원문만 저장합니다. 사전 판정 불가 항목은 selection_validation.screening_unresolved 및 DB의 requirements/missing_information, 상태 API의 reviewItems로 전달합니다. 검색 가능한 A가 있어도 모든 요구사항이 검증됐음을 의미하지 않습니다.
 - 기존 완료 스냅샷과 구별하도록 레시피를 v6으로 변경했습니다. DB 마이그레이션은 없습니다. 배포 후 회사정보 준비를 다시 요청하면 새 스냅샷으로 생성합니다.
 - 이후의 전체 회사 원문 근거 검사 범위는 유지합니다. 사전 판정 호출 감소를 검증한 변경이며 실제 서버의 전체 완료 시간은 별도로 측정해야 합니다.
+
+## 현재 기본 정책: company-source-a-bounded-v7
+
+위 full-v5/v6 설명은 이전 전체 검사 경로입니다. 실제 회사정보 준비와 테스트 CLI는 현재 후보 한정 경로를 기본 사용합니다.
+
+- 요구사항 추출은 모든 공고 원문 묶음을 처리합니다. 추출 8회 제한은 없습니다. 이 단계는 이후의 30회·300초 예산에서 제외되므로 **버튼 클릭부터 전체가 5분 내 종료된다는 보장은 아닙니다.** 추출 자체의 실패는 정상적으로 오류로 보고합니다.
+- 추출 후에는 LLM 호출 합계 30회, 실제 처리 시간 300초를 초기 상한으로 적용합니다. 호출 배분은 사전 판정 8회, 선택적 재정렬 4회, 근거 판정·독립 검증 16회, 사전 응답 재검사 2회입니다. 남은 앞 단계 몫은 뒤 단계로 넘기지만 앞 단계가 근거 검증 몫을 선점할 수는 없습니다. 초기 단계는 최대 120초까지만 사용합니다.
+- 작업 폴더 work-budget.json에 누적 호출·실제 처리 시간·진행 중 호출의 예약 시간을 저장합니다. 재시작 시 초기화하지 않으며, 중단 중 서버가 꺼져 있던 시간은 누적하지 않습니다. 재개한 캐시 응답은 추가 호출로 세지 않습니다. 작업 예산과 별개인 기존 구간 호출 수 설정은 이 기본 경로의 최종 상한으로 사용하지 않습니다.
+- 한 요청은 최대 45초 및 남은 시간으로 제한합니다. 검색용 임베딩 HTTP 요청에도 같은 남은 시간 범위의 timeout을 적용합니다. 기존 임베딩 호출의 기본 timeout은 유지합니다.
+- 요구사항마다 중복 원문을 제거한 최초 후보 최대 6개만 검사합니다. 부족하면 제목·원문 구절로 추가 검색을 1회 하고, 이미 확인한 원문과 겹치지 않는 새 후보 최대 3개만 검사합니다. 회사 원문 전체로 검사 범위를 확장하지 않습니다.
+- 요구사항별 검사 기회를 순환합니다. 인용은 기존 exact quote 검사 및 독립 evidence_check를 모두 통과해야 A에 들어갑니다. 미검수 후보를 검증된 원문으로 승격하지 않습니다.
+- 한도 도달 시 자동 continuation을 재등록하지 않습니다. 확인한 근거로 A를 저장하고 partial / missing_evidence / budget_exhausted / screening_unresolved를 진단으로 남깁니다. missing_evidence는 허용한 검색 범위의 결과이며, 회사자료 전체에 없다는 판정이 아닙니다. 사용할 근거가 없으면 needs_input 결과를 저장하고 초안 검색은 차단합니다.
+- 부분 A의 검증된 원문은 검색할 수 있고, 미확인 요구사항은 DB requirements/missing_information과 API reviewItems로 함께 반환합니다. readyForDraft는 사용 가능한 검증 근거가 있다는 뜻이며, 모든 항목 충족을 의미하지 않습니다.
+- 환경 설정: COMPANY_INFORMATION_WORK_MAX_CALLS=30(최소 30), COMPANY_INFORMATION_WORK_SECONDS=300. COMPANY_INFORMATION_BOUNDED_VALIDATION=false는 이전 비교용 전체 검증 경로를 선택합니다. 정책·설정 변경은 스냅샷을 구분합니다.
+- 테스트 CLI 기본값도 동일합니다. --work-max-calls / --work-seconds로 설정하고 --no-bounded-validation으로 이전 경로와 비교할 수 있습니다. 미확인 항목까지 요구사항 전체가 검증됐다고 해석하면 안 됩니다.
+- DB 스키마·마이그레이션 변경은 없습니다. 배포 후 회사정보 준비를 다시 요청해 v7 스냅샷을 생성합니다. 테스트는 근거 충분/부분/없음, 추출 8회 초과, 후보 외 전체 검사 방지, 호출·시간 누적 및 기존 API/벡터 저장을 검사합니다. 실제 Vultr 소요 시간과 의미 판정 품질은 배포 후 별도 측정 대상입니다.
+
+## 진행 로그
+
+회사정보 생성의 구조화 로그는 `[회사정보 A]` 접두사와 작업 ID(job)로 구분합니다. `stage`/`label`은 현재 단계, `event`는 started/waiting/completed/failed/cache_hit/limit_reached/progress/result입니다.
+
+- completed/total: 현재 단계의 처리 수. 검증 성공 수와 동일하지 않습니다.
+- calls_used/calls_limit: 요구사항 추출 이후의 누적 호출 수와 최종 상한.
+- budget_seconds_remaining: 추출 이후 전체 처리 예산의 남은 시간. 완료 예상 시간이 아닙니다.
+- stage_calls_remaining/stage_seconds_remaining: 검증에 남겨둔 몫까지 반영한 현재 단계의 가용 예산.
+- request_elapsed_seconds/request_timeout_remaining_seconds: 현재 요청 대기 시간과 요청의 대기 상한까지 남은 시간. 추출 요청은 허용된 재시도 횟수를 포함한 상한을 표시합니다.
+- 모델·검색 임베딩 응답 대기 중에는 15초마다 waiting을 출력합니다. 회사 원문·질문·벡터·프롬프트는 이 진행 로그에 복사하지 않습니다.
+- 추출은 예산 제외이므로 추출 진행·경과 시간·원문 묶음 수를 표시하며 완료까지의 남은 시간을 추정하지 않습니다. 후보 수, 추가 검색의 새 후보 수, 최종 units 및 review_requirements, 결과 파일 저장과 DB 저장도 별도로 기록합니다.
+
+서버 확인: `sudo docker compose logs -f --tail=100 backend`. 여러 작업이 섞이면 `[회사정보 A]` 및 job 값으로 구분합니다.

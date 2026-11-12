@@ -663,6 +663,9 @@ def run_selected_pipeline(reports, args, corpus=None, notice_corpus=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--audit-snapshot', type=Path, help='Short local requirement/coverage audit from a saved result folder; no DB or embeddings.')
+    parser.add_argument('--bounded-validation', action=argparse.BooleanOptionalAction, default=True, help='Bound post-extraction LLM work; extraction still visits all notice batches.')
+    parser.add_argument('--work-max-calls', type=int, default=30)
+    parser.add_argument('--work-seconds', type=float, default=300.)
     parser.add_argument('--audit-limit', type=int, default=2)
     parser.add_argument('--validation-max-calls', type=int, default=6)
     parser.add_argument('--validation-seconds', type=float, default=90.)
@@ -696,6 +699,8 @@ def main():
         args.output = Path(__file__).resolve().parents[1] / 'storage/document-page-similarity' / uuid.uuid4().hex[:12]
     if not args.resume_retrieval and not args.document_id and not args.announcement_id and not args.announcement_title and not args.validation_mode and not args.audit_snapshot:
         parser.error("--announcement-id 또는 --document-id를 지정하세요.")
+    if args.work_max_calls < 30 or args.work_seconds <= 0:
+        parser.error('work-max-calls must be at least 30; work-seconds must be positive')
     if args.audit_limit < 1 or args.validation_max_calls < 0 or args.validation_seconds <= 0:
         parser.error('audit-limit/validation-seconds must be positive; validation-max-calls must be nonnegative')
     if args.audit_snapshot and (args.resume_retrieval or args.remote_docuflow):

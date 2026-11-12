@@ -3,6 +3,8 @@ import logging
 import math
 import os
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import httpx
 from dotenv import load_dotenv
@@ -10,6 +12,24 @@ from dotenv import load_dotenv
 from app.core.config import BACKEND_ROOT, ollama_gpu_layers
 from app.services.model_concurrency import inference_slot, async_inference_slot
 from app.services.pipeline_runtime import is_async_pipeline, await_io
+
+
+_timeout_override = ContextVar('summary_embedding_timeout_override', default=None)
+
+
+@contextmanager
+def embedding_timeout(seconds):
+    token = _timeout_override.set(seconds)
+    try:
+        yield
+    finally:
+        _timeout_override.reset(token)
+
+
+def _request_timeout():
+    configured = float(os.getenv("LLM_TIMEOUT_SECONDS", "180"))
+    override = _timeout_override.get()
+    return configured if override is None else min(configured, override)
 
 
 # 오류 확인용 코드: 단계별 식별자·소요 시간·원래 예외를 기록한다.
@@ -23,7 +43,7 @@ def embed_summary(summary: str) -> dict:
     base = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
     with inference_slot("SUMMARY_EMBEDDING_MAX_CONCURRENCY", 2), httpx.Client(
         base_url=base,
-        timeout=float(os.getenv("LLM_TIMEOUT_SECONDS", "180")),
+        timeout=_request_timeout(),
         trust_env=False,
     ) as client:
         response = client.post(
@@ -80,7 +100,7 @@ async def aembed_summary(summary: str) -> dict:
     async with async_inference_slot("SUMMARY_EMBEDDING_MAX_CONCURRENCY", 2):
         async with httpx.AsyncClient(
             base_url=base,
-            timeout=float(os.getenv("LLM_TIMEOUT_SECONDS", "180")),
+            timeout=_request_timeout(),
             trust_env=False,
         ) as client:
             response = await client.post(

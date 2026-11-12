@@ -436,6 +436,14 @@ def run_chain(reports, corpus, args, *, generate=None, embed=None, notice_corpus
     if embed is None:
         from app.services.summary_embedding import embed_summary
         embed = embed_summary
+    if getattr(args, 'bounded_validation', False):
+        from .bounded import run_bounded_chain
+        if notice_corpus is None:
+            notice_corpus = list({str(r['notice_paragraph_id']): {'id': str(r['notice_paragraph_id']),
+                'version_id': str(r['notice_version_id']), 'text': r['notice_content']}
+                for d in reports for r in d['paragraph_matches']}.values())
+        return run_bounded_chain(reports, corpus, args, generate=generate, embed=embed,
+                                 notice_corpus=notice_corpus, progress=progress)
     args.output.mkdir(parents=True, exist_ok=True)
     metrics = {'mode': 'outline_guided_original_sources', 'stages': {},
                'note': 'Function invocations and wall time; cached model responses are included.'}
