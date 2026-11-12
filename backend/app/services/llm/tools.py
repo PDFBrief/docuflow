@@ -2,6 +2,7 @@
 
 import os
 import logging
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -86,12 +87,22 @@ class AgentTool:
 
     def execute(self, arguments: BaseModel) -> str:
         """Return valid JSON, including safe errors; never silently truncate JSON."""
+        log_draft_call = self.name == "create_document_draft"
+        started_at = time.perf_counter()
+        if log_draft_call:
+            log.info(
+                "document_draft_tool_started request_id=%s",
+                self.context.request_id,
+            )
+        status = "internal_error"
         try:
             result = self.handler(self.context, arguments)
             if not isinstance(result, ToolResult):
                 raise TypeError("Tool handlers must return ToolResult.")
+            status = result.status
             content = result.model_dump_json()
         except ToolFailure as exc:
+            status = exc.result.status
             content = exc.result.model_dump_json()
         except Exception:
             log.exception(
@@ -101,9 +112,18 @@ class AgentTool:
                 "internal_error", "도구 실행 중 오류가 발생했습니다."
             ).model_dump_json()
         if len(content) > 20000:
-            return ToolResult.failure(
+            status = "error"
+            content = ToolResult.failure(
                 "result_too_large", "결과가 너무 큽니다. 조회 범위를 줄여주세요."
             ).model_dump_json()
+        if log_draft_call:
+            elapsed_ms = int((time.perf_counter() - started_at) * 1000)
+            log.info(
+                "document_draft_tool_finished request_id=%s status=%s elapsed_ms=%d",
+                self.context.request_id,
+                status,
+                elapsed_ms,
+            )
         return content
 
     def definition(self) -> dict:
