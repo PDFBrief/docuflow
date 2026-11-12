@@ -273,6 +273,11 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
             error=RuntimeError('Document generation did not complete');error.company_stage=generation_errors[0]['stage']
             error.company_error_type=generation_errors[0]['error_type']
             return failed_result(reports,corpus,args,error,existing=(payload,evidence),state=state)
+        if not payload['units'] and any(r['status']=='budget_exhausted' for r in records):
+            from .partial import budget_result
+            error=BudgetLimit('검증 예산 한도에 도달했습니다.',phase=budget.data.get('last_limit','coverage'))
+            error.company_stage=error.phase
+            return budget_result(reports,corpus,args,error,existing=(payload,evidence),state=state)
         with operation(args,'storage',snapshot=lambda:budget.log_fields('coverage')):
             result = export_payload(args.output, payload, evidence, reviews, state='completed_with_review_items' if reviews else 'completed', preview=getattr(args,'preview_md',False))
         emit(args,'storage','result',units=len(payload['units']),requirements=len(records),
