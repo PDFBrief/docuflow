@@ -54,8 +54,8 @@ def screen_requirements(requirements, notices, owner, args, generate, progress=N
     def mark_budget(affected, error, phase):
         stop = {'phase':error.phase or phase, 'kind':error.kind or 'stage_calls', 'reason':str(error)}
         state.setdefault('budget_stops', {}).setdefault(phase, stop)
-        # Early stages share a time window; a total/time stop also blocks initial screening.
-        if stop['kind'] in ('total_calls','total_time','stage_time'):
+        # Total stops block both stages. Repair time expires after the initial screening window.
+        if stop['kind'] in ('total_calls','total_time') or (stop['kind']=='stage_time' and stop['phase']=='repair'):
             state['budget_stops'].setdefault('screening', stop)
             state['budget_stops'].setdefault('repair', stop)
         for item in affected:

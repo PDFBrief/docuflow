@@ -377,7 +377,7 @@ def extract_requirements(notices, args, generate, reviews, progress=None):
     return requirements
 
 
-def rerank_candidates(candidates, requirement, args, generate):
+def rerank_candidates(candidates, requirement, args, generate, *, strict=False):
     rows = [{'id': str(r['paragraph_id']), 'document': r['name'], 'context': r['embedding_text']} for r in candidates]
     overhead = len(json.dumps(requirement, ensure_ascii=False).encode())
     batches = fitted_batches('rerank',rows,lambda batch:{'requirement':requirement,'company_sources':batch},
@@ -387,13 +387,16 @@ def rerank_candidates(candidates, requirement, args, generate):
         try:
             answer = generate('rerank', {'requirement': requirement, 'company_sources': batch}, schema_for('rerank', [r['id'] for r in batch], len(batch)))
             validate_shape(answer, schema_for('rerank', [r['id'] for r in batch], len(batch)))
+            if strict and (len(answer['judgments']) != len(batch) or any(
+                sum(j['source_id']==row['id'] for j in answer['judgments']) != 1 for row in batch)):
+                raise ValueError('Rerank must assess every candidate exactly once')
             for row in batch:
                 entries = [j for j in answer['judgments'] if j['source_id'] == row['id']]
                 judgments.append(entries[0] if len(entries) == 1 else {
                     'source_id': row['id'], 'relevance': 'unreviewed', 'reason': 'missing_or_duplicate_rerank_decision'})
         except Exception as error:
             import httpx
-            if isinstance(error,(httpx.TimeoutException,httpx.NetworkError,TimeoutError,ConnectionError)):raise
+            if strict or isinstance(error,(httpx.TimeoutException,httpx.NetworkError,TimeoutError,ConnectionError)):raise
             judgments.extend({'source_id': r['id'], 'relevance': 'unreviewed', 'reason': str(error)} for r in batch)
     decisions = {}
     for judgment in judgments:

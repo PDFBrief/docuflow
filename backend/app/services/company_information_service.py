@@ -34,7 +34,8 @@ def snapshot(db,prep,*,verify_vectors=False):
         ((Document.source_type=='announcement')&(Document.announcement_id==prep.announcement_id))
     ).order_by(Document.id)).all()
     ready=completed_embedding_version_ids(db) if verify_vectors else None
-    result={'company':[],'notice':[],'recipe':'company-source-a-bounded-v8','generator':os.getenv('COMPANY_INFORMATION_MODEL') or os.getenv('LLM_MODEL_NAME','qwen3:1.7b'),'model':os.getenv('SUMMARY_EMBEDDING_MODEL','bge-m3:latest'),
+    result={'company':[],'notice':[],'recipe':'company-source-a-bounded-v9','generator':os.getenv('COMPANY_INFORMATION_MODEL') or os.getenv('LLM_MODEL_NAME','qwen3:1.7b'),'model':os.getenv('SUMMARY_EMBEDDING_MODEL','bge-m3:latest'),
+            'rerank_policy':{'minimum_seconds':float(os.getenv('COMPANY_INFORMATION_RERANK_MIN_SECONDS','10')),'attempts':2,'incomplete_on_error':True},
             'budget_policy':{'enabled':os.getenv('COMPANY_INFORMATION_BOUNDED_VALIDATION','true'),
                              'calls':int(os.getenv('COMPANY_INFORMATION_WORK_MAX_CALLS','30')),
                              'seconds':float(os.getenv('COMPANY_INFORMATION_WORK_SECONDS','300'))}}
@@ -83,6 +84,8 @@ def status_view(db,owner,announcement):
     good=available(db,prep,digest)
     if not latest:return {'status':'not_created','readyForDraft':False,'stale':False,'unitCount':0}
     return {'id':str(latest.id),'version':latest.version,'status':latest.status,'unitCount':latest.unit_count,
+        'incomplete':latest.status=='failed', 'partialResultAvailable':latest.status=='failed',
+        'resultDocumentId':str(latest.id),
         'readyForDraft':good is not None,'availableDocumentId':str(good.id) if good else None,
         'stale':latest.snapshot_hash!=digest,'missingInformation':latest.missing_information,
         'reviewItems':latest.missing_information if (latest.diagnostics or {}).get('selection_validation',{}).get('policy')=='bounded-v1' else (latest.diagnostics or {}).get('selection_validation',{}).get('screening_unresolved',[]),
@@ -120,6 +123,7 @@ def heartbeat(db,identifier,token,stage=None,progress=None):
 def coverage_publishable(payload):
     assessment=payload.get('selection_validation',{})
     requirements=assessment.get('requirements',[])
+    if payload.get('generation_failure') or assessment.get('rerank_complete') is False:return False
     if not payload.get('units') or not requirements or assessment.get('extraction_incomplete'):return False
     if assessment.get('policy')=='bounded-v1' and assessment.get('terminal'):
         return all(r['status'] in ('supported','not_applicable','partial','missing_evidence',
@@ -167,17 +171,55 @@ def publish(db,identifier,token,payload,evidence):
             embedding_model=unit['embedding_model'],dimensions=unit['dimensions'],embedding=unit['embedding'],
             source_refs=refs,requirement_links=unit['requirement_links']))
     job.unit_count=len(payload.get('units',[]));job.requirements=requirements;job.missing_information=missing
-    job.status='ready' if coverage_publishable(payload) else 'needs_review'
+    failed=bool(payload.get('generation_failure'))
+    job.status='failed' if failed else 'ready' if coverage_publishable(payload) else 'needs_review'
     unresolved=[r for r in requirements if r['status'] not in ('supported','not_applicable') and not (r['status'] in ('partial','not_found_in_uploaded_sources') and r.get('scan_complete'))]
     details='; '.join(r.get('requirement',{}).get('title','항목')+': '+r.get('reason','근거 확인 미완료') for r in unresolved[:3])
-    job.error_message=None if job.status=='ready' else ('회사정보 검증 미완료: '+(details or '요구사항 추출 또는 채택 근거를 확인하지 못했습니다.'))
+    job.error_message=payload['generation_failure']['message'] if failed else None if job.status=='ready' else ('회사정보 검증 미완료: '+(details or '요구사항 추출 또는 채택 근거를 확인하지 못했습니다.'))
     job.finished_at=now();job.locked_by=None;job.lease_expires_at=None
+    unfinished=[]
+    for ref in payload.get('unfinished_sources',[]):
+        original=db.get(DocumentParagraph,UUID(ref['paragraph_id']))
+        if (str(ref['owner_id'])!=str(job.owner_id) or str(ref['version_id']) not in valid_versions or
+            original is None or str(original.version_id)!=str(ref['version_id']) or original.content!=ref['text'] or original.embedding_text!=ref['context']):
+            raise ValueError('Incomplete source must match the fixed upload snapshot')
+        unfinished.append(ref)
     job.diagnostics={**(job.diagnostics or {}),'stage':job.status,'selection_validation':payload.get('selection_validation',{}),
-        'progress':{'percent':100 if job.status=='ready' else 99,'label':'회사정보 준비 완료' if job.status=='ready' else '선별 결과 확인 필요'}}
+        'incomplete':failed,'generation_failure':payload.get('generation_failure'),'unfinished_sources':unfinished,
+        'progress':{'percent':100 if job.status=='ready' else (job.diagnostics or {}).get('progress',{}).get('percent',0) if failed else 99,
+                    'label':'오류로 중단 · 미완성 결과 저장' if failed else '회사정보 준비 완료' if job.status=='ready' else '선별 결과 확인 필요'}}
     db.flush();return True
 
 
 def process_job(identifier,token,session_factory,*,builder=None):
+    from app.services.company_information.validation import ValidationPending
+    try:
+        return _process_job(identifier,token,session_factory,builder=builder)
+    except ValidationPending:
+        raise
+    except Exception as error:
+        # Use a fresh session after failed SQL/ORM transactions; never resume inference here.
+        from app.services.company_information.partial import failed_result
+        from app.services.notice_store import storage_root
+        with session_factory() as db:
+            job=db.get(A,identifier)
+            if job is None or job.status!='running' or job.locked_by!=token:return
+            output=storage_root()/'company-information'/str(job.owner_id)/str(job.preparation_id)/str(identifier)
+            output.mkdir(parents=True,exist_ok=True)
+            inputs_path=output/'retrieval-inputs.json'
+            inputs=json.loads(inputs_path.read_text(encoding='utf-8')) if inputs_path.exists() else {}
+            if inputs.get('snapshot_hash')!=job.snapshot_hash: inputs={}
+            if inputs.get('reports') and not inputs.get('corpus'):
+                from app.services.company_information.builder import load_corpus
+                inputs['corpus']=load_corpus(db.connection(),[UUID(row['document_id']) for row in job.snapshot['company']])
+            args=SimpleNamespace(output=output,preview_md=True)
+            error.company_stage=(job.diagnostics or {}).get('stage','generation')
+            result=failed_result(inputs.get('reports',[]),inputs.get('corpus',[]),args,error)
+            evidence=json.loads((output/'evidence.json').read_text(encoding='utf-8'))['sources']
+            publish(db,identifier,token,result,evidence);db.commit()
+
+
+def _process_job(identifier,token,session_factory,*,builder=None):
     from app.services.company_information.builder import run_chain,load_corpus,load_notice_corpus,model_request,save
     from app.services.company_information.retrieval import hierarchical_compare
     from app.services.summary_embedding import embed_summary
@@ -213,6 +255,7 @@ def process_job(identifier,token,session_factory,*,builder=None):
             bounded_validation=os.getenv('COMPANY_INFORMATION_BOUNDED_VALIDATION','true').lower() in ('1','true','yes'),
             work_max_calls=int(os.getenv('COMPANY_INFORMATION_WORK_MAX_CALLS','30')),
             work_seconds=float(os.getenv('COMPANY_INFORMATION_WORK_SECONDS','300')),
+            rerank_min_seconds=float(os.getenv('COMPANY_INFORMATION_RERANK_MIN_SECONDS','10')),
             generation_attempts=2,preview_md=False,validation_max_calls=int(os.getenv('COMPANY_INFORMATION_VALIDATION_CALLS','12')),
             validation_seconds=float(os.getenv('COMPANY_INFORMATION_VALIDATION_SECONDS','180')),
             request_timeout_seconds=float(os.getenv('COMPANY_INFORMATION_REQUEST_TIMEOUT','45')),
@@ -220,7 +263,7 @@ def process_job(identifier,token,session_factory,*,builder=None):
         # Reuse this job's immutable, owner/version-scoped inputs on continuation.
         inputs_path=args.output/'retrieval-inputs.json'
         inputs=json.loads(inputs_path.read_text(encoding='utf-8')) if inputs_path.exists() else None
-        if inputs and inputs.get('snapshot_hash')==fingerprint:
+        if inputs and inputs.get('snapshot_hash')==fingerprint and inputs.get('complete',True):
             reports,corpus,notices=inputs['reports'],inputs['corpus'],inputs['notices']
             emit(args,'loading','cache_hit',documents=len(ids))
         else:
@@ -229,17 +272,22 @@ def process_job(identifier,token,session_factory,*,builder=None):
             for index,did in enumerate(ids,1):
                 with operation(args,'loading',document_index=index,documents_total=len(ids)):
                     reports.append(hierarchical_compare(db.connection(),did,args))
+                save(inputs_path,{'snapshot_hash':fingerprint,'complete':False,'reports':reports,'corpus':[],'notices':[]})
                 report_progress('loading',index,len(ids))
             for report in reports:report['owner_id']=str(owner)
             corpus=load_corpus(db.connection(),ids);notices=load_notice_corpus(db.connection(),reports)
-            save(inputs_path,{'snapshot_hash':fingerprint,'reports':reports,'corpus':corpus,'notices':notices})
+            save(inputs_path,{'snapshot_hash':fingerprint,'complete':True,'reports':reports,'corpus':corpus,'notices':notices})
 
     def check(stage):
         with session_factory() as db:
             if not heartbeat(db,identifier,token,stage):raise RuntimeError('회사정보 작업이 취소되거나 대체되었습니다.')
             db.commit()
     def generate(stage,payload,schema):
-        check(stage);return model_request(stage,payload,schema,args)
+        check(stage)
+        try:return model_request(stage,payload,schema,args)
+        except Exception as error:
+            error.company_stage=stage
+            raise
     def embed(value):
         check('embedding');return embed_summary(value)
     check('selecting_sources')
@@ -266,3 +314,29 @@ def search_units(db,owner,announcement,query_vector,model,limit=5):
     return {'documentId':str(job.id),'version':job.version,'missingInformation':job.missing_information,
         'items':[{'id':str(u.id),'content':u.content,'context':u.context,'similarity':float(score),
                   'sourceRefs':u.source_refs,'requirementLinks':u.requirement_links} for u,score in rows]}
+
+
+def result_view(db,owner,announcement,identifier):
+    prep=owned_preparation(db,owner,announcement)
+    job=db.scalar(select(A).where(A.id==identifier,A.owner_id==owner,A.preparation_id==prep.id))
+    if job is None:raise HTTPException(404,'회사정보 문서를 찾을 수 없습니다.')
+    if job.status in ('queued','running'):raise HTTPException(409,'아직 처리 중인 문서입니다.')
+    from app.services.company_information.partial import WARNING
+    units=db.scalars(select(Unit).where(Unit.document_id==job.id,Unit.owner_id==owner).order_by(Unit.position)).all()
+    diagnostic=job.diagnostics or {}
+    lines=['# 회사정보 A — 미완성 결과' if job.status=='failed' else '# 회사정보 A']
+    if job.status=='failed':lines.extend(['',WARNING,''])
+    elif job.status!='ready':lines.extend(['','일부 처리가 완료되지 않은 문서입니다.',''])
+    seen=set()
+    for unit in units:
+        verified=any(link.get('verification_status')=='verified' for link in unit.requirement_links)
+        name=unit.source_refs[0].get('document_name','확보한 원문') if unit.source_refs else '확보한 원문'
+        lines.extend(['', '## '+name+(' — 검증된 근거' if verified else ' — 미검증 후보'),'',unit.content])
+        seen.update(ref.get('paragraph_id') for ref in unit.source_refs)
+    for ref in diagnostic.get('unfinished_sources',[]):
+        if ref['paragraph_id'] in seen:continue
+        lines.extend(['','## '+ref['document_name']+' — 미검증 후보','',ref['text']]);seen.add(ref['paragraph_id'])
+    if not units and not diagnostic.get('unfinished_sources'):lines.extend(['','오류 발생 전까지 저장된 회사 원문이 없습니다.'])
+    return {'id':str(job.id),'status':job.status,'incomplete':job.status!='ready','content':'\n'.join(lines),
+            'warning':WARNING if job.status=='failed' else None,'unitCount':job.unit_count,
+            'failure':diagnostic.get('generation_failure')}
