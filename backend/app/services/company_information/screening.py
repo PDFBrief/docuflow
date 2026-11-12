@@ -4,7 +4,9 @@ import json
 import time
 from .validation import BudgetExceeded, generation_model_key, object_schema, requirement_schema
 
-POLICY = 'context-screen-v1'
+from .budget import BudgetLimit
+
+POLICY = 'context-screen-v2'
 
 
 def screen_requirements(requirements, notices, owner, args, generate, progress=None):
@@ -49,6 +51,23 @@ def screen_requirements(requirements, notices, owner, args, generate, progress=N
             records[key] = {'status': 'invalid_requirement', 'reason': 'No informative, exact source quotation', 'done': True}
     def persist():
         save(path, state)
+    def mark_budget(affected, error, phase):
+        stop = {'phase':error.phase or phase, 'kind':error.kind or 'stage_calls', 'reason':str(error)}
+        state.setdefault('budget_stops', {}).setdefault(phase, stop)
+        # Early stages share a time window; a total/time stop also blocks initial screening.
+        if stop['kind'] in ('total_calls','total_time','stage_time'):
+            state['budget_stops'].setdefault('screening', stop)
+            state['budget_stops'].setdefault('repair', stop)
+        for item in affected:
+            old = records.get(item[0], {})
+            if old.get('done'): continue
+            records[item[0]] = {**old, 'status':'budget_exhausted', 'done':True,
+                'reason':str(error), 'budget_stop':stop, 'blocked_stage':phase,
+                **({'initial_error':old['reason']} if old.get('reason') else {})}
+        persist(); report()
+    def stopped(phase):
+        value=state.get('budget_stops',{}).get(phase)
+        return BudgetLimit(value['reason'],phase=value['phase'],kind=value['kind']) if value else None
     def report():
         if progress:
             progress('requirements', sum(bool(r.get('done')) for r in records.values()), len(items))
@@ -71,6 +90,10 @@ def screen_requirements(requirements, notices, owner, args, generate, progress=N
             trace['answer'] = answer
             validate_shape(answer, schema)
             return answer
+        except BudgetLimit as error:
+            calls -= 1  # No model request was dispatched by the budget guard.
+            trace['budget_stop']={'phase':error.phase,'kind':error.kind,'reason':str(error)}
+            raise
         except Exception as error:
             trace['error'] = type(error).__name__ + ': ' + str(error)
             raise
@@ -107,6 +130,9 @@ def screen_requirements(requirements, notices, owner, args, generate, progress=N
                 batch = trial
             todo = todo[len(batch):]
             fresh = [i for i in batch if not records.get(i[0], {}).get('initial_attempted')]
+            if fresh and stopped('screening'):
+                mark_budget(fresh,stopped('screening'),'screening')
+                fresh=[]
             if fresh:
                 try:
                     if len(fresh) == 1:
@@ -120,6 +146,8 @@ def screen_requirements(requirements, notices, owner, args, generate, progress=N
                             records[item[0]] = accept(item, answers[item[0]])
                         except Exception as error:
                             records[item[0]] = {'initial_attempted': True, 'initial_answer': answers.get(item[0]), 'reason': str(error)}
+                except BudgetLimit as error:
+                    mark_budget(fresh,error,'screening')
                 except BudgetExceeded:
                     raise
                 except Exception as error:
@@ -129,6 +157,9 @@ def screen_requirements(requirements, notices, owner, args, generate, progress=N
             for item in batch:
                 record = records.get(item[0], {})
                 if record.get('done'):
+                    continue
+                if stopped('repair'):
+                    mark_budget([item],stopped('repair'),'repair')
                     continue
                 repair = {**item[2], 'previous_answer': record.get('initial_answer'),
                           'correction': 'Previous output was invalid: ' + record.get('reason', '') +
@@ -140,13 +171,18 @@ def screen_requirements(requirements, notices, owner, args, generate, progress=N
                     if answer['answer_kind'] == 'ambiguous':
                         raise ValueError('Requirement remains ambiguous after one retry')
                     records[item[0]] = {**record, **corrected, 'rechecked': True}
+                except BudgetLimit as error:
+                    mark_budget([item],error,'repair')
                 except BudgetExceeded:
                     raise
                 except Exception as error:
                     records[item[0]] = {**record, 'status': 'screening_unresolved', 'reason': str(error), 'done': True, 'rechecked': True}
                 persist(); report()
     except BudgetExceeded:
-        pending = True
+        if getattr(args,'bounded_validation',False):
+            mark_budget(items,BudgetLimit('사전 판정 처리 구간의 호출 또는 시간 한도에 도달했습니다.',phase='screening',kind='stage_time'),'screening')
+        else:
+            pending = True
     finally:
         args.request_timeout_seconds = old_timeout
     outcomes = [{**records.get(key, {'status': 'validation_incomplete'}), 'requirement': requirement}

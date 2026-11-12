@@ -97,14 +97,15 @@ def run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus, 
                 finally:
                     args.validation_max_calls, args.validation_seconds = old_calls, old_seconds
                 for item in screened['requirements']:
-                    if item['status'] not in ('screened', 'not_applicable'):
+                    if item['status'] not in ('screened', 'not_applicable', 'budget_exhausted'):
                         item.update(status='screening_unresolved', reason=item.get('reason', '사전 판정 한도로 확인하지 못했습니다.'))
                 owned['screened'] = screened['requirements']
                 save(state_path, state)
             for index, item in enumerate(owned['screened']):
                 requirement = item['requirement']
                 if item['status'] != 'screened':
-                    records.append({'requirement': requirement, 'status': item['status'], 'parts': [],
+                    records.append({**{k:item[k] for k in ('budget_stop','blocked_stage','initial_error') if k in item},
+                                    'requirement': requirement, 'status': item['status'], 'parts': [],
                                     'reason': item.get('reason', ''), 'scan_complete': False})
                     continue
                 task = owned.setdefault('tasks', {}).setdefault(str(index), {'cursor': 0, 'best': {}, 'pending': [], 'extra_searched': False, 'done': False})
