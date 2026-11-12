@@ -41,8 +41,8 @@ export function CompanyInformationPanel({ noticeId, documents, uploading }: Prop
   useEffect(() => () => { submission.current?.abort() }, [noticeId])
   const documentsKey = documents.map(d => `${d.id}:${d.versionId}`).sort().join(',')
   const busy = status?.status === 'queued' || status?.status === 'running'
-  const percent = status?.progress?.percent ?? (status?.status === 'ready' ? 100 : busy && status.status === 'running' ? undefined : 0)
-  const progressLabel = status?.progress?.label ?? labels[status?.status ?? 'not_created']
+  const percent = status?.status === 'needs_review' ? 100 : status?.progress?.percent ?? (status?.status === 'ready' ? 100 : busy && status.status === 'running' ? undefined : 0)
+  const progressLabel = status?.status === 'needs_review' ? '처리 종료 · 근거 확인 필요' : status?.progress?.label ?? labels[status?.status ?? 'not_created']
 
   useEffect(() => {
     let stopped = false
@@ -91,7 +91,7 @@ export function CompanyInformationPanel({ noticeId, documents, uploading }: Prop
         </div>
         <progress max={100} value={percent} aria-label="회사정보 준비 진행률"
           aria-valuetext={percent === undefined ? progressLabel : `${progressLabel}, ${percent}%`} />
-        <small>단계 기준 진행률</small>
+        <small>{busy ? '단계 기준 진행률' : '작업 종료 상태이며, 내용 검증 완료율이 아닙니다.'}</small>
         {status.progress?.processed_batches !== undefined && <small>원문 묶음 처리 {status.progress.processed_batches}개 · 현재 확인된 검사 대상 {status.progress.known_batches ?? 0}개</small>}
       </div>}
       {status?.verificationCounts ? <small>저장된 원문 {status.unitCount}개 · 검증된 근거 {status.verificationCounts.verified}개 · 미검증 후보 {status.verificationCounts.pending}개 · 제외 {status.verificationCounts.rejected}개</small> : status?.unitCount ? <small>저장된 정보 {status.unitCount}개</small> : null}
@@ -100,15 +100,15 @@ export function CompanyInformationPanel({ noticeId, documents, uploading }: Prop
       {!!status?.reviewItems?.length && <p>미확인 항목 {status.reviewItems.length}개가 있습니다. 회사 자료에 정보가 없다는 뜻은 아닙니다.</p>}
       {busy && <p role="status">공고 관련 원문 검색 및 요구사항 검증 중입니다. 이 화면을 닫아도 작업은 계속됩니다.</p>}
       {status?.error && <p>{status.error}</p>}
-      {status?.status === 'failed' && status.resultDocumentId && <div className="company-information-incomplete" role="status">
-        <p>오류 발생 전까지의 결과입니다. 미검증 후보가 포함될 수 있으며, 완성된 문서로 취급하지 않습니다.</p>
+      {status?.partialResultAvailable && status.resultDocumentId && <div className="company-information-incomplete" role="status">
+        <p>처리 종료 시점까지의 결과입니다. 미검증 후보가 포함될 수 있으며, 완성된 문서로 취급하지 않습니다.</p>
         <div className="company-information-result-actions">
           <Button className="explorer-button" onClick={() => { void showResult() }} disabled={loadingResult}>
             {loadingResult ? '불러오는 중…' : '미완성 문서 내용 보기'}
           </Button>
           <a href={companyInformationResultUrl(noticeId, status.resultDocumentId) + '.md'}>미완성 문서 다운로드</a>
         </div>
-        {result?.id === status.resultDocumentId && <pre className="company-information-result" aria-label="오류로 미완성된 회사정보 문서">{result.content}</pre>}
+        {result?.id === status.resultDocumentId && <pre className="company-information-result" aria-label="미완성 회사정보 문서">{result.content}</pre>}
       </div>}
       {error && <p role="alert">{error}</p>}
     </div>

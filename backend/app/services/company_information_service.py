@@ -34,7 +34,7 @@ def snapshot(db,prep,*,verify_vectors=False):
         ((Document.source_type=='announcement')&(Document.announcement_id==prep.announcement_id))
     ).order_by(Document.id)).all()
     ready=completed_embedding_version_ids(db) if verify_vectors else None
-    result={'company':[],'notice':[],'recipe':'company-source-a-bounded-v9','generator':os.getenv('COMPANY_INFORMATION_MODEL') or os.getenv('LLM_MODEL_NAME','qwen3:1.7b'),'model':os.getenv('SUMMARY_EMBEDDING_MODEL','bge-m3:latest'),
+    result={'company':[],'notice':[],'recipe':'company-source-a-bounded-v10','generator':os.getenv('COMPANY_INFORMATION_MODEL') or os.getenv('LLM_MODEL_NAME','qwen3:1.7b'),'model':os.getenv('SUMMARY_EMBEDDING_MODEL','bge-m3:latest'),
             'rerank_policy':{'minimum_seconds':float(os.getenv('COMPANY_INFORMATION_RERANK_MIN_SECONDS','10')),'attempts':2,'incomplete_on_error':True},
             'budget_policy':{'enabled':os.getenv('COMPANY_INFORMATION_BOUNDED_VALIDATION','true'),
                              'calls':int(os.getenv('COMPANY_INFORMATION_WORK_MAX_CALLS','30')),
@@ -83,14 +83,16 @@ def status_view(db,owner,announcement):
     latest=db.scalar(select(A).where(A.preparation_id==prep.id,A.owner_id==owner).order_by(A.version.desc()).limit(1))
     good=available(db,prep,digest)
     if not latest:return {'status':'not_created','readyForDraft':False,'stale':False,'unitCount':0}
+    progress=(latest.diagnostics or {}).get('progress')
+    if latest.status=='needs_review':progress={**(progress or {}),'percent':100,'label':'처리 종료 · 근거 확인 필요'}
     return {'id':str(latest.id),'version':latest.version,'status':latest.status,'unitCount':latest.unit_count,
-        'incomplete':latest.status=='failed', 'partialResultAvailable':latest.status=='failed',
+        'incomplete':latest.status in ('failed','needs_review'), 'partialResultAvailable':latest.status in ('failed','needs_review'),
         'resultDocumentId':str(latest.id),
         'readyForDraft':good is not None,'availableDocumentId':str(good.id) if good else None,
         'stale':latest.snapshot_hash!=digest,'missingInformation':latest.missing_information,
         'reviewItems':latest.missing_information if (latest.diagnostics or {}).get('selection_validation',{}).get('policy')=='bounded-v1' else (latest.diagnostics or {}).get('selection_validation',{}).get('screening_unresolved',[]),
         'error':latest.error_message,'stage':(latest.diagnostics or {}).get('stage'),
-        'progress':(latest.diagnostics or {}).get('progress', {'percent':0,'label':'처리 대기 중'} if latest.status=='queued' else {'percent':100,'label':'회사정보 준비 완료'} if latest.status=='ready' else None),
+        'progress':progress if progress is not None else (latest.diagnostics or {}).get('progress', {'percent':0,'label':'처리 대기 중'} if latest.status=='queued' else {'percent':100,'label':'회사정보 준비 완료'} if latest.status=='ready' else None),
         'createdAt':latest.created_at.isoformat(),'finishedAt':latest.finished_at.isoformat() if latest.finished_at else None}
 
 
@@ -123,7 +125,7 @@ def heartbeat(db,identifier,token,stage=None,progress=None):
 def coverage_publishable(payload):
     assessment=payload.get('selection_validation',{})
     requirements=assessment.get('requirements',[])
-    if payload.get('generation_failure') or assessment.get('rerank_complete') is False:return False
+    if payload.get('generation_failure') or payload.get('incomplete') or assessment.get('rerank_complete') is False:return False
     if not payload.get('units') or not requirements or assessment.get('extraction_incomplete'):return False
     if assessment.get('policy')=='bounded-v1' and assessment.get('terminal'):
         return all(r['status'] in ('supported','not_applicable','partial','missing_evidence',
@@ -175,7 +177,7 @@ def publish(db,identifier,token,payload,evidence):
     job.status='failed' if failed else 'ready' if coverage_publishable(payload) else 'needs_review'
     unresolved=[r for r in requirements if r['status'] not in ('supported','not_applicable') and not (r['status'] in ('partial','not_found_in_uploaded_sources') and r.get('scan_complete'))]
     details='; '.join(r.get('requirement',{}).get('title','항목')+': '+r.get('reason','근거 확인 미완료') for r in unresolved[:3])
-    job.error_message=payload['generation_failure']['message'] if failed else None if job.status=='ready' else ('회사정보 검증 미완료: '+(details or '요구사항 추출 또는 채택 근거를 확인하지 못했습니다.'))
+    job.error_message=payload['generation_failure']['message'] if failed else payload['incomplete_reason']['message'] if payload.get('incomplete_reason') else None if job.status=='ready' else ('회사정보 검증 미완료: '+(details or '요구사항 추출 또는 채택 근거를 확인하지 못했습니다.'))
     job.finished_at=now();job.locked_by=None;job.lease_expires_at=None
     unfinished=[]
     for ref in payload.get('unfinished_sources',[]):
@@ -185,9 +187,9 @@ def publish(db,identifier,token,payload,evidence):
             raise ValueError('Incomplete source must match the fixed upload snapshot')
         unfinished.append(ref)
     job.diagnostics={**(job.diagnostics or {}),'stage':job.status,'selection_validation':payload.get('selection_validation',{}),
-        'incomplete':failed,'generation_failure':payload.get('generation_failure'),'unfinished_sources':unfinished,
-        'progress':{'percent':100 if job.status=='ready' else (job.diagnostics or {}).get('progress',{}).get('percent',0) if failed else 99,
-                    'label':'오류로 중단 · 미완성 결과 저장' if failed else '회사정보 준비 완료' if job.status=='ready' else '선별 결과 확인 필요'}}
+        'incomplete':bool(payload.get('incomplete')) or failed,'incomplete_reason':payload.get('incomplete_reason'),'generation_failure':payload.get('generation_failure'),'unfinished_sources':unfinished,
+        'progress':{'percent':100 if job.status=='ready' else (job.diagnostics or {}).get('progress',{}).get('percent',0) if failed else 100,
+                    'label':'오류로 중단 · 미완성 결과 저장' if failed else '회사정보 준비 완료' if job.status=='ready' else '처리 종료 · 근거 확인 필요'}}
     db.flush();return True
 
 
@@ -324,9 +326,9 @@ def result_view(db,owner,announcement,identifier):
     from app.services.company_information.partial import WARNING
     units=db.scalars(select(Unit).where(Unit.document_id==job.id,Unit.owner_id==owner).order_by(Unit.position)).all()
     diagnostic=job.diagnostics or {}
-    lines=['# 회사정보 A — 미완성 결과' if job.status=='failed' else '# 회사정보 A']
+    lines=['# 회사정보 A — 미완성 결과' if job.status in ('failed','needs_review') else '# 회사정보 A']
     if job.status=='failed':lines.extend(['',WARNING,''])
-    elif job.status!='ready':lines.extend(['','일부 처리가 완료되지 않은 문서입니다.',''])
+    elif job.status!='ready':lines.extend(['',diagnostic.get('incomplete_reason',{}).get('message','일부 처리가 완료되지 않은 문서입니다.') if diagnostic.get('incomplete_reason') else '일부 처리가 완료되지 않은 문서입니다.',''])
     seen=set()
     for unit in units:
         verified=any(link.get('verification_status')=='verified' for link in unit.requirement_links)
@@ -338,5 +340,5 @@ def result_view(db,owner,announcement,identifier):
         lines.extend(['','## '+ref['document_name']+' — 미검증 후보','',ref['text']]);seen.add(ref['paragraph_id'])
     if not units and not diagnostic.get('unfinished_sources'):lines.extend(['','오류 발생 전까지 저장된 회사 원문이 없습니다.'])
     return {'id':str(job.id),'status':job.status,'incomplete':job.status!='ready','content':'\n'.join(lines),
-            'warning':WARNING if job.status=='failed' else None,'unitCount':job.unit_count,
+            'warning':WARNING if job.status=='failed' else (diagnostic.get('incomplete_reason') or {}).get('message'),'unitCount':job.unit_count,
             'failure':diagnostic.get('generation_failure')}

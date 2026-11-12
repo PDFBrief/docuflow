@@ -4,8 +4,10 @@ from .payload import build_source_payload, export_payload
 
 WARNING = '오류로 인해 완성되지 않은 문서입니다. 오류 발생 전까지 확보한 자료이며, 미검증 후보가 포함될 수 있습니다.'
 
+BUDGET_WARNING = '검증 예산 한도에 도달하여 완성되지 않은 문서입니다. 확보한 후보 원문을 보존했으며, 미검증 내용을 완료 근거로 사용할 수 없습니다.'
 
-def failed_result(reports, corpus, args, error, *, existing=None, state=None):
+
+def preserved_result(reports, corpus, args, error, *, existing=None, state=None, budget_stop=False):
     from .builder import save
     if state is None:
         path=args.output/'bounded-state.json'
@@ -49,14 +51,22 @@ def failed_result(reports, corpus, args, error, *, existing=None, state=None):
         'document_id':str(row['document_id']),'version_id':str(row['version_id']),'document_name':row['name'],
         'page_number':row['page_number'],'verification_status':'pending'} for (owner,pid),row in candidates.items() if (owner,pid) not in kept]
     failure={'stage':getattr(error,'company_stage','generation'),'error_type':getattr(error,'company_error_type',type(error).__name__),
-             'message':WARNING}
-    payload['generation_failure']=failure
-    payload['incomplete']=True;payload['warning']=WARNING
+             'message':BUDGET_WARNING if budget_stop else WARNING}
+    payload['incomplete_reason' if budget_stop else 'generation_failure']=failure
+    payload['incomplete']=True;payload['warning']=failure['message']
     assessment=payload.setdefault('selection_validation',{'requirements':[]})
-    assessment.update(ready_for_draft=False,terminal=True,outcome='failed')
-    reviews=[{'reason':'generation_failed',**failure}]
-    save(args.output/'chain_status.json',{'status':'failed',**failure})
-    result=export_payload(args.output,payload,evidence,reviews,state='failed',preview=True)
+    assessment.update(ready_for_draft=False,terminal=True,outcome='budget_exhausted' if budget_stop else 'failed')
+    reviews=[{'reason':'budget_exhausted' if budget_stop else 'generation_failed',**failure}]
+    save(args.output/'chain_status.json',{'status':'needs_review' if budget_stop else 'failed',**failure})
+    result=export_payload(args.output,payload,evidence,reviews,state='incomplete' if budget_stop else 'failed',preview=True)
     from .progress_logging import emit
-    emit(args,'storage','failed_result_saved',failure_stage=failure['stage'],error_type=failure['error_type'],units=len(payload['units']))
+    emit(args,'storage','incomplete_result_saved' if budget_stop else 'failed_result_saved',failure_stage=failure['stage'],error_type=failure['error_type'],units=len(payload['units']))
     return result
+
+
+def failed_result(reports,corpus,args,error,**kwargs):
+    return preserved_result(reports,corpus,args,error,**kwargs)
+
+
+def budget_result(reports,corpus,args,error,**kwargs):
+    return preserved_result(reports,corpus,args,error,budget_stop=True,**kwargs)

@@ -421,7 +421,7 @@ def export_payload(output, payload, evidence, reviews, *, state, preview=False):
             "# 회사정보 A — 저장 데이터 미리보기",
             f'상태: {status} / 검색 단위: {len(payload["units"])}',
         ]
-        if payload.get('generation_failure'):
+        if payload.get('incomplete'):
             lines += ['\n> '+payload['warning']]
         if assessment:
             lines += [
@@ -449,7 +449,7 @@ def export_payload(output, payload, evidence, reviews, *, state, preview=False):
                     "출처 단락: " + ref["paragraph_id"],
                     unit["body"],
                 ]
-                if payload.get('generation_failure'):
+                if payload.get('incomplete'):
                     lines += ['검증 상태: '+('검증된 근거' if any(link.get('verification_status')=='verified' for link in unit.get('requirement_links',[])) else '미검증 후보')]
                 if unit["context"] != unit["body"]:
                     lines += ["문맥 원문:", unit["context"]]

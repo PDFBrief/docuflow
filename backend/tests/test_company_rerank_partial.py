@@ -82,3 +82,25 @@ class PartialOutputTests(unittest.TestCase):
         statuses={link['verification_status'] for unit in result['units'] for link in unit['requirement_links']}
         self.assertEqual(statuses,{'verified','pending'})
         self.assertEqual(result['generation_failure']['stage'],'rerank')
+
+    def test_budget_stop_with_zero_verified_units_preserves_pending_candidates(self):
+        from unittest.mock import patch
+        from app.services.company_information.budget import BudgetLimit, WorkBudget
+        original=WorkBudget.request
+        def request(budget,generate,stage,payload,schema):
+            if stage=='coverage_check':
+                budget.data['calls']={'screening':8,'rerank':6,'coverage':16}
+                raise BudgetLimit('coverage limit',phase='coverage',kind='total_calls')
+            return original(budget,generate,stage,payload,schema)
+        def generate(stage,payload,schema):
+            if stage=='outline':return {'sections':[dict(category='applicant_requirement',title='Activity',query='Activity',notice_ids=['n1'],requirement_quote=payload['quote_options'][0]['id'])]}
+            if stage=='requirement_check':return dict(answer_kind='applicant_response',valid=True,question='Activity?',required_parts=['P1'],reason='Demand')
+            if stage=='rerank':return {'judgments':[dict(source_id=r['id'],relevance='direct',reason='Candidate') for r in payload['company_sources']]}
+            self.fail(stage)
+        with patch.object(WorkBudget,'request',request):result=self.run_pipeline(generate)
+        self.assertTrue(result['units'])
+        self.assertTrue(all(link['verification_status']=='pending' for unit in result['units'] for link in unit['requirement_links']))
+        self.assertNotIn('generation_failure',result)
+        self.assertFalse(result['ready_for_search'])
+        self.assertEqual(result['selection_validation']['outcome'],'budget_exhausted')
+        self.assertIn('검증 예산 한도',result['warning'])
