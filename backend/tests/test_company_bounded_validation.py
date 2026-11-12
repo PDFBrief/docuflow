@@ -1,0 +1,129 @@
+import copy
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+from app.services.company_information.budget import WorkBudget, BudgetLimit
+from app.services.company_information.builder import run_chain
+from test_company_outline_chain import fixture
+
+
+class BudgetTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
+        self.time=[0.]
+        self.args=NS(output=Path(self.temp.name),work_max_calls=30,work_seconds=300.,request_timeout_seconds=45,generation_attempts=2)
+    def test_calls_persist_and_cached_calls_are_free(self):
+        budget=WorkBudget(self.args,lambda:self.time[0])
+        schema={'type':'object','properties':{'ok':{'type':'boolean'}},'required':['ok']}
+        calls=[]
+        def generate(*args):calls.append(args);return {'ok':True}
+        for i in range(8):budget.request(generate,'requirement_check',{'item':i},schema)
+        with self.assertRaises(BudgetLimit):budget.request(generate,'requirement_check',{'item':9},schema)
+        budget=WorkBudget(self.args,lambda:self.time[0])
+        self.assertEqual(budget.remaining('screening')[0],0)
+        budget.request(generate,'requirement_check',{'item':0},schema)
+        self.assertEqual(len(calls),8)
+        for i in range(22):budget.request(generate,'coverage_check',{'item':i},schema)
+        with self.assertRaises(BudgetLimit):budget.request(generate,'coverage_check',{'item':23},schema)
+        self.assertEqual(sum(budget.data['calls'].values()),30)
+    def test_time_reserves_verification_and_survives_restart(self):
+        budget=WorkBudget(self.args,lambda:self.time[0]);self.time[0]=120.
+        self.assertEqual(budget.remaining('screening')[1],0)
+        self.assertEqual(budget.remaining('coverage')[1],180.)
+        budget.save();self.time[0]=1000.
+        restored=WorkBudget(self.args,lambda:self.time[0])
+        self.assertEqual(restored.remaining('coverage')[1],180.)
+    def test_embedding_timeout_is_scoped_and_restored(self):
+        from unittest.mock import patch
+        from app.services.summary_embedding import embedding_timeout, _request_timeout
+        import os
+        with patch.dict(os.environ, {'LLM_TIMEOUT_SECONDS':'180'}):
+            self.assertEqual(_request_timeout(),180.)
+            with embedding_timeout(12.):
+                self.assertEqual(_request_timeout(),12.)
+            self.assertEqual(_request_timeout(),180.)
+
+    def test_interrupted_call_charges_reserved_time_without_charging_downtime(self):
+        budget=WorkBudget(self.args,lambda:self.time[0]);budget.data['inflight_timeout']=45;budget.save()
+        restored=WorkBudget(self.args,lambda:self.time[0])
+        self.assertEqual(restored.elapsed(),45.)
+
+
+class BoundedPipelineTests(unittest.TestCase):
+    def run_case(self, mode):
+        reports,corpus=fixture(); calls=[]
+        notices=[dict(id='n1',version_id='nv',text='Describe the proposed company activity.')]
+        def generate(stage,payload,schema):
+            calls.append(stage)
+            if stage=='outline':return {'sections':[dict(category='applicant_requirement',title='Activity',query='Activity',notice_ids=['n1'],requirement_quote=payload['quote_options'][0]['id'])]}
+            if stage=='requirement_check':return dict(answer_kind='applicant_response',valid=True,question='What activity does the company propose?',required_parts=['P1'],reason='Explicit demand')
+            if stage=='rerank':return {'judgments':[dict(source_id=r['id'],relevance='direct',reason='Candidate') for r in payload['company_sources']]}
+            if stage=='coverage_check':
+                status='not_found' if mode=='none' else 'partial' if mode=='partial' else 'supported'
+                return {'answers':[dict(part=payload['required_parts'][0],status=status,source_id='' if status=='not_found' else payload['company_sources'][0]['id'],quote='' if status=='not_found' else payload['quote_options'][0]['id'],reason='Fixture decision')]}
+            if stage=='evidence_check':return dict(answers_question=True,all_parts_supported=mode!='partial',context_preserved=True,reason='Exact quote and preserved context')
+            self.fail(stage)
+        with tempfile.TemporaryDirectory() as folder:
+            args=NS(output=Path(folder),bounded_validation=True,top_k=3,generation_context=20000,chain_max_sections=8,validation_max_calls=12,validation_seconds=180,generation_attempts=2)
+            result=run_chain(reports,corpus,args,generate=generate,embed=lambda q:dict(model='fixture',dimensions=2,embedding=[0.,1.]),notice_corpus=notices)
+            first_calls=list(calls)
+            run_chain(reports,corpus,args,generate=generate,embed=lambda q:dict(model='fixture',dimensions=2,embedding=[0.,1.]),notice_corpus=notices)
+            self.assertEqual(calls,first_calls,'Restart should reuse extraction and inference results')
+            budget=json.loads((Path(folder)/'work-budget.json').read_text(encoding='utf-8'))
+        self.assertNotIn('outline',budget['calls'])
+        self.assertLessEqual(sum(budget['calls'].values()),30)
+        self.assertFalse(result['selection_validation']['continuation_pending'])
+        return result,calls
+    def test_sufficient_evidence_finishes_verified(self):
+        result,_=self.run_case('full');self.assertTrue(result['units'])
+        self.assertTrue(result['selection_validation']['ready_for_draft'])
+        self.assertTrue(all(unit['owner_id']=='owner' for unit in result['units']))
+    def test_partial_evidence_is_preserved_and_reported(self):
+        result,_=self.run_case('partial');self.assertTrue(result['units'])
+        self.assertEqual(result['selection_validation']['outcome'],'partial')
+        self.assertFalse(result['selection_validation']['ready_for_draft'])
+    def test_no_evidence_finishes_without_endless_requeue(self):
+        result,calls=self.run_case('none');self.assertFalse(result['units'])
+        self.assertEqual(result['selection_validation']['outcome'],'needs_input')
+        self.assertEqual(result['selection_validation']['requirements'][0]['status'],'missing_evidence')
+
+    def test_extraction_reads_every_notice_even_when_more_than_eight_calls(self):
+        reports,corpus=fixture();seen=set();extraction_calls=[]
+        notices=[dict(id='n'+str(i),version_id='nv',text=('Requirement '+str(i)+' detailed company activity. ')*90) for i in range(10)]
+        def generate(stage,payload,schema):
+            if stage=='outline':
+                extraction_calls.append(stage)
+                seen.update(row['id'] for row in payload['announcement_sources'])
+                q=payload['quote_options'][0]
+                return {'sections':[dict(category='applicant_requirement',title=q['source_id'],query='Company activity',notice_ids=[q['source_id']],requirement_quote=q['id'])]}
+            if stage=='requirement_check_batch':
+                return {'judgments':[dict(id=r['id'],verdict=dict(answer_kind='notice_rule',valid=False,question='',required_parts=[],reason='Context only')) for r in payload['items']]}
+            if stage=='requirement_check':return dict(answer_kind='notice_rule',valid=False,question='',required_parts=[],reason='Context only')
+            self.fail(stage)
+        with tempfile.TemporaryDirectory() as folder:
+            args=NS(output=Path(folder),bounded_validation=True,top_k=3,generation_context=8192,chain_max_sections=4,validation_max_calls=12,validation_seconds=180,generation_attempts=2)
+            result=run_chain(reports,corpus,args,generate=generate,embed=lambda q:dict(model='fixture',dimensions=2,embedding=[0.,1.]),notice_corpus=notices)
+        self.assertEqual(seen,{row['id'] for row in notices})
+        self.assertGreater(len(extraction_calls),8)
+        self.assertFalse(result['selection_validation']['continuation_pending'])
+
+    def test_candidate_inspection_never_falls_back_to_entire_corpus(self):
+        reports,base=fixture()
+        corpus=[{**base[0], 'paragraph_id':f'p{i:02}', 'content':f'Company data {i}', 'embedding_text':f'Company data {i}'} for i in range(25)]
+        inspected=set()
+        def generate(stage,payload,schema):
+            if stage=='outline':return {'sections':[dict(category='applicant_requirement',title='Activity',query='Activity',notice_ids=['n1'],requirement_quote=payload['quote_options'][0]['id'])]}
+            if stage=='requirement_check':return dict(answer_kind='applicant_response',valid=True,question='Activity?',required_parts=['P1'],reason='Demand')
+            if stage=='rerank':return {'judgments':[dict(source_id=r['id'],relevance='partial',reason='Candidate') for r in payload['company_sources']]}
+            if stage=='coverage_check':
+                inspected.update(row['id'] for row in payload['company_sources'])
+                return {'answers':[dict(part=payload['required_parts'][0],status='not_found',source_id='',quote='',reason='No evidence')]}
+            self.fail(stage)
+        with tempfile.TemporaryDirectory() as folder:
+            args=NS(output=Path(folder),bounded_validation=True,top_k=3,generation_context=20000,chain_max_sections=4,validation_max_calls=12,validation_seconds=180,generation_attempts=2)
+            result=run_chain(reports,corpus,args,generate=generate,embed=lambda q:dict(model='fixture',dimensions=2,embedding=[1.,0.]),notice_corpus=[dict(id='n1',version_id='nv',text='Describe the activity.')])
+        self.assertEqual(len(inspected),9)
+        self.assertEqual(result['selection_validation']['requirements'][0]['additional_searches'],1)
+        self.assertNotIn('p24',inspected)

@@ -234,7 +234,7 @@ class AsyncUploadDatabaseTests(unittest.IsolatedAsyncioTestCase):
         from app.database import get_async_engine, dispose_async_engine
         from app.dependencies import get_async_db, get_current_user_id
         from app.main import app
-        from app.models import Announcement, User
+        from app.models import Announcement, User, Folder
         from app.services.preparations import ensure_preparation
 
         self.app = app
@@ -243,6 +243,14 @@ class AsyncUploadDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.connection.close)
         self.transaction = await self.connection.begin()
         self.addAsyncCleanup(self.transaction.rollback)
+        # Keep current model schema and fixture writes isolated from the developer DB.
+        from app.database import Base
+        schema = 'async_upload_test_' + uuid4().hex
+        await self.connection.exec_driver_sql('CREATE SCHEMA ' + schema)
+        await self.connection.exec_driver_sql('SET LOCAL search_path TO ' + schema + ', public')
+        await self.connection.run_sync(lambda connection: Base.metadata.create_all(connection, checkfirst=False))
+        from app.models.vectors import vector_metadata
+        await self.connection.run_sync(lambda connection: vector_metadata.create_all(connection, checkfirst=False))
         self.db = AsyncSession(
             bind=self.connection,
             expire_on_commit=False,
@@ -260,6 +268,8 @@ class AsyncUploadDatabaseTests(unittest.IsolatedAsyncioTestCase):
                 Announcement(id=self.notice, title="Async upload fixture"),
             ]
         )
+        await self.db.flush()
+        self.db.add(Folder(owner_id=self.owner, name="root"))
         await self.db.flush()
         await self.db.run_sync(
             lambda db: ensure_preparation(db, self.owner, self.notice)
