@@ -127,9 +127,9 @@ def build_create_draft_tool(context: AgentContext) -> AgentTool:
     return AgentTool(
         name="create_document_draft",
         description=(
-            "Create and save a draft in the selected application's original file format, using relevant "
-            "applicant documents, a ready company summary, and optionally announcement "
-            "attachments. Return the saved draft and download URL; never invent unsupported facts."
+            "사용자가 선택한 신청서와 같은 파일 형식으로 초안을 작성해 저장합니다. "
+            "관련 신청자 자료와 준비된 회사 정보 요약을 사용하고, 선택에 따라 공고 첨부파일도 참고합니다. "
+            "저장된 초안 정보와 다운로드 주소를 반환하며, 근거가 없는 사실은 만들어내지 않습니다."
         ),
         input_model=CreateDraftInput,
         handler=create_draft_handler,
