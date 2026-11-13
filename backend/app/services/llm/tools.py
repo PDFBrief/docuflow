@@ -1,9 +1,12 @@
 """Server-owned tool definitions and health checks for the local agent."""
 
 import os
+import asyncio
+import inspect
 import logging
+import json
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 import httpx
@@ -67,7 +70,7 @@ class AgentTool:
     name: str
     description: str
     input_model: type[BaseModel]
-    handler: Callable[[AgentContext, BaseModel], ToolResult]
+    handler: Callable[[AgentContext, BaseModel], ToolResult | Awaitable[ToolResult]]
     context: AgentContext
 
     def __post_init__(self):
@@ -85,32 +88,10 @@ class AgentTool:
                 "Server-owned context cannot be supplied as tool arguments."
             )
 
-    def execute(self, arguments: BaseModel) -> str:
-        """Return valid JSON, including safe errors; never silently truncate JSON."""
-        log_draft_call = self.name == "create_document_draft"
-        started_at = time.perf_counter()
-        if log_draft_call:
-            log.info(
-                "document_draft_tool_started request_id=%s",
-                self.context.request_id,
-            )
-        status = "internal_error"
-        try:
-            result = self.handler(self.context, arguments)
-            if not isinstance(result, ToolResult):
-                raise TypeError("Tool handlers must return ToolResult.")
-            status = result.status
-            content = result.model_dump_json()
-        except ToolFailure as exc:
-            status = exc.result.status
-            content = exc.result.model_dump_json()
-        except Exception:
-            log.exception(
-                "Agent tool failed: %s request=%s", self.name, self.context.request_id
-            )
-            content = ToolResult.failure(
-                "internal_error", "도구 실행 중 오류가 발생했습니다."
-            ).model_dump_json()
+    def _serialize(self, result: ToolResult) -> str:
+        if not isinstance(result, ToolResult):
+            raise TypeError("Tool handlers must return ToolResult.")
+        content = result.model_dump_json()
         if len(content) > 20000:
             status = "error"
             content = ToolResult.failure(
@@ -124,6 +105,87 @@ class AgentTool:
                 status,
                 elapsed_ms,
             )
+        return content
+
+    def _unexpected_error(self) -> str:
+        log.exception(
+            "Agent tool failed: %s request=%s", self.name, self.context.request_id
+        )
+        return ToolResult.failure(
+            "internal_error", "도구 실행 중 오류가 발생했습니다."
+        ).model_dump_json()
+
+    def _start_draft_log(self) -> float | None:
+        if self.name != "create_document_draft":
+            return None
+        started_at = time.perf_counter()
+        log.info("document_draft_tool_started request_id=%s", self.context.request_id)
+        return started_at
+
+    def _finish_draft_log(self, started_at: float | None, content: str | None,
+                          *, cancelled: bool = False) -> None:
+        if started_at is None:
+            return
+        # Inspect the final envelope, including errors produced by the size limit.
+        status = "internal_error"
+        if cancelled:
+            status = "cancelled"
+        elif content is not None:
+            status = json.loads(content)["status"]
+        log.info(
+            "document_draft_tool_finished request_id=%s status=%s elapsed_ms=%d",
+            self.context.request_id, status,
+            int((time.perf_counter() - started_at) * 1000),
+        )
+
+    def execute(self, arguments: BaseModel) -> str:
+        """Compatibility entry point for synchronous handlers only."""
+        started_at = self._start_draft_log()
+        content = None
+        try:
+            if inspect.iscoroutinefunction(self.handler):
+                raise TypeError("Async tools require await tool.aexecute().")
+            result = self.handler(self.context, arguments)
+            if inspect.isawaitable(result):
+                if inspect.iscoroutine(result):
+                    result.close()
+                raise TypeError("Async tools require await tool.aexecute().")
+            content = self._serialize(result)
+        except ToolFailure as exc:
+            content = self._serialize(exc.result)
+        except Exception:
+            content = self._unexpected_error()
+        finally:
+            self._finish_draft_log(started_at, content)
+        return content
+
+    async def aexecute(self, arguments: BaseModel) -> str:
+        """Await async handlers; offload legacy sync work from the event loop.
+
+        Tools execute sequentially in the agent, preserving mutation order.
+        Synchronous handlers must create/close their own DB sessions in their
+        worker thread, rather than capture a request's session.
+        """
+        started_at = self._start_draft_log()
+        content = None
+        cancelled = False
+        try:
+            if inspect.iscoroutinefunction(self.handler):
+                result = await self.handler(self.context, arguments)
+            else:
+                result = await asyncio.to_thread(self.handler, self.context, arguments)
+                if inspect.isawaitable(result):
+                    result = await result
+            content = self._serialize(result)
+        except ToolFailure as exc:
+            content = self._serialize(exc.result)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except Exception:
+            content = self._unexpected_error()
+        finally:
+            self._finish_draft_log(started_at, content, cancelled=cancelled)
         return content
 
     def definition(self) -> dict:
@@ -145,6 +207,7 @@ def get_agent_tools(*, context: AgentContext) -> tuple[AgentTool, ...]:
     from app.services.llm.ljh.doc_draft_tool import build_create_draft_tool
 
     from app.services.llm.ys.tools import get_draft_tool, get_edit_draft_tool
+    from app.services.llm.yhs.runtime import create_company_information_tools
 
     return (
         AgentTool(
@@ -160,4 +223,5 @@ def get_agent_tools(*, context: AgentContext) -> tuple[AgentTool, ...]:
         build_create_draft_tool(context),
         get_draft_tool(context),
         get_edit_draft_tool(context),
+        *create_company_information_tools(context),
     )

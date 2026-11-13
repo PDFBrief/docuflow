@@ -1,5 +1,5 @@
 import os, unittest, uuid
-from unittest.mock import patch
+from unittest.mock import patch, AsyncMock
 from types import SimpleNamespace
 from fastapi.testclient import TestClient
 from sqlalchemy import insert
@@ -15,7 +15,7 @@ class ChatTests(unittest.TestCase):
     def setUp(self):
         self.model_patch = patch("app.routers.chat.get_agent_llm")
         self.model = self.model_patch.start().return_value
-        self.model.chat.return_value = "테스트 답변"
+        self.model.achat = AsyncMock(return_value="테스트 답변")
         self.addCleanup(self.model_patch.stop)
         self.conn = get_engine().connect()
         self.tx = self.conn.begin()
@@ -88,8 +88,8 @@ class ChatTests(unittest.TestCase):
         first = self.send(client_id=key).json()
         self.assertEqual(self.send(client_id=key).json()["id"], first["id"])
         self.assertEqual(self.send("changed", client_id=key).status_code, 409)
-        self.model.chat.assert_called_once()
-        tool = self.model.chat.call_args.kwargs["tools"][0]
+        self.model.achat.assert_awaited_once()
+        tool = self.model.achat.call_args.kwargs["tools"][0]
         self.assertEqual(tool.context.user_id, self.owner)
         self.assertEqual(tool.context.announcement_id, self.notices[0])
         self.assertEqual(str(tool.context.request_id), key)
@@ -105,7 +105,7 @@ class ChatTests(unittest.TestCase):
         content = "신청서 작성 요청 " * 200 + "\n" + reference
         response = self.send(content)
         self.assertEqual(response.status_code, 200)
-        sent = self.model.chat.call_args.args[0]
+        sent = self.model.achat.call_args.args[0]
         self.assertEqual(sent[-1].content, content)
         history = self.client.get(self.path()).json()["messages"]
         self.assertEqual(history[0]["content"], content)
@@ -131,10 +131,10 @@ class ChatTests(unittest.TestCase):
 
     def test_failed_generation_can_retry_without_duplicate_user_message(self):
         key = str(uuid.uuid4())
-        self.model.chat.side_effect = RuntimeError("model unavailable")
+        self.model.achat.side_effect = RuntimeError("model unavailable")
         self.assertEqual(self.send(client_id=key).status_code, 503)
         self.assertEqual(len(self.client.get(self.path()).json()["messages"]), 1)
-        self.model.chat.side_effect = None
+        self.model.achat.side_effect = None
         self.assertEqual(self.send(client_id=key).status_code, 200)
         self.assertEqual(len(self.client.get(self.path()).json()["messages"]), 2)
 

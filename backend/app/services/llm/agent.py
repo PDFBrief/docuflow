@@ -1,6 +1,7 @@
 """Local agent model connection, independent of the document summary client."""
 
 import os
+import asyncio
 import re
 import json
 from dataclasses import dataclass
@@ -75,6 +76,26 @@ class AgentLLM:
         tools: tuple[AgentTool, ...] = (),
         max_tool_calls: int = 4
     ) -> str:
+        """Compatibility entry point for synchronous routes and workflow tools.
+
+        Async callers must use achat() so their event loop is never blocked.
+        """
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(self.achat(
+                messages, context=context, tools=tools, max_tool_calls=max_tool_calls
+            ))
+        raise RuntimeError("Use await AgentLLM.achat() inside an event loop.")
+
+    async def achat(
+        self,
+        messages: list[AgentMessage],
+        *,
+        context: str = "",
+        tools: tuple[AgentTool, ...] = (),
+        max_tool_calls: int = 4
+    ) -> str:
         """Send caller-owned history; never retain conversation state globally."""
         if not messages or messages[-1].role != "user":
             raise ValueError("Agent messages must end with a user message.")
@@ -127,13 +148,13 @@ class AgentLLM:
         }
         if registry:
             request["tools"] = [tool.definition() for tool in registry.values()]
-        with httpx.Client(
+        async with httpx.AsyncClient(
             base_url=self.base_url, timeout=self.timeout, trust_env=False
         ) as client:
 
-            def call_model(state: AgentState) -> dict:
+            async def call_model(state: AgentState) -> dict:
                 payload = {**request, "messages": state["messages"]}
-                response = client.post("/api/chat", json=payload)
+                response = await client.post("/api/chat", json=payload)
                 response.raise_for_status()
                 data = response.json()
                 if not isinstance(data, dict) or data.get("error"):
@@ -155,7 +176,7 @@ class AgentLLM:
                     raise RuntimeError("Ollama returned an empty agent response.")
                 return {"response": message, "answer": answer.strip()}
 
-            def execute_tools(state: AgentState) -> dict:
+            async def execute_tools(state: AgentState) -> dict:
                 message = state["response"]
                 calls = message["tool_calls"]
                 if state.get("calls_used", 0) + len(calls) > max_tool_calls:
@@ -200,7 +221,7 @@ class AgentLLM:
                             ),
                         ).model_dump_json()
                     else:
-                        result = tool.execute(arguments)
+                        result = await tool.aexecute(arguments)
                     messages.append(
                         {
                             "role": "tool",
@@ -232,7 +253,7 @@ class AgentLLM:
                 .add_edge("execute_tools", "call_model")
                 .compile()
             )
-            result = graph.invoke(
+            result = await graph.ainvoke(
                 {"messages": request["messages"], "calls_used": 0},
                 config={"recursion_limit": max_tool_calls * 2 + 2},
             )

@@ -140,7 +140,7 @@ class APITests(unittest.TestCase):
         result=self.client.get(self.url+'/'+state['id']+'/result').json()
         self.assertIn(body,result['content']);self.assertTrue(result['incomplete'])
 
-    def test_budget_partial_is_terminal_review_not_failed_or_searchable(self):
+    def test_budget_partial_is_terminal_review_and_searchable(self):
         from app.services.company_information.partial import BUDGET_WARNING
         job,token=self.claimed();payload,evidence=self.payload()
         payload['incomplete']=True
@@ -150,11 +150,11 @@ class APITests(unittest.TestCase):
             self.assertTrue(svc.publish(db,job,token,payload,evidence));db.commit()
         result=self.client.get(self.url).json()
         self.assertEqual(result['status'],'needs_review');self.assertEqual(result['progress']['percent'],100)
-        self.assertFalse(result['readyForDraft']);self.assertTrue(result['partialResultAvailable'])
+        self.assertTrue(result['readyForDraft']);self.assertTrue(result['reviewRequired']);self.assertTrue(result['partialResultAvailable'])
         content=self.client.get(self.url+'/'+str(job)+'/result').json()
         self.assertIn(BUDGET_WARNING,content['content'])
         self.assertIn(payload['units'][0]['body'],content['content'])
-        self.assertEqual(self.client.post(self.url+'/search',json={'embedding':[1.,0.],'model':'fixture'}).status_code,409)
+        self.assertEqual(self.client.post(self.url+'/search',json={'embedding':[1.,0.],'model':'fixture'}).status_code,200)
 
     def test_legacy_review_progress_is_normalized_to_terminal(self):
         job,token=self.claimed();payload,evidence=self.payload(ready=False)
@@ -164,7 +164,7 @@ class APITests(unittest.TestCase):
         status=self.client.get(self.url).json()
         self.assertEqual(status['status'],'needs_review')
         self.assertEqual(status['progress']['percent'],100)
-        self.assertFalse(status['readyForDraft'])
+        self.assertTrue(status['readyForDraft']);self.assertTrue(status['reviewRequired'])
 
     def test_cross_owner_access_is_denied(self):
         self.ready();self.active=self.other
@@ -192,12 +192,13 @@ class APITests(unittest.TestCase):
             self.assertEqual(db.get(A,job).status,'superseded')
             self.assertEqual(db.scalar(select(func.count()).select_from(Unit)),0)
 
-    def test_unvalidated_A_never_enables_draft(self):
+    def test_review_A_enables_draft_without_marking_verified(self):
         job,token=self.claimed();payload,evidence=self.payload(False)
         with self.factory() as db:svc.publish(db,job,token,payload,evidence);db.commit()
         self.assertEqual(self.client.get(self.url).json()['status'],'needs_review')
-        self.assertFalse(self.client.get(self.url).json()['readyForDraft'])
-        self.assertEqual(self.client.get(self.url).json()['progress']['percent'],100)  # Processing ended; draft eligibility stays false.
+        state=self.client.get(self.url).json()
+        self.assertTrue(state['readyForDraft']);self.assertTrue(state['reviewRequired'])
+        self.assertEqual(state['progress']['percent'],100)
 
     def test_heartbeat_stage_updates_preserve_progress(self):
         job,token=self.claimed()
