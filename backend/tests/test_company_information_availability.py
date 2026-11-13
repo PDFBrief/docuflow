@@ -1,0 +1,102 @@
+"""A selection policy tested locally without PostgreSQL or external services."""
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from uuid import uuid4
+from unittest.mock import patch
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Session
+from app.models.company_information import CompanyInformationDocument as A
+from app.services import company_information_service as svc
+
+
+@pytest.fixture
+def scope():
+    engine = sa.create_engine("sqlite://")
+    metadata = sa.MetaData()
+    # Same column names and mapper; omit PostgreSQL-only constraints/defaults.
+    table = sa.Table(A.__tablename__, metadata, *[
+        sa.Column(c.name, sa.JSON() if isinstance(c.type, JSONB) else c.type,
+                  primary_key=c.primary_key, nullable=c.nullable)
+        for c in A.__table__.columns
+    ])
+    metadata.create_all(engine)
+    prep = SimpleNamespace(id=uuid4(), owner_id=uuid4(), announcement_id="notice-current")
+    with Session(engine) as db:
+        def add(status, version=1, digest="current", units=1, **kwargs):
+            row = A(id=uuid4(), owner_id=prep.owner_id, preparation_id=prep.id,
+                    announcement_id=prep.announcement_id, version=version, status=status,
+                    snapshot={}, snapshot_hash=digest, unit_count=units,
+                    requirements=[], missing_information=[{"status": "validation_incomplete"}],
+                    diagnostics={}, attempts=0, created_at=datetime.now(timezone.utc),
+                    updated_at=datetime.now(timezone.utc))
+            for key, value in kwargs.items(): setattr(row, key, value)
+            db.add(row); db.flush()
+            return row
+        yield db, prep, add
+    engine.dispose()
+
+
+@pytest.mark.parametrize("status", ["ready", "needs_review"])
+def test_available_accepts_usable_a_and_preserves_status(scope, status):
+    db, prep, add = scope
+    row = add(status)
+    assert svc.available(db, prep, "current").id == row.id
+    assert row.status == status
+
+
+@pytest.mark.parametrize("status", ["failed", "superseded", "queued", "running"])
+def test_latest_unusable_a_never_falls_back_to_older_ready(scope, status):
+    db, prep, add = scope
+    add("ready")
+    add(status, version=2)
+    assert svc.available(db, prep, "current") is None
+
+
+def test_latest_review_is_selected_over_older_ready(scope):
+    db, prep, add = scope
+    add("ready")
+    latest = add("needs_review", version=2)
+    assert svc.available(db, prep, "current").id == latest.id
+
+
+def test_old_snapshot_empty_a_and_other_scopes_are_excluded(scope):
+    db, prep, add = scope
+    row = add("needs_review", digest="old")
+    assert svc.available(db, prep, "current") is None
+    row.snapshot_hash = "current"; row.unit_count = 0; db.flush()
+    assert svc.available(db, prep, "current") is None
+    row.unit_count = 1; db.flush()
+    for key, other in [("owner_id", uuid4()), ("id", uuid4()), ("announcement_id", "another")]:
+        scope_values = vars(prep).copy(); scope_values[key] = other
+        assert svc.available(db, SimpleNamespace(**scope_values), "current") is None
+
+
+def test_status_reports_usable_but_review_required(scope):
+    db, prep, add = scope
+    row = add("needs_review")
+    with patch.object(svc, "owned_preparation", return_value=prep), patch.object(svc, "snapshot", return_value=({}, "current")):
+        state = svc.status_view(db, prep.owner_id, prep.announcement_id)
+    assert state["readyForDraft"] is True
+    assert state["reviewRequired"] is True
+    assert state["status"] == "needs_review"
+    assert state["incomplete"] is True
+    assert state["availableDocumentId"] == str(row.id)
+
+
+def test_common_search_preserves_review_status_and_pending_links():
+    row = SimpleNamespace(id=uuid4(), status="needs_review", version=2,
+                          missing_information=["검증 미완료"])
+    unit = SimpleNamespace(id=uuid4(), content="원문", context="문맥", source_refs=[],
+                           requirement_links=[{"verification_status": "pending"}])
+    db = SimpleNamespace(scalar=lambda query: 1,
+                         execute=lambda query: SimpleNamespace(all=lambda: [(unit, 0.7)]))
+    with patch.object(svc, "owned_preparation", return_value=object()), \
+         patch.object(svc, "snapshot", return_value=({}, "current")), \
+         patch.object(svc, "available", return_value=row):
+        result = svc.search_units(db, uuid4(), "notice", [1., 0.], "fixture")
+    assert result["documentStatus"] == "needs_review" and result["reviewRequired"]
+    assert result["missingInformation"] == ["검증 미완료"]
+    assert result["items"][0]["requirementLinks"][0]["verification_status"] == "pending"

@@ -1,0 +1,528 @@
+"""
+기업정보 및 지원사업 공고 조회 Tool
+
+담당 기능:
+1. search_company_information
+   - 기업정보 검색
+
+2. get_evidence_detail
+   - 기업정보 원문 및 출처 조회
+
+3. search_announcement
+   - 지원사업 공고 검색
+
+4. get_announcement_detail
+   - 지원사업 공고 상세 조회
+
+5. get_company_information_status
+   - 기업정보 검증 상태 조회
+
+6. check_eligibility
+   - 지원자격 검토용 근거 수집
+
+초안 작성 및 수정 로직은 포함하지 않는다.
+"""
+
+import json
+
+from typing import Protocol
+
+from .repository import CompanyUnitRepository
+from app.services.llm.contracts import ToolResult
+
+
+def result_size(payload):
+    return len(ToolResult(status="success", data={
+        key: value for key, value in payload.items() if key != "ok"
+    }).model_dump_json())
+
+
+class AnnouncementGateway(Protocol):
+    """
+    지원사업 공고 조회 인터페이스.
+
+    기존 공고 검색 서비스를 재사용하기 위해
+    실제 구현과 Tool 사이에 공통 규격을 정의한다.
+
+    구현체는 다음 두 함수를 제공해야 한다.
+
+    search():
+        검색어에 해당하는 공고 목록 반환
+
+    get():
+        특정 공고의 상세정보 반환
+
+    공고 접근 권한이 있는지도 구현체에서 확인한다.
+    """
+
+    async def search(
+        self,
+        owner_id: str,
+        query: str,
+        limit: int,
+    ) -> list[dict]:
+        ...
+
+    async def get(
+        self,
+        owner_id: str,
+        announcement_id: str,
+    ) -> dict | None:
+        ...
+
+
+def as_record_list(value) -> list[dict]:
+    """
+    JSON 데이터를 dict 목록으로 변환한다.
+
+    source_refs와 requirement_links는
+    일반적으로 PostgreSQL JSONB 컬럼에 저장된다.
+
+    DB 드라이버 또는 기존 코드에 따라
+    list, dict, JSON 문자열로 반환될 수 있어
+    이를 하나의 형태로 정규화한다.
+    """
+
+    if value is None:
+        return []
+
+    # JSON 문자열이면 Python 객체로 변환한다.
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return []
+
+    # 단일 객체는 목록으로 감싼다.
+    if isinstance(value, dict):
+        value = [value]
+
+    # 목록이 아니라면 유효하지 않은 데이터다.
+    if not isinstance(value, list):
+        return []
+
+    # 목록 내부에서도 dict 항목만 반환한다.
+    return [
+        item
+        for item in value
+        if isinstance(item, dict)
+    ]
+
+
+def get_links(row: dict) -> list[dict]:
+    """
+    기업정보의 공고 요구사항 연결 정보를 반환한다.
+
+    requirement_links 내부에는
+    요구사항, 관련성 판단, 검증 상태 등이 포함된다.
+    """
+
+    return as_record_list(
+        row.get("requirement_links")
+    )
+
+
+def get_refs(row: dict) -> list[dict]:
+    """
+    기업정보의 원문 참조 정보를 반환한다.
+
+    source_refs에는 원문 텍스트,
+    문서명, 문단 ID, 페이지 번호 등이 포함된다.
+    """
+
+    return as_record_list(
+        row.get("source_refs")
+    )
+
+
+def verification_status(row: dict) -> str:
+    """
+    기업정보의 관련성 검증 상태를 확인한다.
+
+    상태 판단 기준:
+        모든 항목 verified -> verified
+        모든 항목 pending  -> pending
+        모든 항목 rejected -> rejected
+        상태가 서로 다름   -> mixed
+        상태 정보가 없음   -> unknown
+
+    주의:
+        verified는 관련성 검토 상태이며,
+        기업 실적의 실제 진위를 보장하지 않는다.
+    """
+
+    if "verification_status" in row:
+        value = row["verification_status"]
+        return value if value in {"verified", "pending", "rejected", "mixed", "unknown"} else "unknown"
+
+    links = get_links(row)
+
+    if not links:
+        return "unknown"
+
+    statuses = {
+        str(
+            link.get("verification_status")
+            or "unknown"
+        )
+        for link in links
+    }
+
+    if len(statuses) > 1:
+        return "mixed"
+
+    value = next(iter(statuses))
+    return value if value in {"verified", "pending", "rejected", "unknown"} else "unknown"
+
+
+class InformationRetrievalTools:
+    """
+    공통 정보 조회 Tool 클래스.
+
+    기업정보와 지원사업 공고 관련 기능을 제공한다.
+
+    Args:
+        company_repository:
+            기업정보 DB 조회 Repository
+
+        announcement_gateway:
+            기존 공고 검색 서비스 연결 객체
+    """
+
+    def __init__(
+        self,
+        company_repository: CompanyUnitRepository,
+        announcement_gateway: AnnouncementGateway | None = None,
+    ):
+        # 기업정보 DB 조회 담당.
+        self.company_repository = company_repository
+
+        # 기존 공고 검색 서비스 연결 담당.
+        self.announcement_gateway = announcement_gateway
+
+    async def search_company_information(
+        self,
+        owner_id: str,
+        query: str,
+        limit: int = 5,
+        include_pending: bool = True,
+    ) -> dict:
+        """
+        Tool 1. 기업정보 검색.
+
+        사용 예:
+            "우리 회사의 해외 수출 실적을 찾아줘."
+
+        처리 과정:
+        1. 기업정보 하이브리드 검색 실행
+        2. 원문 참조 및 검증 상태 추출
+        3. 에이전트가 사용할 형태로 가공
+        4. 검색 결과 반환
+        """
+
+        # 1. Repository에서 관련 기업정보 검색.
+        rows = await self.company_repository.search(
+            owner_id=owner_id,
+            query=query,
+            limit=limit,
+            include_pending=include_pending,
+        )
+
+        results = []
+        for row in rows:
+            status = verification_status(row)
+            if not include_pending and status != "verified":
+                continue
+            excerpt = str(row.get("excerpt", row.get("content") or ""))[:600]
+            length = row.get("content_length", len(row.get("content") or excerpt))
+            results.append({
+                "unit_id": row["id"], "document_id": row["document_id"],
+                "document_status": row.get("document_status"),
+                "review_required": row.get("document_status") == "needs_review",
+                "excerpt": excerpt, "content_length": length,
+                "content_truncated": len(excerpt) < length,
+                "verification_status": status,
+                "similarity": row.get("similarity"), "rrf_score": row.get("rrf_score"),
+            })
+        payload = {
+            "ok": True, "query": query, "total": len(results), "results": results,
+            "candidate_count": len(results), "results_omitted": False,
+            "warning": "검색 미리보기입니다. 본문·출처는 get_evidence_detail로 확인하세요. needs_review A는 검토가 필요합니다. pending은 미검증이며 rejected는 채택 근거가 아닙니다.",
+        }
+        # Measure the complete common ToolResult, including JSON escaping.
+        # Keep room below AgentTool's final 20,000-character safety limit.
+        while result_size(payload) > 16000 and results:
+            if any(len(item["excerpt"]) > 32 for item in results):
+                for item in results:
+                    item["excerpt"] = item["excerpt"][:max(32, len(item["excerpt"]) // 2)]
+                    item["content_truncated"] = len(item["excerpt"]) < item["content_length"]
+            else:
+                results.pop()
+                payload["results_omitted"] = True
+            payload["total"] = len(results)
+        return payload
+
+    async def get_evidence_detail(
+        self, owner_id: str, unit_id: str, section: str = "content",
+        offset: int = 0, limit: int = 2000,
+    ) -> dict:
+        """Page one exact section. JSON sections reconstruct losslessly by concatenation."""
+        row = await self.company_repository.get_by_id(owner_id=owner_id, unit_id=unit_id)
+        if row is None:
+            return {"ok": False, "error": "unit_not_found"}
+        refs, links = get_refs(row), get_links(row)
+        if section == "references":
+            full_text = json.dumps(refs, ensure_ascii=False, separators=(",", ":"))
+            encoding = "json"
+        elif section == "requirement_links":
+            full_text = json.dumps(links, ensure_ascii=False, separators=(",", ":"))
+            encoding = "json"
+        else:
+            full_text = str(row.get(section) or "")
+            encoding = "text"
+        if offset > len(full_text):
+            return {"ok": False, "error": "invalid_arguments"}
+        end = min(len(full_text), offset + limit)
+        payload = {
+            "ok": True, "unit_id": row["id"], "document_id": row["document_id"],
+                "document_status": row.get("document_status"),
+                "review_required": row.get("document_status") == "needs_review",
+            "section": section, "encoding": encoding, "offset": offset,
+            "text": full_text[offset:end], "total_characters": len(full_text),
+            "has_more": end < len(full_text),
+            "next_offset": end if end < len(full_text) else None,
+            "reference_count": len(refs), "requirement_link_count": len(links),
+            "verification_status": verification_status(row),
+            "source_available": any(isinstance(ref.get("text"), str) and ref["text"].strip() for ref in refs),
+            "real_world_verification": "not_checked_by_tool",
+            "available_sections": ["content", "context", "references", "requirement_links"],
+            "paging_note": "동일 section의 next_offset부터 이어서 조회하세요. encoding=json 구간은 모든 text를 연결한 뒤 JSON으로 해석하세요.",
+        }
+        # Even quotes/control characters and pathological metadata cannot silently
+        # truncate a JSON envelope. Cursor positions refer to decoded text characters.
+        while result_size(payload) > 16000:
+            if end - offset <= 1:
+                return {"ok": False, "error": "result_too_large"}
+            end = offset + max(1, (end - offset) // 2)
+            payload.update(text=full_text[offset:end], has_more=end < len(full_text),
+                           next_offset=end if end < len(full_text) else None)
+        return payload
+
+    async def search_announcement(
+        self,
+        owner_id: str,
+        query: str,
+        limit: int = 5,
+    ) -> dict:
+        """
+        Tool 3. 지원사업 공고 검색.
+
+        사용 예:
+            "AI 관련 정부 지원사업을 찾아줘."
+
+        기존 공고 검색 서비스의 search()를 호출한다.
+        """
+
+        # 공고 서비스가 연결되지 않은 경우.
+        if self.announcement_gateway is None:
+            return {
+                "ok": False,
+                "error": (
+                    "announcement_gateway_not_connected"
+                ),
+            }
+
+        # 1. 공고 검색 서비스 호출.
+        results = await self.announcement_gateway.search(
+            owner_id=owner_id,
+            query=query,
+            limit=limit,
+        )
+
+        # 2. 공고 목록 반환.
+        return {
+            "ok": True,
+            "query": query,
+            "total": len(results),
+            "results": results,
+        }
+
+    async def get_announcement_detail(
+        self,
+        owner_id: str,
+        announcement_id: str,
+    ) -> dict:
+        """
+        Tool 4. 지원사업 공고 상세정보 조회.
+
+        사용 예:
+            "이 공고의 지원 대상과 제출서류를 알려줘."
+
+        공고 ID를 기준으로 상세정보를 조회한다.
+        """
+
+        if self.announcement_gateway is None:
+            return {
+                "ok": False,
+                "error": (
+                    "announcement_gateway_not_connected"
+                ),
+            }
+
+        # 1. 기존 공고 조회 서비스 호출.
+        announcement = (
+            await self.announcement_gateway.get(
+                owner_id=owner_id,
+                announcement_id=announcement_id,
+            )
+        )
+
+        # 2. 존재하지 않거나 접근할 수 없는 공고.
+        if announcement is None:
+            return {
+                "ok": False,
+                "error": "announcement_not_found",
+            }
+
+        # 3. 공고 상세정보 반환.
+        return {
+            "ok": True,
+            "announcement": announcement,
+        }
+
+    async def get_company_information_status(
+        self,
+        owner_id: str,
+    ) -> dict:
+        """
+        Tool 5. 기업정보 관련성 검증 상태 조회.
+
+        사용 예:
+            "현재 pending 상태의 기업정보는 몇 개야?"
+
+        해당 기업의 정보 중
+        verified, pending, rejected 개수를 집계한다.
+        """
+
+        # 1. Repository에서 상태 집계.
+        status = await self.company_repository.get_status(
+            owner_id=owner_id,
+        )
+
+        # 2. 결과 반환.
+        return {
+            "ok": True,
+            "status": status,
+            "document_status": status.get("document_status"),
+            "review_required": status.get("document_status") == "needs_review",
+            "note": (
+                "이 결과는 기업정보의 관련성 검증 상태 "
+                "집계입니다. 문서 처리 작업 완료 여부나 "
+                "실적의 사실 검증을 의미하지 않습니다. "
+                "하나의 unit에 여러 상태가 있으면 "
+                "상태별 집계에 중복 포함될 수 있습니다."
+            ),
+        }
+
+    async def check_eligibility(
+        self,
+        owner_id: str,
+        announcement_id: str,
+        company_query: str | None = None,
+    ) -> dict:
+        """
+        Tool 6. 지원사업 지원자격 검토 자료 수집.
+
+        사용 예:
+            "우리 회사가 이 공고에 지원할 수 있어?"
+
+        처리 과정:
+        1. 공고 상세정보 조회
+        2. 지원자격 내용 추출
+        3. 관련 기업정보 검색
+        4. 지원자격 검토용 데이터 반환
+
+        주의:
+            현재는 근거 수집까지만 수행한다.
+            실제 지원 가능 여부를 자동 확정하지 않는다.
+        """
+
+        # 1. 공고 상세정보 조회.
+        announcement_result = (
+            await self.get_announcement_detail(
+                owner_id=owner_id,
+                announcement_id=announcement_id,
+            )
+        )
+
+        # 공고를 찾지 못한 경우 오류 반환.
+        if not announcement_result["ok"]:
+            return announcement_result
+
+        announcement = announcement_result[
+            "announcement"
+        ]
+
+        # 2. 공고 지원자격 추출.
+        #
+        # 공고 Gateway에서는 eligibility 필드를
+        # 공통 형식으로 제공하는 것이 권장된다.
+        eligibility = (
+            announcement.get("eligibility")
+            or announcement.get("qualifications")
+            or announcement.get("requirements")
+            or ""
+        )
+
+        # 지원자격이 list/dict인 경우에도
+        # 검색에 사용할 수 있도록 문자열로 변환한다.
+        if isinstance(eligibility, str):
+            eligibility_text = eligibility
+        else:
+            eligibility_text = json.dumps(
+                eligibility,
+                ensure_ascii=False,
+                default=str,
+            )
+
+        # 3. 검색어 결정.
+        #
+        # 사용자가 특정 확인 조건을 전달했다면
+        # 그 값을 우선 사용한다.
+        #
+        # 그렇지 않으면 공고 지원자격을 활용한다.
+        search_query = (
+            company_query
+            or eligibility_text[:300]
+            or "기업 업종 규모 실적"
+        )
+
+        # 4. 관련 기업정보 검색.
+        #
+        # pending 데이터도 참고 자료로 활용할 수 있게
+        # include_pending=True로 설정한다.
+        company_result = (
+            await self.search_company_information(
+                owner_id=owner_id,
+                query=search_query,
+                limit=10,
+                include_pending=True,
+            )
+        )
+
+        # 5. 공고 조건과 기업정보를 함께 반환.
+        #
+        # 실제 지원 가능 여부는 판단하지 않으므로
+        # decision은 needs_review로 표시한다.
+        return {
+            "ok": True,
+            "announcement_id": announcement_id,
+            "eligibility_text": eligibility_text,
+            "company_evidence": company_result["results"],
+            "decision": "needs_review",
+            "reason": (
+                "공고 지원자격과 관련 기업정보를 "
+                "조회했습니다. 조건별 충족 여부와 "
+                "근거의 검증 상태를 추가로 확인해야 합니다."
+            ),
+        }

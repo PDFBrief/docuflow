@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import select, func, text, delete
 import uuid
 import httpx
+from anyio import from_thread
 from app.services.llm.agent import AgentMessage as ModelMessage, get_agent_llm
 from app.services.llm.tools import get_agent_tools
 from app.services.llm.contracts import AgentContext
@@ -186,6 +187,16 @@ def delete_turn(
             lock.commit()
 
 
+async def generate_agent_reply(model_messages, reference, agent_context):
+    # send/send_reply run in FastAPI's worker thread with synchronous DB sessions.
+    # Execute async tools on the application loop so pooled async connections are
+    # never reused across temporary asyncio.run() loops.
+    return await get_agent_llm().achat(
+        model_messages, context=reference,
+        tools=get_agent_tools(context=agent_context),
+    )
+
+
 def send_reply(announcement_id, payload, user, db):
     require_announcement(db, announcement_id)
     try:
@@ -262,16 +273,16 @@ def send_reply(announcement_id, payload, user, db):
                 )
             db.commit()
             try:
-                answer = get_agent_llm().chat(
+                answer = from_thread.run(
+                    generate_agent_reply,
                     model_messages,
-                    context="파일 내용은 메시지에 직접 포함되지 않습니다. 첨부 문서 ID가 있으면 권한이 적용된 도구로 조회하세요. 처리 중인 파일은 아직 사용할 수 없을 수 있습니다.\n" + context,
-                    tools=get_agent_tools(
-                        context=AgentContext(
-                            user_id=user.id,
-                            announcement_id=announcement_id,
-                            conversation_id=conversation_id,
-                            request_id=payload.clientMessageId,
-                        )
+                    "파일 내용은 메시지에 직접 포함되지 않습니다. 첨부 문서 ID가 있으면 권한이 적용된 도구로 조회하세요. 처리 중인 파일은 아직 사용할 수 없을 수 있습니다.\n"
+                    "회사정보는 현재 공고의 최신 A 검색 도구로 조회하세요. pending은 미검증이며 rejected는 채택 근거로 사용하지 마세요.\n" + context,
+                    AgentContext(
+                        user_id=user.id,
+                        announcement_id=announcement_id,
+                        conversation_id=conversation_id,
+                        request_id=payload.clientMessageId,
                     ),
                 )
             except (httpx.HTTPError, RuntimeError, ValueError):
