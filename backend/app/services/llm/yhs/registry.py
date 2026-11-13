@@ -20,6 +20,7 @@ from pydantic import ValidationError
 
 from .schemas import (
     SearchCompanyArgs,
+    MissingCompanyInformationArgs,
     EvidenceDetailArgs,
     SearchAnnouncementArgs,
     AnnouncementDetailArgs,
@@ -42,6 +43,7 @@ logger = logging.getLogger(__name__)
 # 어떤 Pydantic 모델을 사용할지 결정한다.
 TOOL_MODELS = {
     "search_company_information": SearchCompanyArgs,
+    "get_missing_company_information": MissingCompanyInformationArgs,
     "get_evidence_detail": EvidenceDetailArgs,
     "search_announcement": SearchAnnouncementArgs,
     "get_announcement_detail": AnnouncementDetailArgs,
@@ -55,6 +57,7 @@ TOOL_MODELS = {
 # LLM은 이 설명을 참고해
 # 사용자 질문에 적절한 Tool을 선택한다.
 TOOL_DESCRIPTIONS = {
+    "get_missing_company_information": "누락·부족·추가로 필요한 회사자료를 질문하면 먼저 호출한다. A에 저장된 요구사항 판정을 조회한다. 검증 미완료와 자료에서 찾지 못함을 구분하며, 원문 재검색이나 새 검증을 수행하지 않는다. 목록 has_more는 offset=next_offset으로, 원본 JSON은 record_index와 text_offset으로 조회한다.",
     "search_company_information": (
         "현재 기업의 사업 내용, 실적, 기술, 제품 등 "
         "관련 기업정보를 검색한다. pending 후보도 "
@@ -115,6 +118,7 @@ class InformationToolRegistry:
         # LLM이 임의의 클래스 메서드를
         # 실행하지 못하도록 제한하는 목적이다.
         self._handlers = {
+            "get_missing_company_information": information_tools.get_missing_company_information,
             "search_company_information":
                 information_tools.search_company_information,
 
@@ -280,10 +284,12 @@ class InformationToolRegistry:
 
         # 4. 검증된 인자를 이용해 Tool 실행.
         try:
-            return await handler(
+            result = await handler(
                 owner_id=str(owner_id),
                 **validated.model_dump(),
             )
+            self.information_tools.log_result(name, result, validated.model_dump())
+            return result
 
         except CompanyInformationUnavailable:
             return {

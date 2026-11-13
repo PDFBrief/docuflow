@@ -426,7 +426,7 @@ class AgentToolLoopTests(unittest.TestCase):
         names = {tool.name for tool in tools}
         self.assertIn("check_ollama_health", names)
         self.assertTrue({"search_company_information", "get_evidence_detail",
-                         "get_company_information_status"} <= names)
+                         "get_company_information_status", "get_missing_company_information"} <= names)
         self.assertNotIn("search_announcement", names)
         self.assertNotIn("get_announcement_detail", names)
 
@@ -673,7 +673,10 @@ class DraftToolLoggingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs("app.services.llm.tools", level="INFO") as captured:
             with self.assertRaises(asyncio.CancelledError):
                 await tool.aexecute(HealthCheckInput())
-        self.assertEqual(len(captured.records), 2)
+        draft_logs = [r.getMessage() for r in captured.records if "document_draft_tool_" in r.getMessage()]
+        self.assertEqual(len(draft_logs), 2)
+        self.assertIn("status=cancelled", draft_logs[-1])
+        self.assertIn("agent_tool_finished", captured.records[-1].getMessage())
         self.assertIn("status=cancelled", captured.records[-1].getMessage())
 
     async def test_company_tools_serialize_without_draft_log_variables(self):
@@ -685,7 +688,125 @@ class DraftToolLoggingTests(unittest.IsolatedAsyncioTestCase):
             with patch("app.services.llm.tools.log.info") as info:
                 for content in (tool.execute(HealthCheckInput()), await tool.aexecute(HealthCheckInput())):
                     self.assertEqual(json.loads(content)["status"], "success")
-                info.assert_not_called()
+                self.assertEqual(info.call_count, 4)
+                self.assertFalse(any("document_draft_tool_" in call.args[0] for call in info.call_args_list))
+
+
+class ToolCallFormatRecoveryTests(unittest.TestCase):
+    def test_text_call_is_not_executed_and_one_formal_retry_succeeds(self):
+        from unittest.mock import Mock
+        helper = AgentToolLoopTests()
+        handler = Mock(return_value=ToolResult(status="success", data={"found": True}))
+        raw = json.dumps({"name": "fixture", "arguments": {"value": 999}})
+        result = helper.run_chat([
+            {"role": "assistant", "content": raw}, helper.call({"value": 2}),
+            {"role": "assistant", "content": "조회 완료"}], handler)
+        self.assertEqual(result, "조회 완료")
+        self.assertEqual(len(helper.requests), 3)
+        handler.assert_called_once()
+        self.assertEqual(handler.call_args.args[1].value, 2)
+        self.assertEqual(helper.requests[1]["messages"][-1]["role"], "system")
+
+    def test_repeated_call_json_returns_safe_answer_without_execution(self):
+        from unittest.mock import Mock
+        helper = AgentToolLoopTests()
+        handler = Mock()
+        raw = '```json\n{"name":"fixture","arguments":{"value":999}}\n```'
+        result = helper.run_chat([{"role": "assistant", "content": raw}] * 2, handler)
+        self.assertNotIn('"arguments"', result)
+        self.assertIn("완료하지 못했습니다", result)
+        self.assertEqual(len(helper.requests), 2)
+        handler.assert_not_called()
+
+    def test_retry_budget_is_shared_across_entire_tool_loop(self):
+        from unittest.mock import Mock
+        helper = AgentToolLoopTests()
+        handler = Mock(return_value=ToolResult(status="success"))
+        raw = {"role": "assistant", "content": '{"name":"fixture","arguments":{"value":2}}'}
+        result = helper.run_chat([raw, helper.call(), raw], handler)
+        self.assertEqual(len(helper.requests), 3)
+        handler.assert_called_once()
+        self.assertIn("완료하지 못했습니다", result)
+
+    def test_normal_json_and_explanations_are_not_executed_or_retried(self):
+        from unittest.mock import Mock
+        for answer in ('{"company":"예시"}', '호출 예시: {"name":"fixture","arguments":{}}'):
+            helper = AgentToolLoopTests()
+            handler = Mock()
+            self.assertEqual(helper.run_chat([{"role": "assistant", "content": answer}], handler), answer)
+            self.assertEqual(len(helper.requests), 1)
+            handler.assert_not_called()
+
+
+class AgentDiagnosticLoggingTests(unittest.TestCase):
+    def test_request_tool_choice_and_final_response_can_be_correlated(self):
+        helper = AgentToolLoopTests()
+        from unittest.mock import Mock
+        handler = Mock(return_value=ToolResult(status="success", data={"answer": 37.5}))
+        with self.assertLogs("app.services.llm", level="INFO") as captured:
+            helper.run_chat([helper.call(), {"role": "assistant", "content": "성장률 37.5%"}], handler)
+        events = {}
+        for record in captured.records:
+            message = record.getMessage()
+            if message.startswith(("agent_request ", "agent_model_request ", "agent_model_response ", "agent_finished ")):
+                event, raw = message.split(" ", 1)
+                events.setdefault(event, []).append(json.loads(raw))
+        request_id = str(helper.bound_context.request_id)
+        self.assertTrue(all(row["request_id"] == request_id for rows in events.values() for row in rows))
+        self.assertEqual(events["agent_request"][0]["context_tokens"], 2048)
+        choice = events["agent_model_response"][0]
+        self.assertEqual(choice["tool_calls"][0], {"name": "fixture", "arguments": {"value": 2}})
+        self.assertEqual(events["agent_finished"][0]["calls_used"], 1)
+        self.assertTrue(any("agent_tool_finished" in r.getMessage() and request_id in r.getMessage() for r in captured.records))
+
+    def test_output_limit_and_token_counts_are_logged(self):
+        real_client = httpx.AsyncClient
+        def respond(request):
+            return httpx.Response(200, json={"done": True, "done_reason": "length",
+                "prompt_eval_count": 2010, "eval_count": 512,
+                "message": {"role": "assistant", "content": "잘린 답변"}})
+        with patch("app.services.llm.agent.httpx.AsyncClient", side_effect=lambda **kwargs:
+                   real_client(**kwargs, transport=httpx.MockTransport(respond))), \
+             self.assertLogs("app.services.llm.agent", level="INFO") as captured:
+            AgentLLM("model", "http://localhost:11434", 2048, 0, 5, 512).chat(
+                [AgentMessage(role="user", content="성장률 알려줘")])
+        event = next(json.loads(r.getMessage().split(" ", 1)[1]) for r in captured.records
+                     if r.getMessage().startswith("agent_model_response "))
+        self.assertTrue(event["output_limited"])
+        self.assertEqual(event["done_reason"], "length")
+        self.assertEqual(event["prompt_eval_count"], 2010)
+        self.assertEqual(event["eval_count"], 512)
+
+    def test_long_arguments_are_bounded_for_diagnostics(self):
+        from app.services.llm.agent import diagnostic_arguments
+        original = {"query": "x" * 10000, "nested": {"value": ["x"] * 100}}
+        summary = diagnostic_arguments(original)
+        self.assertEqual(summary["query"]["characters"], 10000)
+        self.assertEqual(len(summary["query"]["preview"]), 200)
+        self.assertLess(len(json.dumps(summary)), 1000)
+        self.assertEqual(len(original["query"]), 10000)
+
+
+class AgentHTTPErrorLoggingTests(unittest.TestCase):
+    def test_400_error_body_is_logged_with_request_id_and_still_raises(self):
+        helper = AgentToolLoopTests()
+        real_client = httpx.AsyncClient
+        context = helper.context()
+        tool = AgentTool("fixture", "test", HealthCheckInput,
+                         lambda ctx, args: ToolResult(status="success"), context)
+        with patch("app.services.llm.agent.httpx.AsyncClient", side_effect=lambda **kwargs:
+                   real_client(**kwargs, transport=httpx.MockTransport(lambda request:
+                       httpx.Response(400, json={"error": "template rejected tools " + "x" * 2000})))), \
+             self.assertLogs("app.services.llm.agent", level="ERROR") as captured:
+            with self.assertRaises(httpx.HTTPStatusError):
+                AgentLLM("test-model", "http://localhost:11434", 2048, 0, 5, 512).chat(
+                    [AgentMessage(role="user", content="수출 정보")], tools=(tool,))
+        entry = json.loads(captured.records[0].getMessage().split(" ", 1)[1])
+        self.assertEqual(entry["request_id"], str(context.request_id))
+        self.assertEqual(entry["status_code"], 400)
+        self.assertEqual(entry["model"], "test-model")
+        self.assertTrue(entry["error_preview"].startswith("template rejected tools"))
+        self.assertLessEqual(len(entry["error_preview"]), 1200)
 
 
 if __name__ == "__main__":

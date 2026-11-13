@@ -24,11 +24,15 @@
 """
 
 import json
+import logging
 
 from typing import Protocol
 
 from .repository import CompanyUnitRepository
 from app.services.llm.contracts import ToolResult
+
+
+log = logging.getLogger(__name__)
 
 
 def result_size(payload):
@@ -200,6 +204,41 @@ class InformationRetrievalTools:
         # 기존 공고 검색 서비스 연결 담당.
         self.announcement_gateway = announcement_gateway
 
+    def log_result(self, name, payload, arguments):
+        if name not in {"search_company_information", "get_evidence_detail",
+                        "get_company_information_status", "get_missing_company_information"}:
+            return
+        context = getattr(self.company_repository, "context", None)
+        record = {
+            "request_id": str(context.request_id) if context is not None else None,
+            "tool": name, "ok": payload.get("ok"), "query": arguments.get("query"),
+            "unit_id": payload.get("unit_id"), "document_id": payload.get("document_id"),
+            "document_status": payload.get("document_status"),
+        }
+        if name == "search_company_information":
+            record.update(total=payload.get("total"), results_omitted=payload.get("results_omitted"), results=[{
+                "unit_id": item.get("unit_id"), "document_id": item.get("document_id"),
+                "similarity": item.get("similarity"), "rrf_score": item.get("rrf_score"),
+                "verification_status": item.get("verification_status"),
+                "document_status": item.get("document_status"),
+                "excerpt_preview": str(item.get("excerpt") or "")[:180],
+            } for item in payload.get("results", [])[:20]])
+        elif name == "get_evidence_detail":
+            for key in ("section", "offset", "next_offset", "has_more", "total_characters", "verification_status"):
+                record[key] = payload.get(key)
+            record["text_preview"] = str(payload.get("text") or "")[:180]
+        elif name == "get_missing_company_information":
+            for key in ("counts", "total", "analysis_incomplete", "offset", "has_more", "next_offset", "record_index", "text_offset", "next_text_offset"):
+                record[key] = payload.get(key)
+            record["items"] = [{"record_index": item.get("record_index"),
+                                "title": str(item.get("title") or "")[:100],
+                                "category": item.get("category"),
+                                "reason_preview": str(item.get("reason") or "")[:120]}
+                               for item in payload.get("items", [])[:10]]
+        else:
+            record["counts"] = payload.get("status")
+        log.info("company_information_result %s", json.dumps(record, ensure_ascii=False, default=str))
+
     async def search_company_information(
         self,
         owner_id: str,
@@ -307,6 +346,84 @@ class InformationRetrievalTools:
             payload.update(text=full_text[offset:end], has_more=end < len(full_text),
                            next_offset=end if end < len(full_text) else None)
         return payload
+
+    async def get_missing_company_information(
+        self, owner_id: str, offset: int = 0, limit: int = 5,
+        record_index: int | None = None, text_offset: int = 0, text_limit: int = 2000,
+    ) -> dict:
+        """Read saved findings; do not run new inference or claim an exhaustive scan."""
+        row = await self.company_repository.get_missing_information(owner_id)
+        def records(value):
+            if isinstance(value, str):
+                try: value = json.loads(value)
+                except ValueError: value = [value]
+            return value if isinstance(value, list) else []
+        entries, seen = [], set()
+        for value in records(row.get("missing_information")) + records(row.get("requirements")):
+            key = json.dumps(value, ensure_ascii=False, sort_keys=True)
+            if key in seen: continue
+            seen.add(key)
+            if isinstance(value, dict) and value.get("status") in {"supported", "not_applicable"}: continue
+            entries.append(value)
+        def classify(record):
+            status = record.get("status")
+            complete = (record.get("scan_complete") is True
+                        and not record.get("continuation_pending"))
+            if status == "not_found_in_uploaded_sources" and complete and not record.get("error_code"):
+                return "not_found_in_uploaded_sources"
+            if status == "partial" and complete and not record.get("error_code"):
+                return "additional_information_needed"
+            if (status in {"validation_incomplete", "budget_exhausted", "screening_unresolved", "validation_error", "partial", "invalid_requirement", "not_found_in_uploaded_sources"}
+                    or record.get("error_code") or record.get("continuation_pending")):
+                return "verification_incomplete"
+            return "needs_confirmation"
+        counts = {key: 0 for key in ("not_found_in_uploaded_sources", "additional_information_needed", "verification_incomplete", "needs_confirmation")}
+        for value in entries: counts[classify(value if isinstance(value, dict) else {})] += 1
+        incomplete = (row.get("extraction_incomplete") is True
+                      or (row.get("extraction_incomplete") is None and row.get("document_status") != "ready")
+                      or counts["verification_incomplete"] > 0 or counts["needs_confirmation"] > 0
+                      or not records(row.get("requirements")))
+        payload = {
+            "ok": True, "document_id": row["document_id"], "document_status": row["document_status"],
+            "review_required": row["document_status"] == "needs_review",
+            "analysis_incomplete": incomplete, "total": len(entries), "counts": counts,
+            "category_labels": {"not_found_in_uploaded_sources": "검사한 업로드 자료에서 찾지 못함",
+                                "additional_information_needed": "일부 충족·추가 정보 필요",
+                                "verification_incomplete": "검증 미완료",
+                                "needs_confirmation": "추가 확인 필요"},
+            "warning": "A에 저장된 판정 결과입니다. 검증 미완료는 자료가 없다는 뜻이 아닙니다. 찾지 못함도 당시 확인 범위의 결과이며 새로 전체 문서를 검사한 것이 아닙니다.",
+        }
+        if record_index is not None:
+            if record_index >= len(entries): return {"ok": False, "error": "invalid_arguments"}
+            full = json.dumps(entries[record_index], ensure_ascii=False, separators=(",", ":"))
+            if text_offset > len(full): return {"ok": False, "error": "invalid_arguments"}
+            end = min(len(full), text_offset + text_limit)
+            payload.update(record_index=record_index, encoding="json", text_offset=text_offset, total_characters=len(full))
+            while True:
+                payload.update(text=full[text_offset:end], has_more=end < len(full), next_text_offset=end if end < len(full) else None)
+                if result_size(payload) <= 16000: return payload
+                if end - text_offset <= 1: return {"ok": False, "error": "result_too_large"}
+                end = text_offset + max(1, (end - text_offset) // 2)
+        if offset > len(entries): return {"ok": False, "error": "invalid_arguments"}
+        items = []
+        for index in range(offset, min(len(entries), offset + limit)):
+            value = entries[index]
+            record = value if isinstance(value, dict) else {"reason": str(value)}
+            requirement = record.get("requirement") or {}
+            if not isinstance(requirement, dict): requirement = {"title": str(requirement)}
+            title = str(requirement.get("title") or record.get("title") or "확인 항목")
+            reason = str(record.get("reason") or record.get("message") or "")
+            items.append({"record_index": index, "title": title[:200], "category": classify(record),
+                "saved_status": str(record.get("status") or "unknown")[:80],
+                "scan_complete": record.get("scan_complete") is True,
+                "reason": reason[:300], "reason_truncated": len(reason) > 300, "record_detail_available": True})
+        payload.update(offset=offset, items=items)
+        while True:
+            next_offset = offset + len(items)
+            payload.update(has_more=next_offset < len(entries), next_offset=next_offset if next_offset < len(entries) else None)
+            if result_size(payload) <= 16000: return payload
+            if len(items) <= 1: return {"ok": False, "error": "result_too_large"}
+            items.pop()
 
     async def search_announcement(
         self,

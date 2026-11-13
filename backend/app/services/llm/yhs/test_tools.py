@@ -713,9 +713,10 @@ def test_tool_registry_specs(tool_registry):
         for item in specifications
     }
 
-    assert len(specifications) == 6
+    assert len(specifications) == 7
 
     assert tool_names == {
+        "get_missing_company_information",
         "search_company_information",
         "get_evidence_detail",
         "search_announcement",
@@ -1022,7 +1023,7 @@ async def test_agent_adapter_uses_server_context_and_common_result():
     repository, session, context = scoped_repository()
     registry = InformationToolRegistry(InformationRetrievalTools(repository, FakeAnnouncementGateway()))
     tools = {tool.name: tool for tool in registry.as_agent_tools(context)}
-    assert len(tools) == 6
+    assert len(tools) == 7
     for tool in tools.values():
         assert "owner_id" not in tool.input_model.model_fields
         assert "announcement_id" not in tool.input_model.model_fields
@@ -1335,3 +1336,116 @@ async def test_review_a_status_is_exposed_without_promoting_pending():
         assert item["document_status"] == "needs_review"
         assert item["review_required"] is True
         assert item["verification_status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_missing_findings_distinguish_absence_incomplete_and_partial():
+    missing = {"status": "not_found_in_uploaded_sources", "scan_complete": True, "requirement": {"title": "실제 수출증빙"}}
+    incomplete = {"status": "budget_exhausted", "reason": "호출 한도", "requirement": {"title": "권리 확인"}}
+    partial = {"status": "partial", "scan_complete": True, "requirement": {"title": "제품 정보"}}
+    subset = {"status": "not_found_in_selected_sources", "scan_complete": True}
+    unsafe_absence = {"status": "not_found_in_uploaded_sources", "scan_complete": False}
+    supported = {"status": "supported"}
+    row = {"document_id": "a", "document_status": "needs_review", "extraction_incomplete": False,
+           "missing_information": [missing, incomplete, partial, subset, unsafe_absence],
+           "requirements": [supported, missing, incomplete, partial, subset, unsafe_absence]}
+    class Repository:
+        async def get_missing_information(self, owner): return row
+    tool = InformationRetrievalTools(Repository())
+    result = await tool.get_missing_company_information("owner", limit=10)
+    assert result["total"] == 5  # deduplicated; supported excluded
+    assert result["analysis_incomplete"]
+    assert result["counts"] == {"not_found_in_uploaded_sources": 1, "additional_information_needed": 1,
+                                "verification_incomplete": 2, "needs_confirmation": 1}
+    assert [item["category"] for item in result["items"]] == ["not_found_in_uploaded_sources", "verification_incomplete", "additional_information_needed", "needs_confirmation", "verification_incomplete"]
+    assert result["items"][1]["reason"] == "호출 한도"
+
+
+@pytest.mark.asyncio
+async def test_missing_findings_paging_preserves_original_long_records():
+    from app.services.llm.yhs.registry import information_result
+    record = {"status": "validation_incomplete", "reason": '인용"\n' * 3000,
+              "requirement": {"title": "긴 제목" * 300}}
+    row = {"document_id": "a", "document_status": "needs_review", "requirements": [record],
+           "missing_information": [record], "extraction_incomplete": True}
+    class Repository:
+        async def get_missing_information(self, owner): return row
+    tool = InformationRetrievalTools(Repository())
+    summary = await tool.get_missing_company_information("owner", limit=1)
+    assert summary["items"][0]["reason_truncated"]
+    assert len(information_result(summary).model_dump_json()) <= 16000
+    full, offset = "", 0
+    while True:
+        page = await tool.get_missing_company_information("owner", record_index=0, text_offset=offset, text_limit=4000)
+        assert len(information_result(page).model_dump_json()) <= 16000
+        full += page["text"]
+        if not page["has_more"]: break
+        assert page["next_text_offset"] > offset
+        offset = page["next_text_offset"]
+    assert json.loads(full) == record
+    assert (await tool.get_missing_company_information("owner", record_index=3))["error"] == "invalid_arguments"
+
+
+@pytest.mark.asyncio
+async def test_missing_findings_no_records_does_not_claim_no_missing_data():
+    class Repository:
+        async def get_missing_information(self, owner):
+            return {"document_id": "a", "document_status": "needs_review", "requirements": [], "missing_information": []}
+    result = await InformationRetrievalTools(Repository()).get_missing_company_information("owner")
+    assert result["total"] == 0 and result["analysis_incomplete"] is True
+
+
+@pytest.mark.asyncio
+async def test_missing_repository_uses_same_owner_and_current_a_scope():
+    repository, session, context = scoped_repository()
+    captured = []
+    async def execute(statement, params):
+        assert "FROM company_information_documents" in str(statement)
+        assert "CAST(a.owner_id AS TEXT) = :owner_id" in str(statement)
+        assert params == {"document_id": session.document_id, "owner_id": str(context.user_id)}
+        captured.append(params)
+        return SimpleNamespace(mappings=lambda: SimpleNamespace(first=lambda: {
+            "document_id": session.document_id, "document_status": "needs_review", "requirements": [], "missing_information": []}))
+    session.execute = execute
+    assert (await repository.get_missing_information(str(context.user_id)))["document_status"] == "needs_review"
+    with pytest.raises(CompanyInformationUnavailable):
+        await repository.get_missing_information(str(uuid4()))
+    assert len(captured) == 1
+
+
+@pytest.mark.asyncio
+async def test_search_diagnostic_logs_ids_scores_and_bounded_preview(caplog):
+    import logging
+    repo = FakeCompanyRepository()
+    repo.context = scoped_repository()[2]
+    repo.rows[0]["content"] = "수출 " + "긴 원문" * 1000
+    registry = InformationToolRegistry(InformationRetrievalTools(repo))
+    with caplog.at_level(logging.INFO, logger="app.services.llm.yhs.tools"):
+        result = await registry.execute("search_company_information", {"query": "수출"}, owner_id="company-a")
+    assert result["ok"]
+    line = next(record.getMessage() for record in caplog.records if record.getMessage().startswith("company_information_result "))
+    payload = json.loads(line.split(" ", 1)[1])
+    assert payload["request_id"] == str(repo.context.request_id)
+    assert payload["query"] == "수출"
+    assert payload["results"][0]["unit_id"] == "unit-001"
+    assert len(payload["results"][0]["excerpt_preview"]) <= 180
+    assert repo.rows[0]["content"] not in line
+
+
+@pytest.mark.asyncio
+async def test_missing_diagnostic_logs_category_counts(caplog):
+    import logging
+    class Repository:
+        context = scoped_repository()[2]
+        async def get_missing_information(self, owner):
+            return {"document_id": "a", "document_status": "needs_review", "extraction_incomplete": True,
+                    "requirements": [{"status": "budget_exhausted", "reason": "호출 한도", "requirement": {"title": "수출 증빙"}}]}
+    registry = InformationToolRegistry(InformationRetrievalTools(Repository()))
+    with caplog.at_level(logging.INFO, logger="app.services.llm.yhs.tools"):
+        result = await registry.execute("get_missing_company_information", {}, owner_id="owner")
+    line = next(record.getMessage() for record in caplog.records if record.getMessage().startswith("company_information_result "))
+    payload = json.loads(line.split(" ", 1)[1])
+    assert payload["counts"]["verification_incomplete"] == 1
+    assert payload["counts"]["not_found_in_uploaded_sources"] == 0
+    assert payload["analysis_incomplete"]
+    assert payload["items"][0]["reason_preview"] == "호출 한도"
