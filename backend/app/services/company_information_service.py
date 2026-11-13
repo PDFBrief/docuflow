@@ -73,8 +73,19 @@ def enqueue(db,owner,announcement):
 
 
 def available(db,prep,digest):
-    return db.scalar(select(A).where(A.preparation_id==prep.id,A.owner_id==prep.owner_id,A.status=='ready',
-                                    A.snapshot_hash==digest).order_by(A.version.desc()).limit(1))
+    """Latest usable A; review-needed sources remain explicitly unverified.
+
+    Do not fall back to an older successful A after the latest attempt failed,
+    was superseded, or no longer matches the current upload snapshot.
+    """
+    latest=db.scalar(select(A).where(
+        A.preparation_id==prep.id,A.owner_id==prep.owner_id,
+        A.announcement_id==prep.announcement_id,
+    ).order_by(A.version.desc()).limit(1))
+    if (latest is None or latest.status not in ('ready','needs_review')
+            or latest.snapshot_hash!=digest or latest.unit_count<=0):
+        return None
+    return latest
 
 
 def status_view(db,owner,announcement):
@@ -89,6 +100,7 @@ def status_view(db,owner,announcement):
         'incomplete':latest.status in ('failed','needs_review'), 'partialResultAvailable':latest.status in ('failed','needs_review'),
         'resultDocumentId':str(latest.id),
         'readyForDraft':good is not None,'availableDocumentId':str(good.id) if good else None,
+        'reviewRequired':good is not None and good.status=='needs_review',
         'stale':latest.snapshot_hash!=digest,'missingInformation':latest.missing_information,
         'reviewItems':latest.missing_information if (latest.diagnostics or {}).get('selection_validation',{}).get('policy')=='bounded-v1' else (latest.diagnostics or {}).get('selection_validation',{}).get('screening_unresolved',[]),
         'error':latest.error_message,'stage':(latest.diagnostics or {}).get('stage'),
@@ -313,7 +325,8 @@ def search_units(db,owner,announcement,query_vector,model,limit=5):
     if not compatible:raise HTTPException(422,'검색 벡터의 모델·차원이 회사정보 임베딩과 일치하지 않습니다.')
     rows=db.execute(select(Unit,(1-distance).label('similarity')).where(Unit.document_id==job.id,Unit.owner_id==owner,
         Unit.embedding_model==model,Unit.dimensions==len(query_vector)).order_by(distance,Unit.position).limit(limit)).all()
-    return {'documentId':str(job.id),'version':job.version,'missingInformation':job.missing_information,
+    return {'documentId':str(job.id),'version':job.version,'documentStatus':job.status,
+        'reviewRequired':job.status=='needs_review','missingInformation':job.missing_information,
         'items':[{'id':str(u.id),'content':u.content,'context':u.context,'similarity':float(score),
                   'sourceRefs':u.source_refs,'requirementLinks':u.requirement_links} for u,score in rows]}
 

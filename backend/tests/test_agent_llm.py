@@ -75,9 +75,9 @@ class AgentLLMTests(unittest.TestCase):
                 },
             )
 
-        real_client = httpx.Client
+        real_client = httpx.AsyncClient
         with patch(
-            "app.services.llm.agent.httpx.Client",
+            "app.services.llm.agent.httpx.AsyncClient",
             side_effect=lambda **kwargs: real_client(
                 **kwargs, transport=httpx.MockTransport(handle)
             ),
@@ -108,10 +108,10 @@ class AgentLLMTests(unittest.TestCase):
                 raise error
             return httpx.Response(status, json=body)
 
-        real_client = httpx.Client
+        real_client = httpx.AsyncClient
         client = AgentLLM("qwen3:1.7b", "http://localhost:11434", 2048, 0, 30, 512)
         with patch(
-            "app.services.llm.agent.httpx.Client",
+            "app.services.llm.agent.httpx.AsyncClient",
             side_effect=lambda **kwargs: real_client(
                 **kwargs, transport=httpx.MockTransport(handle)
             ),
@@ -174,7 +174,7 @@ class AgentToolLoopTests(unittest.TestCase):
             self.requests.append(json.loads(request.content))
             return httpx.Response(200, json={"done": True, "message": responses.pop(0)})
 
-        real_client = httpx.Client
+        real_client = httpx.AsyncClient
         self.bound_context = self.context()
         tool = AgentTool(
             "fixture",
@@ -184,7 +184,7 @@ class AgentToolLoopTests(unittest.TestCase):
             self.bound_context,
         )
         with patch(
-            "app.services.llm.agent.httpx.Client",
+            "app.services.llm.agent.httpx.AsyncClient",
             side_effect=lambda **kwargs: real_client(
                 **kwargs, transport=httpx.MockTransport(respond)
             ),
@@ -401,7 +401,12 @@ class AgentToolLoopTests(unittest.TestCase):
         from uuid import uuid4
 
         tools = get_agent_tools(context=self.context())
-        self.assertEqual([tool.name for tool in tools], ["check_ollama_health"])
+        names = {tool.name for tool in tools}
+        self.assertIn("check_ollama_health", names)
+        self.assertTrue({"search_company_information", "get_evidence_detail",
+                         "get_company_information_status"} <= names)
+        self.assertNotIn("search_announcement", names)
+        self.assertNotIn("get_announcement_detail", names)
 
     def test_health_check_reports_ollama_and_configured_model(self):
         real_client = httpx.Client
@@ -464,6 +469,138 @@ class AgentToolLoopTests(unittest.TestCase):
                 check_ollama_health(self.context(), HealthCheckInput()).error.code,
                 "unavailable",
             )
+
+
+class AsyncAgentTests(unittest.IsolatedAsyncioTestCase):
+    async def run_chat(self, responses, handler, *, limit=4):
+        self.requests = []
+        self.context = AgentToolLoopTests().context()
+        tool = AgentTool("fixture", "fixture", AgentToolLoopTests.Input, handler, self.context)
+        async def respond(request):
+            self.requests.append(json.loads(request.content))
+            return httpx.Response(200, json={"done": True, "message": responses.pop(0)})
+        real_client = httpx.AsyncClient
+        with patch("app.services.llm.agent.httpx.AsyncClient", side_effect=lambda **kwargs:
+                   real_client(**kwargs, transport=httpx.MockTransport(respond))):
+            return await AgentLLM("model", "http://localhost:11434", 2048, 0, 30, 512).achat(
+                [AgentMessage(role="user", content="지원 정보를 조회해줘")],
+                tools=(tool,), max_tool_calls=limit,
+            )
+
+    def call(self, args=None):
+        return AgentToolLoopTests().call(args)
+
+    async def test_async_handler_is_awaited_and_metadata_survives(self):
+        import asyncio
+        seen = []
+        async def handler(context, args):
+            await asyncio.sleep(0)
+            seen.append(context)
+            return ToolResult(status="success", data={"verification_status": "pending"})
+        answer = await self.run_chat(
+            [self.call(), {"role": "assistant", "content": "확인 필요"}], handler)
+        self.assertEqual(answer, "확인 필요")
+        self.assertEqual(seen, [self.context])
+        result = json.loads(self.requests[1]["messages"][-1]["content"])
+        self.assertEqual(result["data"]["verification_status"], "pending")
+
+    async def test_sync_handler_does_not_block_event_loop(self):
+        import asyncio
+        import threading
+        released = threading.Event()
+        loop_thread = threading.get_ident()
+        worker_threads = []
+        def handler(context, args):
+            worker_threads.append(threading.get_ident())
+            if not released.wait(2):
+                raise RuntimeError("Event loop was blocked")
+            return ToolResult(status="success")
+        async def release():
+            await asyncio.sleep(0.01)
+            released.set()
+        release_task = asyncio.create_task(release())
+        try:
+            await self.run_chat([self.call(), {"role": "assistant", "content": "완료"}], handler)
+        finally:
+            released.set()
+            await release_task
+        self.assertNotEqual(worker_threads, [loop_thread])
+        result = json.loads(self.requests[1]["messages"][-1]["content"])
+        self.assertEqual(result["status"], "success")
+
+    async def test_async_invalid_batch_has_no_partial_execution(self):
+        from unittest.mock import AsyncMock
+        handler = AsyncMock()
+        calls = self.call()
+        calls["tool_calls"].extend(self.call({"value": "2"})["tool_calls"])
+        await self.run_chat([calls, {"role": "assistant", "content": "입력 오류"}], handler)
+        handler.assert_not_awaited()
+        results = [json.loads(m["content"]) for m in self.requests[1]["messages"] if m["role"] == "tool"]
+        self.assertEqual([r["error"]["code"] for r in results], ["batch_rejected", "invalid_arguments"])
+
+    async def test_async_calls_remain_sequential_and_bounded(self):
+        import asyncio
+        seen = []
+        async def handler(context, args):
+            seen.append(("start", args.value))
+            await asyncio.sleep(0)
+            seen.append(("end", args.value))
+            return ToolResult(status="success")
+        calls = self.call()
+        calls["tool_calls"].extend(self.call({"value": 3})["tool_calls"])
+        with self.assertRaisesRegex(RuntimeError, "limit exceeded"):
+            await self.run_chat([calls, self.call()], handler, limit=2)
+        self.assertEqual(seen, [("start", 2), ("end", 2), ("start", 3), ("end", 3)])
+
+    async def test_async_failure_and_oversize_use_common_errors(self):
+        for expected in ("revision_conflict", "internal_error", "result_too_large"):
+            async def handler(context, args):
+                if expected == "revision_conflict":
+                    raise ToolFailure(expected, "최신 초안을 확인해 주세요.")
+                if expected == "internal_error":
+                    raise RuntimeError("private database credentials")
+                return ToolResult(status="success", data={"text": "x" * 21000})
+            if expected == "internal_error":
+                with self.assertLogs("app.services.llm.tools", level="ERROR"):
+                    await self.run_chat([self.call(), {"role": "assistant", "content": "확인 필요"}], handler)
+            else:
+                await self.run_chat([self.call(), {"role": "assistant", "content": "확인 필요"}], handler)
+            content = self.requests[1]["messages"][-1]["content"]
+            self.assertEqual(json.loads(content)["error"]["code"], expected)
+            self.assertNotIn("private database credentials", content)
+
+    async def test_cancellation_is_not_converted_to_success_or_internal_error(self):
+        import asyncio
+        entered = asyncio.Event()
+        exited = asyncio.Event()
+        async def handler(context, args):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                exited.set()
+        task = asyncio.create_task(self.run_chat([self.call()], handler))
+        await asyncio.wait_for(entered.wait(), 2)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(exited.is_set())
+        self.assertEqual(len(self.requests), 1)
+
+    async def test_sync_chat_rejects_running_event_loop(self):
+        with self.assertRaisesRegex(RuntimeError, "achat"):
+            AgentLLM("model", "http://localhost:11434", 2048, 0, 30, 512).chat(
+                [AgentMessage(role="user", content="조회해줘")])
+
+    async def test_async_transport_timeout_propagates(self):
+        async def respond(request):
+            raise httpx.ReadTimeout("timeout")
+        real_client = httpx.AsyncClient
+        with patch("app.services.llm.agent.httpx.AsyncClient", side_effect=lambda **kwargs:
+                   real_client(**kwargs, transport=httpx.MockTransport(respond))):
+            with self.assertRaises(httpx.ReadTimeout):
+                await AgentLLM("model", "http://localhost:11434", 2048, 0, 30, 512).achat(
+                    [AgentMessage(role="user", content="조회해줘")])
 
 
 if __name__ == "__main__":
