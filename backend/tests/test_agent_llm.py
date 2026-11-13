@@ -603,5 +603,68 @@ class AsyncAgentTests(unittest.IsolatedAsyncioTestCase):
                     [AgentMessage(role="user", content="조회해줘")])
 
 
+class DraftToolLoggingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_start_finish_logs_match_final_envelope_in_all_execution_paths(self):
+        cases = ["success", "needs_input", "domain_error", "unexpected", "oversized", "invalid_result"]
+        for mode in ("sync", "async_sync_handler", "async_handler"):
+            for case in cases:
+                with self.subTest(mode=mode, case=case):
+                    context = AgentToolLoopTests().context()
+                    def handler(ctx, args):
+                        if case == "domain_error":
+                            raise ToolFailure("not_found", "초안을 찾을 수 없습니다.")
+                        if case == "unexpected":
+                            raise RuntimeError("private error details")
+                        if case == "oversized":
+                            return ToolResult(status="success", data={"text": "x" * 21000})
+                        if case == "invalid_result":
+                            return {"status": "success"}
+                        if case == "needs_input":
+                            return ToolResult(status="needs_input", missing_information=["양식"])
+                        return ToolResult(status="success")
+                    async def async_handler(ctx, args):
+                        return handler(ctx, args)
+                    tool = AgentTool("create_document_draft", "test", HealthCheckInput,
+                                     async_handler if mode == "async_handler" else handler, context)
+                    with self.assertLogs("app.services.llm.tools", level="INFO") as captured:
+                        content = tool.execute(HealthCheckInput()) if mode == "sync" else await tool.aexecute(HealthCheckInput())
+                    result = json.loads(content)
+                    lifecycle = [record.getMessage() for record in captured.records
+                                 if "document_draft_tool_" in record.getMessage()]
+                    self.assertEqual(len(lifecycle), 2)
+                    self.assertIn("document_draft_tool_started", lifecycle[0])
+                    self.assertIn("document_draft_tool_finished", lifecycle[1])
+                    for message in lifecycle:
+                        self.assertIn("request_id=" + str(context.request_id), message)
+                        self.assertNotIn("private error details", message)
+                    self.assertIn("status=" + result["status"], lifecycle[1])
+                    self.assertRegex(lifecycle[1], r"elapsed_ms=\d+")
+                    if case == "oversized":
+                        self.assertEqual(result["error"]["code"], "result_too_large")
+
+    async def test_cancelled_async_draft_logs_finish_and_propagates_cancellation(self):
+        import asyncio
+        async def handler(ctx, args):
+            raise asyncio.CancelledError()
+        tool = AgentTool("create_document_draft", "test", HealthCheckInput,
+                         handler, AgentToolLoopTests().context())
+        with self.assertLogs("app.services.llm.tools", level="INFO") as captured:
+            with self.assertRaises(asyncio.CancelledError):
+                await tool.aexecute(HealthCheckInput())
+        self.assertEqual(len(captured.records), 2)
+        self.assertIn("status=cancelled", captured.records[-1].getMessage())
+
+    async def test_company_tools_serialize_without_draft_log_variables(self):
+        # Regression for the merge that left log_draft_call in _serialize().
+        for name in ("search_company_information", "get_evidence_detail", "get_company_information_status"):
+            tool = AgentTool(name, "test", HealthCheckInput,
+                lambda ctx, args: ToolResult(status="success", data={"text": "원문"}),
+                AgentToolLoopTests().context())
+            with patch("app.services.llm.tools.log.info") as info:
+                for content in (tool.execute(HealthCheckInput()), await tool.aexecute(HealthCheckInput())):
+                    self.assertEqual(json.loads(content)["status"], "success")
+                info.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
