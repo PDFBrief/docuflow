@@ -4,6 +4,8 @@ import os
 import asyncio
 import inspect
 import logging
+import json
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
@@ -113,8 +115,33 @@ class AgentTool:
             "internal_error", "도구 실행 중 오류가 발생했습니다."
         ).model_dump_json()
 
+    def _start_draft_log(self) -> float | None:
+        if self.name != "create_document_draft":
+            return None
+        started_at = time.perf_counter()
+        log.info("document_draft_tool_started request_id=%s", self.context.request_id)
+        return started_at
+
+    def _finish_draft_log(self, started_at: float | None, content: str | None,
+                          *, cancelled: bool = False) -> None:
+        if started_at is None:
+            return
+        # Inspect the final envelope, including errors produced by the size limit.
+        status = "internal_error"
+        if cancelled:
+            status = "cancelled"
+        elif content is not None:
+            status = json.loads(content)["status"]
+        log.info(
+            "document_draft_tool_finished request_id=%s status=%s elapsed_ms=%d",
+            self.context.request_id, status,
+            int((time.perf_counter() - started_at) * 1000),
+        )
+
     def execute(self, arguments: BaseModel) -> str:
         """Compatibility entry point for synchronous handlers only."""
+        started_at = self._start_draft_log()
+        content = None
         try:
             if inspect.iscoroutinefunction(self.handler):
                 raise TypeError("Async tools require await tool.aexecute().")
@@ -123,11 +150,14 @@ class AgentTool:
                 if inspect.iscoroutine(result):
                     result.close()
                 raise TypeError("Async tools require await tool.aexecute().")
-            return self._serialize(result)
+            content = self._serialize(result)
         except ToolFailure as exc:
-            return self._serialize(exc.result)
+            content = self._serialize(exc.result)
         except Exception:
-            return self._unexpected_error()
+            content = self._unexpected_error()
+        finally:
+            self._finish_draft_log(started_at, content)
+        return content
 
     async def aexecute(self, arguments: BaseModel) -> str:
         """Await async handlers; offload legacy sync work from the event loop.
@@ -136,6 +166,9 @@ class AgentTool:
         Synchronous handlers must create/close their own DB sessions in their
         worker thread, rather than capture a request's session.
         """
+        started_at = self._start_draft_log()
+        content = None
+        cancelled = False
         try:
             if inspect.iscoroutinefunction(self.handler):
                 result = await self.handler(self.context, arguments)
@@ -143,11 +176,17 @@ class AgentTool:
                 result = await asyncio.to_thread(self.handler, self.context, arguments)
                 if inspect.isawaitable(result):
                     result = await result
-            return self._serialize(result)
+            content = self._serialize(result)
         except ToolFailure as exc:
-            return self._serialize(exc.result)
+            content = self._serialize(exc.result)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         except Exception:
-            return self._unexpected_error()
+            content = self._unexpected_error()
+        finally:
+            self._finish_draft_log(started_at, content, cancelled=cancelled)
+        return content
 
     def definition(self) -> dict:
         return {
