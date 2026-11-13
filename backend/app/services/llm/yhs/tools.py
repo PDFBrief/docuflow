@@ -24,11 +24,15 @@
 """
 
 import json
+import logging
 
 from typing import Protocol
 
 from .repository import CompanyUnitRepository
 from app.services.llm.contracts import ToolResult
+
+
+log = logging.getLogger(__name__)
 
 
 def result_size(payload):
@@ -199,6 +203,41 @@ class InformationRetrievalTools:
 
         # 기존 공고 검색 서비스 연결 담당.
         self.announcement_gateway = announcement_gateway
+
+    def log_result(self, name, payload, arguments):
+        if name not in {"search_company_information", "get_evidence_detail",
+                        "get_company_information_status", "get_missing_company_information"}:
+            return
+        context = getattr(self.company_repository, "context", None)
+        record = {
+            "request_id": str(context.request_id) if context is not None else None,
+            "tool": name, "ok": payload.get("ok"), "query": arguments.get("query"),
+            "unit_id": payload.get("unit_id"), "document_id": payload.get("document_id"),
+            "document_status": payload.get("document_status"),
+        }
+        if name == "search_company_information":
+            record.update(total=payload.get("total"), results_omitted=payload.get("results_omitted"), results=[{
+                "unit_id": item.get("unit_id"), "document_id": item.get("document_id"),
+                "similarity": item.get("similarity"), "rrf_score": item.get("rrf_score"),
+                "verification_status": item.get("verification_status"),
+                "document_status": item.get("document_status"),
+                "excerpt_preview": str(item.get("excerpt") or "")[:180],
+            } for item in payload.get("results", [])[:20]])
+        elif name == "get_evidence_detail":
+            for key in ("section", "offset", "next_offset", "has_more", "total_characters", "verification_status"):
+                record[key] = payload.get(key)
+            record["text_preview"] = str(payload.get("text") or "")[:180]
+        elif name == "get_missing_company_information":
+            for key in ("counts", "total", "analysis_incomplete", "offset", "has_more", "next_offset", "record_index", "text_offset", "next_text_offset"):
+                record[key] = payload.get(key)
+            record["items"] = [{"record_index": item.get("record_index"),
+                                "title": str(item.get("title") or "")[:100],
+                                "category": item.get("category"),
+                                "reason_preview": str(item.get("reason") or "")[:120]}
+                               for item in payload.get("items", [])[:10]]
+        else:
+            record["counts"] = payload.get("status")
+        log.info("company_information_result %s", json.dumps(record, ensure_ascii=False, default=str))
 
     async def search_company_information(
         self,
