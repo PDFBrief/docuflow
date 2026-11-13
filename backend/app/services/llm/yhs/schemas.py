@@ -152,3 +152,11 @@ class CurrentAnnouncementArgs(ToolArgs):
 
 class CurrentEligibilityArgs(ToolArgs):
     company_query: str | None = Field(default=None, max_length=300)
+
+
+class MissingCompanyInformationArgs(ToolArgs):
+    offset: int = Field(default=0, ge=0, description="항목 목록의 시작 위치")
+    limit: int = Field(default=5, ge=1, le=10)
+    record_index: int | None = Field(default=None, ge=0, description="선택 시 해당 항목의 저장된 원본 JSON을 조회")
+    text_offset: int = Field(default=0, ge=0)
+    text_limit: int = Field(default=2000, ge=1, le=4000)
