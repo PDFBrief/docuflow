@@ -4,6 +4,8 @@ import os
 import asyncio
 import re
 import json
+import logging
+import time
 from dataclasses import dataclass
 from typing import Literal, TypedDict
 
@@ -15,6 +17,26 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from app.core.config import BACKEND_ROOT, ollama_gpu_layers
 from app.services.llm.tools import AgentTool
 from app.services.llm.contracts import ToolResult
+
+
+log = logging.getLogger(__name__)
+
+
+def diagnostic_arguments(value, depth=0):
+    """Keep diagnostic fields bounded even for long draft edits or invalid calls."""
+    if isinstance(value, str):
+        return value if len(value) <= 200 else {"preview": value[:200], "characters": len(value)}
+    if isinstance(value, dict):
+        if depth >= 2: return {"type": "object", "fields": len(value)}
+        return {str(k)[:80]: diagnostic_arguments(v, depth + 1) for k, v in list(value.items())[:12]}
+    if isinstance(value, list):
+        if depth >= 2: return {"type": "array", "items": len(value)}
+        return [diagnostic_arguments(v, depth + 1) for v in value[:3]]
+    return value
+
+
+def diagnostic(event, **values):
+    log.info("%s %s", event, json.dumps(values, ensure_ascii=False, default=str))
 
 
 class AgentState(TypedDict, total=False):
@@ -128,6 +150,7 @@ class AgentLLM:
         registry = {tool.name: tool for tool in tools}
         if len(registry) != len(tools):
             raise ValueError("Agent tool names must be unique.")
+        request_id = str(tools[0].context.request_id) if tools else None
         greeting = is_greeting_only(messages[-1].content)
         if greeting:
             # Prior reports and notice data can dominate a small model's response.
@@ -172,12 +195,24 @@ class AgentLLM:
         }
         if registry:
             request["tools"] = [tool.definition() for tool in registry.values()]
+        diagnostic("agent_request", request_id=request_id, model=self.model,
+                   context_tokens=self.context, max_output_tokens=request["options"]["num_predict"],
+                   tool_names=list(registry), history_messages=len(messages),
+                   question_preview=messages[-1].content[:200])
+        model_requests = 0
         async with httpx.AsyncClient(
             base_url=self.base_url, timeout=self.timeout, trust_env=False
         ) as client:
 
             async def call_model(state: AgentState) -> dict:
+                nonlocal model_requests
+                model_requests += 1
                 payload = {**request, "messages": state["messages"]}
+                started_at = time.perf_counter()
+                diagnostic("agent_model_request", request_id=request_id, model_request=model_requests,
+                           calls_used=state.get("calls_used", 0), format_retries=state.get("format_retries", 0),
+                           message_characters=sum(len(str(m.get("content", ""))) for m in state["messages"]),
+                           tool_schema_characters=len(json.dumps(request.get("tools", []), ensure_ascii=False)))
                 response = await client.post("/api/chat", json=payload)
                 response.raise_for_status()
                 data = response.json()
@@ -193,12 +228,24 @@ class AgentLLM:
                 calls = message.get("tool_calls", [])
                 if not isinstance(calls, list):
                     raise RuntimeError("Ollama returned invalid tool calls.")
+                diagnostic("agent_model_response", request_id=request_id, model_request=model_requests,
+                           done_reason=data.get("done_reason"), prompt_eval_count=data.get("prompt_eval_count"),
+                           eval_count=data.get("eval_count"), output_limited=data.get("done_reason") == "length",
+                           elapsed_ms=int((time.perf_counter() - started_at) * 1000),
+                           tool_call_count=len(calls), tool_calls=[{
+                               "name": call.get("function", {}).get("name"),
+                               "arguments": diagnostic_arguments(call.get("function", {}).get("arguments")),
+                           } if isinstance(call, dict) and isinstance(call.get("function"), dict)
+                             else {"invalid_call": True} for call in calls[:16]],
+                           answer_preview=str(message.get("content") or "")[:180])
                 if calls:
                     return {"response": message, "retry_format": False}
                 answer = message.get("content")
                 if not isinstance(answer, str) or not answer.strip():
                     raise RuntimeError("Ollama returned an empty agent response.")
                 if registry and looks_like_tool_call_text(answer):
+                    diagnostic("agent_tool_format_recovery", request_id=request_id,
+                               model_request=model_requests, exhausted=state.get("format_retries", 0) >= 1)
                     if state.get("format_retries", 0) >= 1:
                         safe_answer = "도구 호출 형식을 확인하지 못해 조회를 완료하지 못했습니다. 다시 요청해 주세요."
                         return {"response": {"role": "assistant", "content": safe_answer},
@@ -296,6 +343,8 @@ class AgentLLM:
                 {"messages": request["messages"], "calls_used": 0},
                 config={"recursion_limit": max_tool_calls * 2 + 4},
             )
+            diagnostic("agent_finished", request_id=request_id, calls_used=result.get("calls_used", 0),
+                       model_requests=model_requests, answer_characters=len(result["answer"]))
             return result["answer"]
 
 

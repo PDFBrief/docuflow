@@ -1411,3 +1411,41 @@ async def test_missing_repository_uses_same_owner_and_current_a_scope():
     with pytest.raises(CompanyInformationUnavailable):
         await repository.get_missing_information(str(uuid4()))
     assert len(captured) == 1
+
+
+@pytest.mark.asyncio
+async def test_search_diagnostic_logs_ids_scores_and_bounded_preview(caplog):
+    import logging
+    repo = FakeCompanyRepository()
+    repo.context = scoped_repository()[2]
+    repo.rows[0]["content"] = "수출 " + "긴 원문" * 1000
+    registry = InformationToolRegistry(InformationRetrievalTools(repo))
+    with caplog.at_level(logging.INFO, logger="app.services.llm.yhs.tools"):
+        result = await registry.execute("search_company_information", {"query": "수출"}, owner_id="company-a")
+    assert result["ok"]
+    line = next(record.getMessage() for record in caplog.records if record.getMessage().startswith("company_information_result "))
+    payload = json.loads(line.split(" ", 1)[1])
+    assert payload["request_id"] == str(repo.context.request_id)
+    assert payload["query"] == "수출"
+    assert payload["results"][0]["unit_id"] == "unit-001"
+    assert len(payload["results"][0]["excerpt_preview"]) <= 180
+    assert repo.rows[0]["content"] not in line
+
+
+@pytest.mark.asyncio
+async def test_missing_diagnostic_logs_category_counts(caplog):
+    import logging
+    class Repository:
+        context = scoped_repository()[2]
+        async def get_missing_information(self, owner):
+            return {"document_id": "a", "document_status": "needs_review", "extraction_incomplete": True,
+                    "requirements": [{"status": "budget_exhausted", "reason": "호출 한도", "requirement": {"title": "수출 증빙"}}]}
+    registry = InformationToolRegistry(InformationRetrievalTools(Repository()))
+    with caplog.at_level(logging.INFO, logger="app.services.llm.yhs.tools"):
+        result = await registry.execute("get_missing_company_information", {}, owner_id="owner")
+    line = next(record.getMessage() for record in caplog.records if record.getMessage().startswith("company_information_result "))
+    payload = json.loads(line.split(" ", 1)[1])
+    assert payload["counts"]["verification_incomplete"] == 1
+    assert payload["counts"]["not_found_in_uploaded_sources"] == 0
+    assert payload["analysis_incomplete"]
+    assert payload["items"][0]["reason_preview"] == "호출 한도"

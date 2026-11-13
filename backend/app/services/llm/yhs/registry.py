@@ -284,10 +284,12 @@ class InformationToolRegistry:
 
         # 4. 검증된 인자를 이용해 Tool 실행.
         try:
-            return await handler(
+            result = await handler(
                 owner_id=str(owner_id),
                 **validated.model_dump(),
             )
+            self.information_tools.log_result(name, result, validated.model_dump())
+            return result
 
         except CompanyInformationUnavailable:
             return {

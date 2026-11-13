@@ -673,7 +673,10 @@ class DraftToolLoggingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs("app.services.llm.tools", level="INFO") as captured:
             with self.assertRaises(asyncio.CancelledError):
                 await tool.aexecute(HealthCheckInput())
-        self.assertEqual(len(captured.records), 2)
+        draft_logs = [r.getMessage() for r in captured.records if "document_draft_tool_" in r.getMessage()]
+        self.assertEqual(len(draft_logs), 2)
+        self.assertIn("status=cancelled", draft_logs[-1])
+        self.assertIn("agent_tool_finished", captured.records[-1].getMessage())
         self.assertIn("status=cancelled", captured.records[-1].getMessage())
 
     async def test_company_tools_serialize_without_draft_log_variables(self):
@@ -685,7 +688,8 @@ class DraftToolLoggingTests(unittest.IsolatedAsyncioTestCase):
             with patch("app.services.llm.tools.log.info") as info:
                 for content in (tool.execute(HealthCheckInput()), await tool.aexecute(HealthCheckInput())):
                     self.assertEqual(json.loads(content)["status"], "success")
-                info.assert_not_called()
+                self.assertEqual(info.call_count, 4)
+                self.assertFalse(any("document_draft_tool_" in call.args[0] for call in info.call_args_list))
 
 
 class ToolCallFormatRecoveryTests(unittest.TestCase):
@@ -732,6 +736,55 @@ class ToolCallFormatRecoveryTests(unittest.TestCase):
             self.assertEqual(helper.run_chat([{"role": "assistant", "content": answer}], handler), answer)
             self.assertEqual(len(helper.requests), 1)
             handler.assert_not_called()
+
+
+class AgentDiagnosticLoggingTests(unittest.TestCase):
+    def test_request_tool_choice_and_final_response_can_be_correlated(self):
+        helper = AgentToolLoopTests()
+        from unittest.mock import Mock
+        handler = Mock(return_value=ToolResult(status="success", data={"answer": 37.5}))
+        with self.assertLogs("app.services.llm", level="INFO") as captured:
+            helper.run_chat([helper.call(), {"role": "assistant", "content": "성장률 37.5%"}], handler)
+        events = {}
+        for record in captured.records:
+            message = record.getMessage()
+            if message.startswith(("agent_request ", "agent_model_request ", "agent_model_response ", "agent_finished ")):
+                event, raw = message.split(" ", 1)
+                events.setdefault(event, []).append(json.loads(raw))
+        request_id = str(helper.bound_context.request_id)
+        self.assertTrue(all(row["request_id"] == request_id for rows in events.values() for row in rows))
+        self.assertEqual(events["agent_request"][0]["context_tokens"], 2048)
+        choice = events["agent_model_response"][0]
+        self.assertEqual(choice["tool_calls"][0], {"name": "fixture", "arguments": {"value": 2}})
+        self.assertEqual(events["agent_finished"][0]["calls_used"], 1)
+        self.assertTrue(any("agent_tool_finished" in r.getMessage() and request_id in r.getMessage() for r in captured.records))
+
+    def test_output_limit_and_token_counts_are_logged(self):
+        real_client = httpx.AsyncClient
+        def respond(request):
+            return httpx.Response(200, json={"done": True, "done_reason": "length",
+                "prompt_eval_count": 2010, "eval_count": 512,
+                "message": {"role": "assistant", "content": "잘린 답변"}})
+        with patch("app.services.llm.agent.httpx.AsyncClient", side_effect=lambda **kwargs:
+                   real_client(**kwargs, transport=httpx.MockTransport(respond))), \
+             self.assertLogs("app.services.llm.agent", level="INFO") as captured:
+            AgentLLM("model", "http://localhost:11434", 2048, 0, 5, 512).chat(
+                [AgentMessage(role="user", content="성장률 알려줘")])
+        event = next(json.loads(r.getMessage().split(" ", 1)[1]) for r in captured.records
+                     if r.getMessage().startswith("agent_model_response "))
+        self.assertTrue(event["output_limited"])
+        self.assertEqual(event["done_reason"], "length")
+        self.assertEqual(event["prompt_eval_count"], 2010)
+        self.assertEqual(event["eval_count"], 512)
+
+    def test_long_arguments_are_bounded_for_diagnostics(self):
+        from app.services.llm.agent import diagnostic_arguments
+        original = {"query": "x" * 10000, "nested": {"value": ["x"] * 100}}
+        summary = diagnostic_arguments(original)
+        self.assertEqual(summary["query"]["characters"], 10000)
+        self.assertEqual(len(summary["query"]["preview"]), 200)
+        self.assertLess(len(json.dumps(summary)), 1000)
+        self.assertEqual(len(original["query"]), 10000)
 
 
 if __name__ == "__main__":
