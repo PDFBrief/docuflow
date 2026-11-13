@@ -630,3 +630,18 @@ class CompanyUnitRepository:
 
         # 3. 집계 결과 반환.
         return dict(result.mappings().one())
+
+
+    async def get_missing_information(self, owner_id: str) -> dict:
+        document_id = await self._current_document_id(owner_id)
+        result = await self.session.execute(text("""
+            SELECT CAST(a.id AS TEXT) AS document_id, a.status AS document_status,
+                   a.missing_information, a.requirements,
+                   a.diagnostics->'selection_validation'->'extraction_incomplete' AS extraction_incomplete
+            FROM company_information_documents a
+            WHERE CAST(a.id AS TEXT) = :document_id AND CAST(a.owner_id AS TEXT) = :owner_id
+        """), {"document_id": document_id, "owner_id": str(owner_id)})
+        row = result.mappings().first()
+        if row is None:
+            raise CompanyInformationUnavailable()
+        return dict(row)

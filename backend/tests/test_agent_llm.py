@@ -426,7 +426,7 @@ class AgentToolLoopTests(unittest.TestCase):
         names = {tool.name for tool in tools}
         self.assertIn("check_ollama_health", names)
         self.assertTrue({"search_company_information", "get_evidence_detail",
-                         "get_company_information_status"} <= names)
+                         "get_company_information_status", "get_missing_company_information"} <= names)
         self.assertNotIn("search_announcement", names)
         self.assertNotIn("get_announcement_detail", names)
 
@@ -686,6 +686,52 @@ class DraftToolLoggingTests(unittest.IsolatedAsyncioTestCase):
                 for content in (tool.execute(HealthCheckInput()), await tool.aexecute(HealthCheckInput())):
                     self.assertEqual(json.loads(content)["status"], "success")
                 info.assert_not_called()
+
+
+class ToolCallFormatRecoveryTests(unittest.TestCase):
+    def test_text_call_is_not_executed_and_one_formal_retry_succeeds(self):
+        from unittest.mock import Mock
+        helper = AgentToolLoopTests()
+        handler = Mock(return_value=ToolResult(status="success", data={"found": True}))
+        raw = json.dumps({"name": "fixture", "arguments": {"value": 999}})
+        result = helper.run_chat([
+            {"role": "assistant", "content": raw}, helper.call({"value": 2}),
+            {"role": "assistant", "content": "조회 완료"}], handler)
+        self.assertEqual(result, "조회 완료")
+        self.assertEqual(len(helper.requests), 3)
+        handler.assert_called_once()
+        self.assertEqual(handler.call_args.args[1].value, 2)
+        self.assertEqual(helper.requests[1]["messages"][-1]["role"], "system")
+
+    def test_repeated_call_json_returns_safe_answer_without_execution(self):
+        from unittest.mock import Mock
+        helper = AgentToolLoopTests()
+        handler = Mock()
+        raw = '```json\n{"name":"fixture","arguments":{"value":999}}\n```'
+        result = helper.run_chat([{"role": "assistant", "content": raw}] * 2, handler)
+        self.assertNotIn('"arguments"', result)
+        self.assertIn("완료하지 못했습니다", result)
+        self.assertEqual(len(helper.requests), 2)
+        handler.assert_not_called()
+
+    def test_retry_budget_is_shared_across_entire_tool_loop(self):
+        from unittest.mock import Mock
+        helper = AgentToolLoopTests()
+        handler = Mock(return_value=ToolResult(status="success"))
+        raw = {"role": "assistant", "content": '{"name":"fixture","arguments":{"value":2}}'}
+        result = helper.run_chat([raw, helper.call(), raw], handler)
+        self.assertEqual(len(helper.requests), 3)
+        handler.assert_called_once()
+        self.assertIn("완료하지 못했습니다", result)
+
+    def test_normal_json_and_explanations_are_not_executed_or_retried(self):
+        from unittest.mock import Mock
+        for answer in ('{"company":"예시"}', '호출 예시: {"name":"fixture","arguments":{}}'):
+            helper = AgentToolLoopTests()
+            handler = Mock()
+            self.assertEqual(helper.run_chat([{"role": "assistant", "content": answer}], handler), answer)
+            self.assertEqual(len(helper.requests), 1)
+            handler.assert_not_called()
 
 
 if __name__ == "__main__":
