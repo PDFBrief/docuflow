@@ -93,9 +93,18 @@ class AgentTool:
             raise TypeError("Tool handlers must return ToolResult.")
         content = result.model_dump_json()
         if len(content) > 20000:
-            return ToolResult.failure(
+            status = "error"
+            content = ToolResult.failure(
                 "result_too_large", "결과가 너무 큽니다. 조회 범위를 줄여주세요."
             ).model_dump_json()
+        if log_draft_call:
+            elapsed_ms = int((time.perf_counter() - started_at) * 1000)
+            log.info(
+                "document_draft_tool_finished request_id=%s status=%s elapsed_ms=%d",
+                self.context.request_id,
+                status,
+                elapsed_ms,
+            )
         return content
 
     def _unexpected_error(self) -> str:

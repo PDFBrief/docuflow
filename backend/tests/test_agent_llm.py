@@ -375,6 +375,28 @@ class AgentToolLoopTests(unittest.TestCase):
             self.assertNotIn(str(context.user_id), json.dumps(tool.definition()))
         self.assertEqual(seen, [left, right])
 
+    def test_document_draft_tool_logs_start_and_finish(self):
+        context = self.context()
+        tool = AgentTool(
+            "create_document_draft",
+            "Create a document draft",
+            self.Input,
+            lambda _context, _arguments: ToolResult(status="success"),
+            context,
+        )
+
+        with self.assertLogs("app.services.llm.tools", level="INFO") as captured:
+            response = json.loads(tool.execute(self.Input(value=7319)))
+
+        output = "\n".join(captured.output)
+        self.assertEqual(response["status"], "success")
+        self.assertIn("document_draft_tool_started", output)
+        self.assertIn("document_draft_tool_finished", output)
+        self.assertIn(str(context.request_id), output)
+        self.assertIn("status=success", output)
+        self.assertIn("elapsed_ms=", output)
+        self.assertNotIn("7319", output)
+
     def test_input_schema_cannot_accept_server_owned_identity(self):
         class ForgedInput(ToolInput):
             user_id: str
