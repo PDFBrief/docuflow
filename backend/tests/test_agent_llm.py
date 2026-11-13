@@ -787,5 +787,27 @@ class AgentDiagnosticLoggingTests(unittest.TestCase):
         self.assertEqual(len(original["query"]), 10000)
 
 
+class AgentHTTPErrorLoggingTests(unittest.TestCase):
+    def test_400_error_body_is_logged_with_request_id_and_still_raises(self):
+        helper = AgentToolLoopTests()
+        real_client = httpx.AsyncClient
+        context = helper.context()
+        tool = AgentTool("fixture", "test", HealthCheckInput,
+                         lambda ctx, args: ToolResult(status="success"), context)
+        with patch("app.services.llm.agent.httpx.AsyncClient", side_effect=lambda **kwargs:
+                   real_client(**kwargs, transport=httpx.MockTransport(lambda request:
+                       httpx.Response(400, json={"error": "template rejected tools " + "x" * 2000})))), \
+             self.assertLogs("app.services.llm.agent", level="ERROR") as captured:
+            with self.assertRaises(httpx.HTTPStatusError):
+                AgentLLM("test-model", "http://localhost:11434", 2048, 0, 5, 512).chat(
+                    [AgentMessage(role="user", content="수출 정보")], tools=(tool,))
+        entry = json.loads(captured.records[0].getMessage().split(" ", 1)[1])
+        self.assertEqual(entry["request_id"], str(context.request_id))
+        self.assertEqual(entry["status_code"], 400)
+        self.assertEqual(entry["model"], "test-model")
+        self.assertTrue(entry["error_preview"].startswith("template rejected tools"))
+        self.assertLessEqual(len(entry["error_preview"]), 1200)
+
+
 if __name__ == "__main__":
     unittest.main()

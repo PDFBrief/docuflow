@@ -214,6 +214,18 @@ class AgentLLM:
                            message_characters=sum(len(str(m.get("content", ""))) for m in state["messages"]),
                            tool_schema_characters=len(json.dumps(request.get("tools", []), ensure_ascii=False)))
                 response = await client.post("/api/chat", json=payload)
+                if response.is_error:
+                    try:
+                        error_body = response.json()
+                        error_detail = error_body.get("error", "No error detail") if isinstance(error_body, dict) else str(error_body)
+                    except ValueError:
+                        error_detail = response.text
+                    log.error("agent_model_http_error %s", json.dumps({
+                        "request_id": request_id, "model_request": model_requests,
+                        "model": self.model, "status_code": response.status_code,
+                        "elapsed_ms": int((time.perf_counter() - started_at) * 1000),
+                        "error_preview": str(error_detail)[:1200],
+                    }, ensure_ascii=False))
                 response.raise_for_status()
                 data = response.json()
                 if not isinstance(data, dict) or data.get("error"):
