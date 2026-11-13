@@ -18,19 +18,27 @@ from app.core.config import BACKEND_ROOT, ollama_gpu_layers
 from app.services.llm.tools import AgentTool
 from app.services.llm.contracts import ToolResult
 
-
 log = logging.getLogger(__name__)
 
 
 def diagnostic_arguments(value, depth=0):
     """Keep diagnostic fields bounded even for long draft edits or invalid calls."""
     if isinstance(value, str):
-        return value if len(value) <= 200 else {"preview": value[:200], "characters": len(value)}
+        return (
+            value
+            if len(value) <= 200
+            else {"preview": value[:200], "characters": len(value)}
+        )
     if isinstance(value, dict):
-        if depth >= 2: return {"type": "object", "fields": len(value)}
-        return {str(k)[:80]: diagnostic_arguments(v, depth + 1) for k, v in list(value.items())[:12]}
+        if depth >= 2:
+            return {"type": "object", "fields": len(value)}
+        return {
+            str(k)[:80]: diagnostic_arguments(v, depth + 1)
+            for k, v in list(value.items())[:12]
+        }
     if isinstance(value, list):
-        if depth >= 2: return {"type": "array", "items": len(value)}
+        if depth >= 2:
+            return {"type": "array", "items": len(value)}
         return [diagnostic_arguments(v, depth + 1) for v in value[:3]]
     return value
 
@@ -78,13 +86,17 @@ def looks_like_tool_call_text(content: str) -> bool:
         value = json.loads(value)
     except (ValueError, TypeError):
         return False
+
     def call(item):
         return isinstance(item, dict) and (
             (isinstance(item.get("name"), str) and "arguments" in item)
             or (isinstance(item.get("function"), dict) and call(item["function"]))
             or isinstance(item.get("tool_calls"), list)
         )
-    return call(value) or (isinstance(value, list) and bool(value) and all(call(item) for item in value))
+
+    return call(value) or (
+        isinstance(value, list) and bool(value) and all(call(item) for item in value)
+    )
 
 
 def is_greeting_only(content: str) -> bool:
@@ -129,9 +141,14 @@ class AgentLLM:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(self.achat(
-                messages, context=context, tools=tools, max_tool_calls=max_tool_calls
-            ))
+            return asyncio.run(
+                self.achat(
+                    messages,
+                    context=context,
+                    tools=tools,
+                    max_tool_calls=max_tool_calls,
+                )
+            )
         raise RuntimeError("Use await AgentLLM.achat() inside an event loop.")
 
     async def achat(
@@ -195,10 +212,16 @@ class AgentLLM:
         }
         if registry:
             request["tools"] = [tool.definition() for tool in registry.values()]
-        diagnostic("agent_request", request_id=request_id, model=self.model,
-                   context_tokens=self.context, max_output_tokens=request["options"]["num_predict"],
-                   tool_names=list(registry), history_messages=len(messages),
-                   question_preview=messages[-1].content[:200])
+        diagnostic(
+            "agent_request",
+            request_id=request_id,
+            model=self.model,
+            context_tokens=self.context,
+            max_output_tokens=request["options"]["num_predict"],
+            tool_names=list(registry),
+            history_messages=len(messages),
+            question_preview=messages[-1].content[:200],
+        )
         model_requests = 0
         async with httpx.AsyncClient(
             base_url=self.base_url, timeout=self.timeout, trust_env=False
@@ -209,23 +232,46 @@ class AgentLLM:
                 model_requests += 1
                 payload = {**request, "messages": state["messages"]}
                 started_at = time.perf_counter()
-                diagnostic("agent_model_request", request_id=request_id, model_request=model_requests,
-                           calls_used=state.get("calls_used", 0), format_retries=state.get("format_retries", 0),
-                           message_characters=sum(len(str(m.get("content", ""))) for m in state["messages"]),
-                           tool_schema_characters=len(json.dumps(request.get("tools", []), ensure_ascii=False)))
+                diagnostic(
+                    "agent_model_request",
+                    request_id=request_id,
+                    model_request=model_requests,
+                    calls_used=state.get("calls_used", 0),
+                    format_retries=state.get("format_retries", 0),
+                    message_characters=sum(
+                        len(str(m.get("content", ""))) for m in state["messages"]
+                    ),
+                    tool_schema_characters=len(
+                        json.dumps(request.get("tools", []), ensure_ascii=False)
+                    ),
+                )
                 response = await client.post("/api/chat", json=payload)
                 if response.is_error:
                     try:
                         error_body = response.json()
-                        error_detail = error_body.get("error", "No error detail") if isinstance(error_body, dict) else str(error_body)
+                        error_detail = (
+                            error_body.get("error", "No error detail")
+                            if isinstance(error_body, dict)
+                            else str(error_body)
+                        )
                     except ValueError:
                         error_detail = response.text
-                    log.error("agent_model_http_error %s", json.dumps({
-                        "request_id": request_id, "model_request": model_requests,
-                        "model": self.model, "status_code": response.status_code,
-                        "elapsed_ms": int((time.perf_counter() - started_at) * 1000),
-                        "error_preview": str(error_detail)[:1200],
-                    }, ensure_ascii=False))
+                    log.error(
+                        "agent_model_http_error %s",
+                        json.dumps(
+                            {
+                                "request_id": request_id,
+                                "model_request": model_requests,
+                                "model": self.model,
+                                "status_code": response.status_code,
+                                "elapsed_ms": int(
+                                    (time.perf_counter() - started_at) * 1000
+                                ),
+                                "error_preview": str(error_detail)[:1200],
+                            },
+                            ensure_ascii=False,
+                        ),
+                    )
                 response.raise_for_status()
                 data = response.json()
                 if not isinstance(data, dict) or data.get("error"):
@@ -240,36 +286,69 @@ class AgentLLM:
                 calls = message.get("tool_calls", [])
                 if not isinstance(calls, list):
                     raise RuntimeError("Ollama returned invalid tool calls.")
-                diagnostic("agent_model_response", request_id=request_id, model_request=model_requests,
-                           done_reason=data.get("done_reason"), prompt_eval_count=data.get("prompt_eval_count"),
-                           eval_count=data.get("eval_count"), output_limited=data.get("done_reason") == "length",
-                           elapsed_ms=int((time.perf_counter() - started_at) * 1000),
-                           tool_call_count=len(calls), tool_calls=[{
-                               "name": call.get("function", {}).get("name"),
-                               "arguments": diagnostic_arguments(call.get("function", {}).get("arguments")),
-                           } if isinstance(call, dict) and isinstance(call.get("function"), dict)
-                             else {"invalid_call": True} for call in calls[:16]],
-                           answer_preview=str(message.get("content") or "")[:180])
+                diagnostic(
+                    "agent_model_response",
+                    request_id=request_id,
+                    model_request=model_requests,
+                    done_reason=data.get("done_reason"),
+                    prompt_eval_count=data.get("prompt_eval_count"),
+                    eval_count=data.get("eval_count"),
+                    output_limited=data.get("done_reason") == "length",
+                    elapsed_ms=int((time.perf_counter() - started_at) * 1000),
+                    tool_call_count=len(calls),
+                    tool_calls=[
+                        (
+                            {
+                                "name": call.get("function", {}).get("name"),
+                                "arguments": diagnostic_arguments(
+                                    call.get("function", {}).get("arguments")
+                                ),
+                            }
+                            if isinstance(call, dict)
+                            and isinstance(call.get("function"), dict)
+                            else {"invalid_call": True}
+                        )
+                        for call in calls[:16]
+                    ],
+                    answer_preview=str(message.get("content") or "")[:180],
+                )
                 if calls:
                     return {"response": message, "retry_format": False}
                 answer = message.get("content")
                 if not isinstance(answer, str) or not answer.strip():
                     raise RuntimeError("Ollama returned an empty agent response.")
                 if registry and looks_like_tool_call_text(answer):
-                    diagnostic("agent_tool_format_recovery", request_id=request_id,
-                               model_request=model_requests, exhausted=state.get("format_retries", 0) >= 1)
+                    diagnostic(
+                        "agent_tool_format_recovery",
+                        request_id=request_id,
+                        model_request=model_requests,
+                        exhausted=state.get("format_retries", 0) >= 1,
+                    )
                     if state.get("format_retries", 0) >= 1:
                         safe_answer = "도구 호출 형식을 확인하지 못해 조회를 완료하지 못했습니다. 다시 요청해 주세요."
-                        return {"response": {"role": "assistant", "content": safe_answer},
-                                "answer": safe_answer, "retry_format": False}
+                        return {
+                            "response": {"role": "assistant", "content": safe_answer},
+                            "answer": safe_answer,
+                            "retry_format": False,
+                        }
                     return {
-                        "response": message, "retry_format": True, "format_retries": 1,
-                        "messages": [*state["messages"], message, {
-                            "role": "system",
-                            "content": "직전 응답은 실행되지 않은 도구 호출 JSON입니다. 원래 사용자 요청을 다시 확인하세요. 실제 실행이 필요하면 제공된 정식 tool_calls로 호출하고, 그렇지 않으면 일반 문장으로 답하세요. JSON 본문을 실행 결과라고 설명하지 마세요.",
-                        }],
+                        "response": message,
+                        "retry_format": True,
+                        "format_retries": 1,
+                        "messages": [
+                            *state["messages"],
+                            message,
+                            {
+                                "role": "system",
+                                "content": "직전 응답은 실행되지 않은 도구 호출 JSON입니다. 원래 사용자 요청을 다시 확인하세요. 실제 실행이 필요하면 제공된 정식 tool_calls로 호출하고, 그렇지 않으면 일반 문장으로 답하세요. JSON 본문을 실행 결과라고 설명하지 마세요.",
+                            },
+                        ],
                     }
-                return {"response": message, "answer": answer.strip(), "retry_format": False}
+                return {
+                    "response": message,
+                    "answer": answer.strip(),
+                    "retry_format": False,
+                }
 
             async def execute_tools(state: AgentState) -> dict:
                 message = state["response"]
@@ -329,7 +408,9 @@ class AgentLLM:
                     "calls_used": state.get("calls_used", 0) + len(calls),
                 }
 
-            def route_after_model(state: AgentState) -> Literal["tools", "done", "retry"]:
+            def route_after_model(
+                state: AgentState,
+            ) -> Literal["tools", "done", "retry"]:
                 if state.get("retry_format"):
                     return "retry"
                 return "tools" if state["response"].get("tool_calls") else "done"
@@ -355,8 +436,13 @@ class AgentLLM:
                 {"messages": request["messages"], "calls_used": 0},
                 config={"recursion_limit": max_tool_calls * 2 + 4},
             )
-            diagnostic("agent_finished", request_id=request_id, calls_used=result.get("calls_used", 0),
-                       model_requests=model_requests, answer_characters=len(result["answer"]))
+            diagnostic(
+                "agent_finished",
+                request_id=request_id,
+                calls_used=result.get("calls_used", 0),
+                model_requests=model_requests,
+                answer_characters=len(result["answer"]),
+            )
             return result["answer"]
 
 
@@ -364,7 +450,7 @@ def get_agent_llm() -> AgentLLM:
     """Build a client without loading the model or modifying summary settings."""
     load_dotenv(BACKEND_ROOT / ".env", override=False)
     llm = AgentLLM(
-        model=os.getenv("AGENT_MODEL_NAME", "qwen3:4b").strip(),
+        model=os.getenv("AGENT_MODEL_NAME", "qwen3:4b-instruct").strip(),
         base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/"),
         context=int(os.getenv("AGENT_CONTEXT_SIZE", "2048")),
         gpu_layers=ollama_gpu_layers("AGENT_GPU_LAYERS"),

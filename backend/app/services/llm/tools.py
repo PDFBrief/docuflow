@@ -28,7 +28,7 @@ def check_ollama_health(context: AgentContext, _: HealthCheckInput) -> ToolResul
 
     load_dotenv(BACKEND_ROOT / ".env", override=False)
     base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
-    model = os.getenv("AGENT_MODEL_NAME", "qwen3:4b").strip()
+    model = os.getenv("AGENT_MODEL_NAME", "qwen3:4b-instruct").strip()
     try:
         with httpx.Client(base_url=base_url, timeout=5, trust_env=False) as client:
             response = client.get("/api/tags")
