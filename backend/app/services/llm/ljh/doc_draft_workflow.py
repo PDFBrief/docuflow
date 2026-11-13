@@ -1,6 +1,7 @@
 """신청서 선택·분석과 근거 검색을 담당하는 LangGraph 노드입니다."""
 
 import json
+import logging
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -20,6 +21,32 @@ from .doc_draft_models import (
     _normalize_text,
     _require_current_scope,
 )
+
+log = logging.getLogger(__name__)
+
+
+def _log_model_request_failure(event: str, context: AgentContext, model: str, error: Exception) -> None:
+    response = error.response if isinstance(error, httpx.HTTPStatusError) else None
+    detail = ""
+    if response is not None:
+        try:
+            payload = response.json()
+            detail = (
+                payload.get("error", "")
+                if isinstance(payload, dict)
+                else str(payload)
+            )
+        except ValueError:
+            detail = response.text
+    log.error(
+        "%s request_id=%s model=%s error_type=%s status_code=%s detail=%s",
+        event,
+        context.request_id,
+        model,
+        type(error).__name__,
+        response.status_code if response is not None else None,
+        " ".join(str(detail).split())[:1000],
+    )
 
 
 def get_agent_llm():
@@ -439,7 +466,13 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
         ):
             raise ValueError("Ollama returned an incomplete form extraction.")
         parsed = ParsedForm.model_validate_json(message["content"], strict=True)
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, ValueError) as exc:
+        _log_model_request_failure(
+            "draft_form_structure_request_failed",
+            state["context"],
+            llm.model,
+            exc,
+        )
         raise ToolFailure(
             "unavailable",
             "신청서 항목을 구조화하지 못했습니다. 잠시 후 다시 시도해 주세요.",
@@ -822,7 +855,13 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
         )
         if len(generated.sections) != len(fields):
             raise ValueError("Generated section count mismatch")
-    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        _log_model_request_failure(
+            "draft_section_generation_request_failed",
+            state["context"],
+            llm.model,
+            exc,
+        )
         raise ToolFailure(
             "unavailable",
             "초안 항목을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.",
