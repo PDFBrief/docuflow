@@ -129,6 +129,23 @@ class BoundedPipelineTests(unittest.TestCase):
         self.assertEqual(result['selection_validation']['outcome'],'needs_input')
         self.assertEqual(result['selection_validation']['requirements'][0]['status'],'missing_evidence')
 
+    def test_extraction_never_sends_an_empty_quote_enum(self):
+        from app.services.company_information.builder import extract_requirements
+        sent=[]
+        def generate(stage,payload,schema):
+            enum=schema['properties']['sections']['items']['properties']['requirement_quote']['enum']
+            self.assertTrue(enum,'Ollama rejects an empty enum with HTTP 400')
+            sent.extend(row['id'] for row in payload['announcement_sources'])
+            return {'sections':[dict(category='applicant_requirement',title='Activity',query='Activity',notice_ids=['n2'],requirement_quote=payload['quote_options'][0]['id'])]}
+        args=NS(generation_context=20000,chain_max_sections=8)
+        notices=[dict(id='n1',text='2026. 11. 16 / 3'),dict(id='n2',text='Describe the company activity.')]
+        reviews=[]
+        requirements=extract_requirements(notices,args,generate,reviews)
+        self.assertEqual(sent,['n2'])
+        self.assertEqual(len(requirements),1)
+        with self.assertRaises(ValueError):
+            extract_requirements([dict(id='n1',text='12 - 345')],args,lambda *a:self.fail('No outline call without quotable text'),[])
+
     def test_extraction_reads_every_notice_even_when_more_than_eight_calls(self):
         reports,corpus=fixture();seen=set();extraction_calls=[]
         notices=[dict(id='n'+str(i),version_id='nv',text=('Requirement '+str(i)+' detailed company activity. ')*90) for i in range(10)]
