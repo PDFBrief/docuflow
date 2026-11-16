@@ -65,6 +65,9 @@ SYSTEM_PROMPT = (
     "도구 실행이 필요하면 정식 tool_calls를 사용하고 호출 JSON을 일반 답변으로 출력하지 마세요. "
     "누락·부족·추가 필요 자료 질문에는 get_missing_company_information이 제공되면 먼저 조회하세요. "
     "검증 미완료를 자료 부재로 단정하지 마세요."
+    "회사정보 A의 존재·준비 여부는 반드시 이번 요청의 도구 결과로 판단하세요. "
+    "이전 assistant 답변의 실패 안내는 현재 상태의 근거가 아닙니다. "
+    "이번 도구가 success를 반환했다면 이전 실패 안내를 반복하지 말고 이번 결과로 답하세요."
 )
 
 
@@ -103,6 +106,28 @@ class AgentMessage(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     role: Literal["user", "assistant"]
     content: str = Field(min_length=1, max_length=20000)
+
+
+class RequestIntent(BaseModel):
+    """A bounded read-only routing plan, never arbitrary tool names or writes."""
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    intent: Literal["company_search", "missing_information", "company_status", "conversation", "other"]
+    query: str | None = Field(default=None, max_length=300)
+
+
+INTENT_PROMPT = (
+    "현재 사용자 요청의 의도만 분류하여 지정된 JSON으로 반환하세요. "
+    "company_search: 업로드 회사자료·문서 A에서 특정 정보를 찾거나 사실을 묻는 요청. query에는 맥락을 반영한 독립적인 검색어를 넣으세요. "
+    "missing_information: 누락·부족·추가로 필요한 자료를 확인하는 요청. "
+    "company_status: 회사정보 A의 준비·검증 상태를 확인하는 요청. "
+    "conversation: 인사·일반 대화·당혹 표현·새 검색 대상 없는 답변 정정·의도 불명 요청. "
+    "other: 초안 생성·조회·수정 등 나머지 작업. "
+    "정정과 함께 새로운 조회 대상이 제시됐다면 그 새 요청으로 분류하세요. "
+    "과거 assistant 답변은 문맥일 뿐 현재 DB 상태의 증거가 아닙니다. "
+    "A가 없다는 과거 답변 때문에 조회 요청을 conversation으로 분류하지 마세요. "
+    "의도나 검색 대상이 불명확하면 conversation을 선택하고 query는 null로 두세요. "
+    "특정 예시·회사·문서 양식에 한정하지 말고 현재 요청의 의미로 판단하세요."
+)
 
 
 @dataclass(frozen=True)
@@ -204,15 +229,14 @@ class AgentLLM:
             base_url=self.base_url, timeout=self.timeout, trust_env=False
         ) as client:
 
-            async def call_model(state: AgentState) -> dict:
+            async def request_model(payload: dict, stage: str, state: AgentState):
                 nonlocal model_requests
                 model_requests += 1
-                payload = {**request, "messages": state["messages"]}
                 started_at = time.perf_counter()
-                diagnostic("agent_model_request", request_id=request_id, model_request=model_requests,
+                diagnostic("agent_model_request", request_id=request_id, model_request=model_requests, stage=stage,
                            calls_used=state.get("calls_used", 0), format_retries=state.get("format_retries", 0),
-                           message_characters=sum(len(str(m.get("content", ""))) for m in state["messages"]),
-                           tool_schema_characters=len(json.dumps(request.get("tools", []), ensure_ascii=False)))
+                           message_characters=sum(len(str(m.get("content", ""))) for m in payload["messages"]),
+                           tool_schema_characters=len(json.dumps(payload.get("tools", []), ensure_ascii=False)))
                 response = await client.post("/api/chat", json=payload)
                 if response.is_error:
                     try:
@@ -222,7 +246,7 @@ class AgentLLM:
                         error_detail = response.text
                     log.error("agent_model_http_error %s", json.dumps({
                         "request_id": request_id, "model_request": model_requests,
-                        "model": self.model, "status_code": response.status_code,
+                        "model": self.model, "stage": stage, "status_code": response.status_code,
                         "elapsed_ms": int((time.perf_counter() - started_at) * 1000),
                         "error_preview": str(error_detail)[:1200],
                     }, ensure_ascii=False))
@@ -240,7 +264,7 @@ class AgentLLM:
                 calls = message.get("tool_calls", [])
                 if not isinstance(calls, list):
                     raise RuntimeError("Ollama returned invalid tool calls.")
-                diagnostic("agent_model_response", request_id=request_id, model_request=model_requests,
+                diagnostic("agent_model_response", request_id=request_id, model_request=model_requests, stage=stage,
                            done_reason=data.get("done_reason"), prompt_eval_count=data.get("prompt_eval_count"),
                            eval_count=data.get("eval_count"), output_limited=data.get("done_reason") == "length",
                            elapsed_ms=int((time.perf_counter() - started_at) * 1000),
@@ -250,6 +274,11 @@ class AgentLLM:
                            } if isinstance(call, dict) and isinstance(call.get("function"), dict)
                              else {"invalid_call": True} for call in calls[:16]],
                            answer_preview=str(message.get("content") or "")[:180])
+                return data, message, calls
+
+            async def call_model(state: AgentState) -> dict:
+                payload = {**request, "messages": state["messages"]}
+                data, message, calls = await request_model(payload, "answer", state)
                 if calls:
                     return {"response": message, "retry_format": False}
                 answer = message.get("content")
@@ -334,11 +363,60 @@ class AgentLLM:
                     return "retry"
                 return "tools" if state["response"].get("tool_calls") else "done"
 
+            initial_state = {"messages": request["messages"], "calls_used": 0}
+            start_node = "call_model"
+            read_routes = {
+                "company_search": "search_company_information",
+                "missing_information": "get_missing_company_information",
+                "company_status": "get_company_information_status",
+            }
+            if not greeting and any(name in registry for name in read_routes.values()):
+                plan_payload = {
+                    **request,
+                    "messages": [{"role": "system", "content": INTENT_PROMPT},
+                                 *(m.model_dump() for m in messages)],
+                    "format": RequestIntent.model_json_schema(),
+                    "options": {**request["options"], "num_predict": min(256, self.max_output_tokens)},
+                }
+                plan_payload.pop("tools", None)
+                data, message, calls = await request_model(plan_payload, "intent", initial_state)
+                try:
+                    if calls or data.get("done_reason") == "length":
+                        raise ValueError("Incomplete intent plan")
+                    plan = RequestIntent.model_validate_json(message.get("content", ""), strict=True)
+                    if plan.intent == "company_search" and (not plan.query or len(plan.query) < 2):
+                        raise ValueError("Missing search target")
+                except (ValidationError, ValueError, TypeError):
+                    diagnostic("agent_intent_invalid", request_id=request_id)
+                    return "요청의 조회 대상을 확인하지 못했습니다. 어떤 정보가 필요한지 조금 더 구체적으로 말씀해 주세요."
+                diagnostic("agent_intent", request_id=request_id, intent=plan.intent, query=plan.query)
+                if plan.intent in read_routes:
+                    name = read_routes[plan.intent]
+                    if name not in registry:
+                        return "해당 정보를 조회할 도구가 제공되지 않아 확인하지 못했습니다."
+                    # Exclude stale assistant claims from the evidence-bearing turn.
+                    initial_state["messages"] = [request["messages"][0], messages[-1].model_dump()]
+                    initial_state["response"] = {
+                        "role": "assistant", "content": "", "tool_calls": [{"function": {
+                            "name": name, "arguments": {"query": plan.query} if plan.intent == "company_search" else {},
+                        }}],
+                    }
+                    start_node = "execute_tools"
+                elif plan.intent == "conversation":
+                    # Corrections/confusion are conversation, not fresh document searches.
+                    registry = {}
+                    request.pop("tools", None)
+                    initial_state["messages"] = [{"role": "system", "content": (
+                        "한국어로 현재 사용자 발언에 직접 짧게 답하세요. 자료 요약·검색을 하지 마세요. "
+                        "답변을 정정하거나 당혹감을 표현했는데 새 의도가 명확하지 않다면 "
+                        "무엇을 잘못 이해했는지 짧게 확인하세요. DB 상태를 추측하지 마세요."
+                    )}, messages[-1].model_dump()]
+
             graph = (
                 StateGraph(AgentState)
                 .add_node("call_model", call_model)
                 .add_node("execute_tools", execute_tools)
-                .add_edge(START, "call_model")
+                .add_edge(START, start_node)
                 .add_conditional_edges(
                     "call_model",
                     route_after_model,
@@ -352,7 +430,7 @@ class AgentLLM:
                 .compile()
             )
             result = await graph.ainvoke(
-                {"messages": request["messages"], "calls_used": 0},
+                initial_state,
                 config={"recursion_limit": max_tool_calls * 2 + 4},
             )
             diagnostic("agent_finished", request_id=request_id, calls_used=result.get("calls_used", 0),

@@ -1207,6 +1207,10 @@ def test_chat_retrieval_round_trip_runs_on_app_loop(monkeypatch):
         if request.url.path == "/api/embed":
             assert payload["input"] == "수출 실적"
             return httpx.Response(200, json={"model": "bge-m3:latest", "embeddings": [[1.0, 0.0]]})
+        if "format" in payload:
+            assert "tools" not in payload
+            return httpx.Response(200, json={"done": True, "message": {"role": "assistant",
+                "content": json.dumps({"intent": "company_search", "query": "수출 실적"})}})
         available = {t["function"]["name"] for t in payload["tools"]}
         assert set(runtime.COMPANY_TOOL_NAMES) <= available
         assert "search_announcement" not in available

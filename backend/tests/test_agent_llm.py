@@ -809,5 +809,121 @@ class AgentHTTPErrorLoggingTests(unittest.TestCase):
         self.assertLessEqual(len(entry["error_preview"]), 1200)
 
 
+class ReadRequestRoutingTests(unittest.TestCase):
+    def run_routed_chat(self, intent, current="수출 내용을 찾아줘", *, plan_query="수출 실적", read_status="success"):
+        from unittest.mock import Mock
+        from app.services.llm.yhs.schemas import SearchCompanyArgs, MissingCompanyInformationArgs, CompanyStatusArgs
+        self.requests = []
+        self.context = AgentToolLoopTests().context()
+        result = (ToolResult(status="needs_input", missing_information=["회사정보 준비 필요"], data={"reason": "company_information_not_ready"})
+                  if read_status == "needs_input" else ToolResult(status="success", data={"results": [{"excerpt": "수출 성장률 37.5%"}]}))
+        self.handler = Mock(return_value=result)
+        self.write_handler = Mock(return_value=ToolResult(status="success"))
+        tools = tuple(AgentTool(name, "test", schema, self.handler, self.context) for name, schema in (
+            ("search_company_information", SearchCompanyArgs),
+            ("get_missing_company_information", MissingCompanyInformationArgs),
+            ("get_company_information_status", CompanyStatusArgs),
+        )) + (AgentTool("edit_draft", "test", HealthCheckInput, self.write_handler, self.context),)
+        def respond(request):
+            payload = json.loads(request.content)
+            self.requests.append(payload)
+            if "format" in payload:
+                # Planning cannot execute any tool or reuse an earlier availability claim.
+                self.assertNotIn("tools", payload)
+                content = json.dumps({"intent": intent, "query": plan_query})
+            elif intent == "conversation":
+                self.assertNotIn("tools", payload)
+                self.assertEqual(payload["messages"][-1]["content"], current)
+                self.assertNotIn("현재 A가 없습니다", json.dumps(payload["messages"], ensure_ascii=False))
+                content = "어떤 내용을 원하셨는지 확인해 주시겠어요?"
+            else:
+                # A final-answer-only model cannot skip the initial server-routed read.
+                self.assertEqual(payload["messages"][-1]["role"], "tool")
+                tool_result = json.loads(payload["messages"][-1]["content"])
+                self.assertEqual(tool_result["status"], read_status)
+                self.assertNotIn("현재 A가 없습니다", json.dumps(payload["messages"], ensure_ascii=False))
+                content = "회사정보 준비가 필요합니다." if read_status == "needs_input" else "현재 조회 결과에서 성장률은 37.5%입니다."
+            return httpx.Response(200, json={"done": True, "message": {"role": "assistant", "content": content}})
+        real_client = httpx.AsyncClient
+        with patch("app.services.llm.agent.httpx.AsyncClient", side_effect=lambda **kwargs:
+                   real_client(**kwargs, transport=httpx.MockTransport(respond))):
+            return AgentLLM("model", "http://localhost:11434", 8192, 0, 5, 512).chat([
+                AgentMessage(role="user", content="이전 수출 조회"),
+                AgentMessage(role="assistant", content="현재 A가 없습니다. 준비해 주세요."),
+                AgentMessage(role="user", content=current),
+            ], tools=tools)
+
+    def test_new_search_reads_even_when_history_claims_a_unavailable(self):
+        answer = self.run_routed_chat("company_search")
+        self.handler.assert_called_once()
+        self.assertEqual(self.handler.call_args.args[1].query, "수출 실적")
+        self.assertIn("37.5%", answer)
+        self.write_handler.assert_not_called()
+        self.assertEqual(len(self.requests), 2)
+
+    def test_missing_and_status_requests_invoke_corresponding_read_tools(self):
+        for intent, tool_name in (("missing_information", "get_missing_company_information"), ("company_status", "get_company_information_status")):
+            with self.subTest(intent=intent):
+                self.run_routed_chat(intent, current="더 필요한 내용은?", plan_query=None)
+                self.handler.assert_called_once()
+                self.assertEqual(self.requests[-1]["messages"][-1]["tool_name"], tool_name)
+                self.write_handler.assert_not_called()
+
+    def test_correction_and_confusion_do_not_trigger_search(self):
+        for current in ("그거 물어본 거 아닌데", "??", "앞선 답변을 잘못 이해한 것 같아"):
+            self.run_routed_chat("conversation", current=current, plan_query=None)
+            self.handler.assert_not_called()
+            self.write_handler.assert_not_called()
+
+    def test_current_unavailable_result_is_preserved(self):
+        answer = self.run_routed_chat("company_search", read_status="needs_input")
+        self.handler.assert_called_once()
+        self.assertIn("준비", answer)
+
+    def test_invalid_plan_does_not_fall_back_to_unverified_answer_or_writes(self):
+        answer = self.run_routed_chat("made_up_tool", plan_query=None)
+        self.handler.assert_not_called()
+        self.write_handler.assert_not_called()
+        self.assertIn("조회 대상", answer)
+        self.assertEqual(len(self.requests), 1)
+
+    def test_missing_search_query_does_not_execute_any_tool(self):
+        answer = self.run_routed_chat("company_search", plan_query=None)
+        self.handler.assert_not_called()
+        self.assertIn("조회 대상", answer)
+
+
+class OtherIntentCompatibilityTests(unittest.TestCase):
+    def test_draft_actions_still_require_normal_validated_tool_call(self):
+        from unittest.mock import Mock
+        from app.services.llm.yhs.schemas import SearchCompanyArgs
+        context = AgentToolLoopTests().context()
+        search = Mock(return_value=ToolResult(status="success"))
+        edit = Mock(return_value=ToolResult(status="success"))
+        registered = (
+            AgentTool("search_company_information", "test", SearchCompanyArgs, search, context),
+            AgentTool("edit_draft", "test", HealthCheckInput, edit, context),
+        )
+        requests = []
+        def respond(request):
+            payload = json.loads(request.content); requests.append(payload)
+            if "format" in payload:
+                message = {"role": "assistant", "content": '{"intent":"other","query":null}'}
+            elif payload["messages"][-1]["role"] == "user":
+                message = {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "edit_draft", "arguments": {}}}]}
+            else:
+                message = {"role": "assistant", "content": "수정 완료"}
+            return httpx.Response(200, json={"done": True, "message": message})
+        real_client = httpx.AsyncClient
+        with patch("app.services.llm.agent.httpx.AsyncClient", side_effect=lambda **kwargs:
+                   real_client(**kwargs, transport=httpx.MockTransport(respond))):
+            answer = AgentLLM("model", "http://localhost:11434", 8192, 0, 5, 512).chat(
+                [AgentMessage(role="user", content="초안 문구를 수정해줘")], tools=registered)
+        self.assertEqual(answer, "수정 완료")
+        search.assert_not_called()
+        edit.assert_called_once()
+        self.assertEqual(len(requests), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

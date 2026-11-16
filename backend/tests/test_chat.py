@@ -10,6 +10,20 @@ from app.main import app
 from app.models import User, Announcement
 
 
+class ChatHistoryContextTests(unittest.TestCase):
+    def test_current_message_is_unchanged_and_old_claims_are_marked(self):
+        from app.routers.chat import build_model_messages
+        current = "회사정보 A에서 다시 검색해줘" * 100
+        recent = [SimpleNamespace(id=3, role="user", content=current),
+                  SimpleNamespace(id=2, role="assistant", content="A가 준비되지 않았습니다."),
+                  SimpleNamespace(id=1, role="user", content="지난번 검색" * 300)]
+        messages = build_model_messages(recent, 3)
+        self.assertEqual(messages[-1].content, current)
+        self.assertIn("현재 DB 상태나 최신 조회 결과의 근거가 아닙니다", messages[1].content)
+        self.assertIn("이전 사용자 요청", messages[0].content)
+        self.assertEqual(recent[1].content, "A가 준비되지 않았습니다.")
+
+
 @unittest.skipUnless(os.getenv("RUN_DB_TESTS") == "1", "Requires local PostgreSQL")
 class ChatTests(unittest.TestCase):
     def setUp(self):

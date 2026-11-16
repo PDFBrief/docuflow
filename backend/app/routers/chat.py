@@ -187,6 +187,20 @@ def delete_turn(
             lock.commit()
 
 
+def build_model_messages(recent, current_message_id):
+    """Keep the current request intact and mark history as non-current evidence."""
+    result = []
+    for item in reversed(recent):
+        if item.id == current_message_id:
+            content = item.content
+        elif item.role == "assistant":
+            content = "[이전 답변: 현재 DB 상태나 최신 조회 결과의 근거가 아닙니다]\n" + item.content[:200]
+        else:
+            content = "[이전 사용자 요청: 현재 요청의 맥락으로만 참고]\n" + item.content[:1000]
+        result.append(ModelMessage(role=item.role, content=content))
+    return result
+
+
 async def generate_agent_reply(model_messages, reference, agent_context):
     # send/send_reply run in FastAPI's worker thread with synchronous DB sessions.
     # Execute async tools on the application loop so pooled async connections are
@@ -259,18 +273,7 @@ def send_reply(announcement_id, payload, user, db):
                 .order_by(AgentConversationMessage.id.desc())
                 .limit(6)
             ).all()
-            model_messages = []
-            for item in reversed(recent):
-                model_messages.append(
-                    ModelMessage(
-                        role=item.role,
-                        content=(
-                            item.content
-                            if item.id == message.id
-                            else item.content[:200]
-                        ),
-                    )
-                )
+            model_messages = build_model_messages(recent, message.id)
             db.commit()
             try:
                 answer = from_thread.run(
