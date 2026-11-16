@@ -503,11 +503,14 @@ def _extract_docx(path: Path) -> list[DocumentBlock]:
         rows = []
         for row in table.rows:
             rows.append(tuple(cell.text.strip() for cell in row.cells))
+        rows = _compact_rows(rows)
+        if not rows:
+            continue
         blocks.append(
             TableBlock(
                 order=len(blocks),
                 table_index=table_index,
-                rows=tuple(rows),
+                rows=rows,
                 section_index=None,
                 paragraph_index=table_index,
                 paragraph_path=f"docx/table/{table_index + 1}",
@@ -516,6 +519,19 @@ def _extract_docx(path: Path) -> list[DocumentBlock]:
         )
 
     return blocks
+
+
+def _compact_rows(rows) -> tuple[tuple[str, ...], ...]:
+    """Drop rows whose cells are all empty and trailing columns empty in every row.
+
+    Spreadsheet forms often span thousands of formatted but empty rows/columns.
+    Empty cells inside the kept width are preserved so values stay in their columns.
+    """
+    kept = [tuple(row) for row in rows if any(cell for cell in row)]
+    width = max(
+        (max(i for i, cell in enumerate(row) if cell) + 1 for row in kept), default=0
+    )
+    return tuple(row[:width] for row in kept)
 
 
 def _extract_xlsx(path: Path) -> list[DocumentBlock]:
@@ -531,12 +547,13 @@ def _extract_xlsx(path: Path) -> list[DocumentBlock]:
                     for cell in row
                 )
             )
+        rows = _compact_rows(rows)
         if rows:
             blocks.append(
                 TableBlock(
                     order=len(blocks),
                     table_index=sheet_index,
-                    rows=tuple(rows),
+                    rows=rows,
                     section_index=None,
                     paragraph_index=sheet_index,
                     paragraph_path=f"xlsx/sheet/{sheet.title}",
@@ -562,12 +579,13 @@ def _extract_xls(path: Path) -> list[DocumentBlock]:
             tuple("" if pd.isna(value) else str(value).strip() for value in row)
             for row in frame.fillna("").values.tolist()
         ]
+        rows = _compact_rows(rows)
         if rows:
             blocks.append(
                 TableBlock(
                     order=len(blocks),
                     table_index=sheet_index,
-                    rows=tuple(rows),
+                    rows=rows,
                     section_index=None,
                     paragraph_index=sheet_index,
                     paragraph_path=f"xls/sheet/{sheet_name}",
