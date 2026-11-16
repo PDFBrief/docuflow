@@ -16,8 +16,13 @@ class WorkBudget:
         self.path = args.output / 'work-budget.json'
         self.data = json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {
             'calls': {}, 'active_seconds': 0., 'limits': {
-                'calls': getattr(args, 'work_max_calls', 30), 'seconds': getattr(args, 'work_seconds', 300.),
-                'screening': 8, 'rerank': 4, 'coverage': 16, 'repair': 2}}
+                    'calls': 50,       # 전체 LLM 호출 횟수
+                    'seconds': 600.,   # 전체 처리 시간: 30분
+                    'screening': 24,    # 요구사항 사전 판정
+                    'rerank': 5,       # 검색 후보 재정렬
+                    'coverage': 16,     # 근거 충족 검증
+                    'repair': 3,        # 잘못된 결과 재검증
+                }}
         if self.data['limits']['calls'] < 30:
             raise ValueError('work_max_calls must be at least 30 to preserve reserved phase budgets')
         if self.data['limits']['seconds'] <= 0:
@@ -50,7 +55,7 @@ class WorkBudget:
         seconds = limits['seconds'] - self.elapsed()
         # Reserve time for later phases: defaults 45s screening / 15s repair /
         # 60s reranking / 180s evidence. Unused earlier time flows forward.
-        protected = {'screening': .85, 'repair': .8, 'rerank': .6}.get(phase, 0.)
+        protected = {'screening': .6, 'repair': .55, 'rerank': .3}.get(phase, 0.)
         seconds = max(0., seconds - limits['seconds'] * protected)
         return max(0, capacity), max(0., seconds)
 
