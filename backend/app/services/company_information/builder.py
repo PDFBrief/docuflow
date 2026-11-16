@@ -328,7 +328,10 @@ def outline_options(rows):
 
 
 def extract_requirements(notices, args, generate, reviews, progress=None):
-    minimal=[{k:row[k] for k in ('id','text')} for row in notices if row['text'].strip()]
+    # Rows without any letter (page numbers, dates, table digits) can never yield a
+    # requirement quote. Sending a batch of only such rows produces an empty
+    # requirement_quote enum, which Ollama rejects with HTTP 400.
+    minimal=[{k:row[k] for k in ('id','text')} for row in notices if any(c.isalpha() for c in row['text'])]
     def payload(rows):
         return {'announcement_sources':rows,'quote_options':outline_options(rows)}
     def schema(rows):
@@ -339,6 +342,10 @@ def extract_requirements(notices, args, generate, reviews, progress=None):
     for index,batch in enumerate(batches,1):
         if progress:progress('requirements',index-1,len(batches))
         print(f'[공고 요구사항 분석 {index}/{len(batches)}]',flush=True)
+        if not outline_options(batch):
+            # A fragment split from a long row may still contain no quotable text.
+            reviews.append({'reason':'notice_batch_without_quotable_text','notice_ids':[row['id'] for row in batch]})
+            continue
         answer=generate('outline',payload(batch),schema(batch))
         validate_shape(answer,schema(batch))
         options={q['id']:q for q in outline_options(batch)}
