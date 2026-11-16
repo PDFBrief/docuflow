@@ -10,7 +10,7 @@ import httpx
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.services.llm.agent import AgentLLM, AgentMessage, is_greeting_only
+from app.services.llm.agent import AgentLLM, AgentMessage, RequestIntent, is_greeting_only, route_information_request
 from app.core.config import embedding_device, is_vultr_gpu, ollama_gpu_layers
 from app.services.llm.tools import (
     AgentTool,
@@ -150,6 +150,22 @@ class AgentLLMTests(unittest.TestCase):
     def test_empty_history_rejected(self):
         with self.assertRaises(ValueError):
             AgentLLM("qwen3:1.7b", "http://localhost:11434", 2048, 0, 30, 512).chat([])
+
+
+class InformationRoutingTests(unittest.TestCase):
+    def test_non_draft_other_request_is_routed_to_company_search_with_user_words(self):
+        plan = RequestIntent(intent="other", query="버섯죽의 구성, 제조 방법, 영양 정보 및 일반적인 조리법")
+        routed = route_information_request(plan, "버섯죽 정보")
+        self.assertEqual(routed.intent, "company_search")
+        self.assertEqual(routed.query, "버섯죽 정보")
+
+    def test_draft_requests_and_other_intents_are_unchanged(self):
+        draft = RequestIntent(intent="other", query="사업계획서 초안")
+        self.assertIs(route_information_request(draft, "사업계획서 초안 작성해줘"), draft)
+        chat = RequestIntent(intent="conversation", query=None)
+        self.assertIs(route_information_request(chat, "고마워"), chat)
+        search = RequestIntent(intent="company_search", query="매출")
+        self.assertIs(route_information_request(search, "매출 알려줘"), search)
 
 
 class AgentToolLoopTests(unittest.TestCase):

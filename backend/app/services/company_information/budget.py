@@ -87,7 +87,9 @@ class WorkBudget:
             raise BudgetLimit('작업의 호출 또는 시간 한도에 도달했습니다: ' + phase, phase=phase, kind=kind)
         old_timeout = getattr(self.args, 'request_timeout_seconds', None)
         old_attempts = getattr(self.args, 'generation_attempts', 1)
-        self.args.request_timeout_seconds = min(old_timeout or 45., seconds, 45.)
+        # Per-request limit comes from COMPANY_INFORMATION_REQUEST_TIMEOUT (default 45s),
+        # never longer than the remaining phase time.
+        self.args.request_timeout_seconds = min(old_timeout or 45., seconds)
         self.args.generation_attempts = 1  # Retries must consume the explicit repair allocation.
         self.data['calls'][phase] = self.data['calls'].get(phase, 0) + 1
         self.data['inflight_timeout'] = self.args.request_timeout_seconds

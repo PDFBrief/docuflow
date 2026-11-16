@@ -61,6 +61,15 @@ class BoundedPipelineTests(unittest.TestCase):
             if stage=='requirement_check':return dict(answer_kind='applicant_response',valid=True,question='What activity does the company propose?',required_parts=['P1'],reason='Explicit demand')
             if stage=='rerank':return {'judgments':[dict(source_id=r['id'],relevance='direct',reason='Candidate') for r in payload['company_sources']]}
             if stage=='coverage_check':
+                if mode=='wrong_source':
+                    # Valid quote ID of the first source, but the model cites another source.
+                    return {'answers':[dict(part=payload['required_parts'][0],status='supported',source_id=payload['company_sources'][-1]['id'],quote=payload['quote_options'][0]['id'],reason='Mis-cited source')]}
+                if mode=='bad_quote':
+                    return {'answers':[dict(part=payload['required_parts'][0],status='supported',source_id=payload['company_sources'][0]['id'],quote='Q999',reason='Unknown quote')]}
+                if mode=='model_error':raise ValueError('fixture malformed model answer')
+                if mode=='timeout':
+                    import httpx
+                    raise httpx.ReadTimeout('fixture model server timeout')
                 status='not_found' if mode=='none' else 'partial' if mode=='partial' else 'supported'
                 return {'answers':[dict(part=payload['required_parts'][0],status=status,source_id='' if status=='not_found' else payload['company_sources'][0]['id'],quote='' if status=='not_found' else payload['quote_options'][0]['id'],reason='Fixture decision')]}
             if stage=='evidence_check':return dict(answers_question=True,all_parts_supported=mode!='partial',context_preserved=True,reason='Exact quote and preserved context')
@@ -96,6 +105,25 @@ class BoundedPipelineTests(unittest.TestCase):
         result,_=self.run_case('partial');self.assertTrue(result['units'])
         self.assertEqual(result['selection_validation']['outcome'],'partial')
         self.assertFalse(result['selection_validation']['ready_for_draft'])
+    def test_miscited_source_is_corrected_and_still_independently_checked(self):
+        result,calls=self.run_case('wrong_source')
+        self.assertNotIn('generation_failure',result)
+        self.assertIn('evidence_check',calls)
+        self.assertEqual(result['selection_validation']['requirements'][0]['status'],'supported')
+        self.assertTrue(result['units'])
+    def test_unknown_quote_fails_only_its_requirement(self):
+        # The schema enum rejects an unknown quote ID before the decision loop.
+        result,_=self.run_case('bad_quote')
+        self.assertNotIn('generation_failure',result)
+        self.assertEqual(result['selection_validation']['requirements'][0]['status'],'validation_error')
+    def test_malformed_model_answer_fails_only_its_requirement(self):
+        result,_=self.run_case('model_error')
+        self.assertNotIn('generation_failure',result)
+        self.assertEqual(result['selection_validation']['requirements'][0]['status'],'validation_error')
+    def test_model_server_failure_still_fails_the_run(self):
+        result,_=self.run_case('timeout')
+        self.assertEqual(result['status'],'failed')
+        self.assertEqual(result['generation_failure']['stage'],'validation')
     def test_no_evidence_finishes_without_endless_requeue(self):
         result,calls=self.run_case('none');self.assertFalse(result['units'])
         self.assertEqual(result['selection_validation']['outcome'],'needs_input')
