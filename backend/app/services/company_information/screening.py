@@ -2,6 +2,7 @@
 import hashlib
 import json
 import time
+from pathlib import Path
 from .validation import BudgetExceeded, generation_model_key, object_schema, requirement_schema
 
 from .budget import BudgetLimit
@@ -49,6 +50,18 @@ def screen_requirements(requirements, notices, owner, args, generate, progress=N
         items.append((key, requirement, payload, options))
         if not source or not options:
             records[key] = {'status': 'invalid_requirement', 'reason': 'No informative, exact source quotation', 'done': True}
+    # Notice-only verdicts are shared across users of the same announcement. Only
+    # final model verdicts are shared; budget stops and failures never are.
+    shared_dir = getattr(args, 'notice_cache_dir', None)
+    shared_path = Path(shared_dir) / 'screening' / (POLICY + '.json') if shared_dir is not None else None
+    shared = json.loads(shared_path.read_text(encoding='utf-8')) if shared_path is not None and shared_path.exists() else {}
+    def share_key(item):
+        return hashlib.sha256(json.dumps([POLICY, item[2], sorted(item[3].items()), generation_model_key(),
+            args.generation_context], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    for item in items:
+        cached = shared.get(share_key(item))
+        if cached and not records.get(item[0], {}).get('done'):
+            records[item[0]] = {**cached, 'shared_cache': True}
     def persist():
         save(path, state)
     def mark_budget(affected, error, phase):
@@ -185,6 +198,13 @@ def screen_requirements(requirements, notices, owner, args, generate, progress=N
             pending = True
     finally:
         args.request_timeout_seconds = old_timeout
+    if shared_path is not None:
+        for item in items:
+            record = records.get(item[0], {})
+            if record.get('done') and record.get('status') in ('screened', 'not_applicable') and not record.get('shared_cache'):
+                shared[share_key(item)] = {k: v for k, v in record.items() if k in
+                    ('status', 'question', 'screened_verdict', 'required_parts', 'reason', 'done', 'rechecked')}
+        save(shared_path, shared)
     outcomes = [{**records.get(key, {'status': 'validation_incomplete'}), 'requirement': requirement}
                 for key, requirement, _, _ in items]
     return {'requirements': outcomes, 'continuation_pending': pending, 'model_calls': calls,
