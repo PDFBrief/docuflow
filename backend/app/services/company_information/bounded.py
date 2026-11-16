@@ -2,6 +2,7 @@
 import hashlib
 import json
 import time
+from pathlib import Path
 from collections import deque
 from .budget import WorkBudget, BudgetLimit
 from .validation import coverage_schema, evidence_schema, generation_model_key
@@ -12,6 +13,36 @@ INFRASTRUCTURE_ERRORS = (httpx.TransportError, httpx.HTTPStatusError, TimeoutErr
 INFRASTRUCTURE_ERROR_NAMES = {'ReadTimeout', 'WriteTimeout', 'ConnectTimeout', 'PoolTimeout', 'TimeoutException',
                               'ConnectError', 'ReadError', 'WriteError', 'RemoteProtocolError', 'NetworkError',
                               'HTTPStatusError', 'TimeoutError', 'ConnectionError'}
+
+
+OUTLINE_CACHE_VERSION = 'notice-outline-v1'
+
+
+def notice_outline_path(args, scoped):
+    """Shared outline result: depends only on notice text, model, prompt and settings."""
+    directory = getattr(args, 'notice_cache_dir', None)
+    if directory is None:
+        return None
+    from .builder import request_system, estimate_tokens
+    key = hashlib.sha256(json.dumps([OUTLINE_CACHE_VERSION, [[str(r['id']), r['text']] for r in scoped],
+        generation_model_key(), args.generation_context, args.chain_max_sections, request_system('outline'),
+        estimate_tokens('가')], ensure_ascii=False).encode()).hexdigest()
+    return Path(directory) / 'outline' / (key + '.json')
+
+
+def prioritize_requirements(requirements, scoped):
+    """Merge identical quotes and screen fully read attachments' requirements first."""
+    selection = {str(row['id']): row.get('selection', 'full') for row in scoped}
+    merged, seen = [], {}
+    for item in requirements:
+        key = ' '.join(item['requirement_quote'].split())
+        if key in seen:
+            seen[key].setdefault('duplicate_source_refs', []).append(
+                {'notice_id': item['notice_ids'][0], 'quote': item['requirement_quote']})
+            continue
+        seen[key] = item; merged.append(item)
+    # Stable: original order is kept inside each group.
+    return sorted(merged, key=lambda item: selection.get(str(item['notice_ids'][0]), 'full') != 'full')
 
 
 def run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus, progress=None):
@@ -73,7 +104,17 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                     except Exception as error:
                         error.company_stage=stage
                         raise
-            owned['requirements'] = extract_requirements(scoped, args, extract_generate, reviews, progress)
+            shared = notice_outline_path(args, scoped)
+            if shared is not None and shared.exists():
+                cached = json.loads(shared.read_text(encoding='utf-8'))
+                requirements, reviews[:] = cached['requirements'], cached['extraction_reviews']
+                emit(args,'outline','shared_cache_hit',requirements=len(requirements),budget_exempt=True)
+            else:
+                requirements = prioritize_requirements(
+                    extract_requirements(scoped, args, extract_generate, reviews, progress), scoped)
+                if shared is not None:
+                    save(shared, {'requirements': requirements, 'extraction_reviews': list(reviews)})
+            owned['requirements'] = requirements
             owned['extraction_metrics']={'elapsed_seconds':time.monotonic()-started,'invocations':len(invocations),
                                          'note':'Includes cached responses; excluded from downstream work budget'}
             owned['extraction_reviews'] = list(reviews)

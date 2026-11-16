@@ -263,6 +263,8 @@ def _process_job(identifier,token,session_factory,*,builder=None):
             job.status='superseded';job.locked_by=None;job.finished_at=now();db.commit();return
         ids=[UUID(x['document_id']) for x in current['company']]
         args=SimpleNamespace(announcement_id=announcement,top_k=3,preview_length=0,
+            # Notice-only outline/screening results are shared by every user of an announcement.
+            notice_cache_dir=storage_root()/'company-information'/'_notice',
             chain_max_sections=int(os.getenv('COMPANY_INFORMATION_MAX_SECTIONS','8')),
             generation_context=int(os.getenv('COMPANY_INFORMATION_CONTEXT','8192')),
             bounded_validation=os.getenv('COMPANY_INFORMATION_BOUNDED_VALIDATION','true').lower() in ('1','true','yes'),
@@ -289,6 +291,8 @@ def _process_job(identifier,token,session_factory,*,builder=None):
                 report_progress('loading',index,len(ids))
             for report in reports:report['owner_id']=str(owner)
             corpus=load_corpus(db.connection(),ids);notices=load_notice_corpus(db.connection(),reports)
+            from app.services.company_information.builder import select_notice_paragraphs
+            notices=select_notice_paragraphs(db.connection(),notices,embed_summary)
             save(inputs_path,{'snapshot_hash':fingerprint,'complete':True,'reports':reports,'corpus':corpus,'notices':notices})
 
     def check(stage):

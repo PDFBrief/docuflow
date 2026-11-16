@@ -151,14 +151,17 @@ class ChainTests(unittest.TestCase):
 
     def test_long_notice_has_no_discarded_text_and_every_request_fits(self):
         notice=dict(id='n',text='自由な形式の表と本文 / column | value\n'*500)
-        pieces=[]
+        pieces=[];requests=[]
         def generate(stage,payload,schema):
             self.assertLessEqual(chain.request_size(stage,payload,schema),8192)
-            pieces.extend(r['text'] for r in payload['announcement_sources'])
+            requests.append(stage)
+            # Notice text is sent once, as quote options (one per non-empty line).
+            pieces.extend(q['text'] for q in payload['quote_options'])
             return {'sections':[]}
         with self.assertRaisesRegex(ValueError,'추출하지 못했습니다'):
             chain.extract_requirements([notice],NS(generation_context=8192,chain_max_sections=8),generate,[])
-        self.assertGreater(len(pieces),1);self.assertEqual(''.join(pieces),notice['text'])
+        self.assertGreater(len(requests),1)
+        self.assertEqual(pieces,[line.strip() for line in notice['text'].splitlines()])
 
 
     def test_misclassified_heading_is_screened_before_any_company_search(self):
