@@ -195,7 +195,7 @@ def persist_draft_node(context: AgentContext, result: DraftWorkflowState) -> dic
             idempotency_key=idempotency_key,
             status="completed",
             current_step="draft_persisted",
-            model_name=os.getenv("AGENT_MODEL_NAME", "qwen3:4b"),
+            model_name=os.getenv("AGENT_MODEL_NAME", "qwen3:4b-instruct"),
             state=persisted_result,
             started_at=now,
             finished_at=now,

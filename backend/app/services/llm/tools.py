@@ -28,7 +28,7 @@ def check_ollama_health(context: AgentContext, _: HealthCheckInput) -> ToolResul
 
     load_dotenv(BACKEND_ROOT / ".env", override=False)
     base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
-    model = os.getenv("AGENT_MODEL_NAME", "qwen3:4b").strip()
+    model = os.getenv("AGENT_MODEL_NAME", "qwen3:4b-instruct").strip()
     try:
         with httpx.Client(base_url=base_url, timeout=5, trust_env=False) as client:
             response = client.get("/api/tags")
@@ -94,7 +94,7 @@ class AgentTool:
             raise TypeError("Tool handlers must return ToolResult.")
         content = result.model_dump_json()
         if len(content) > 20000:
-            return ToolResult.failure(
+            content = ToolResult.failure(
                 "result_too_large", "결과가 너무 큽니다. 조회 범위를 줄여주세요."
             ).model_dump_json()
         return content
@@ -114,8 +114,9 @@ class AgentTool:
         log.info("document_draft_tool_started request_id=%s", self.context.request_id)
         return started_at
 
-    def _finish_draft_log(self, started_at: float | None, content: str | None,
-                          *, cancelled: bool = False) -> None:
+    def _finish_draft_log(
+        self, started_at: float | None, content: str | None, *, cancelled: bool = False
+    ) -> None:
         if started_at is None:
             return
         # Inspect the final envelope, including errors produced by the size limit.
@@ -126,23 +127,34 @@ class AgentTool:
             status = json.loads(content)["status"]
         log.info(
             "document_draft_tool_finished request_id=%s status=%s elapsed_ms=%d",
-            self.context.request_id, status,
+            self.context.request_id,
+            status,
             int((time.perf_counter() - started_at) * 1000),
         )
 
     def _start_tool_log(self) -> float:
         started_at = time.perf_counter()
-        log.info("agent_tool_started request_id=%s tool=%s", self.context.request_id, self.name)
+        log.info(
+            "agent_tool_started request_id=%s tool=%s",
+            self.context.request_id,
+            self.name,
+        )
         return started_at
 
-    def _finish_tool_log(self, started_at: float, content: str | None, *, cancelled=False):
+    def _finish_tool_log(
+        self, started_at: float, content: str | None, *, cancelled=False
+    ):
         result = json.loads(content) if content is not None else {}
         status = "cancelled" if cancelled else result.get("status", "internal_error")
         error = result.get("error") or {}
         log.info(
             "agent_tool_finished request_id=%s tool=%s status=%s error_code=%s elapsed_ms=%d result_characters=%d reason=%s",
-            self.context.request_id, self.name, status, error.get("code"),
-            int((time.perf_counter() - started_at) * 1000), len(content or ""),
+            self.context.request_id,
+            self.name,
+            status,
+            error.get("code"),
+            int((time.perf_counter() - started_at) * 1000),
+            len(content or ""),
             (result.get("data") or {}).get("reason"),
         )
 
