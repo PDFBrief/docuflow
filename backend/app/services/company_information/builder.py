@@ -10,6 +10,8 @@ from pathlib import Path
 
 from sqlalchemy import text
 
+from app.services.paragraph_quality import is_meaningful_paragraph
+
 CORPUS_SQL = text('''
  SELECT d.id AS document_id,d.owner_id,d.name,p.id AS paragraph_id,p.version_id,
         p.page_number,p.paragraph_index,p.content,p.embedding_text,m.model_name,
@@ -28,13 +30,16 @@ def load_corpus(connection, document_ids):
     rows = []
     for row in connection.execute(CORPUS_SQL, {'ids': list(document_ids)}).mappings():
         item = dict(row)
+        if not is_meaningful_paragraph(item['content'], item['embedding_text']):
+            continue
         item['vector'] = json.loads(item['vector'])
         rows.append(json.loads(json.dumps(item, default=str)))
     return rows
 
 
 NOTICE_SQL = text("""
- SELECT p.id AS id,d.id AS document_id,d.announcement_id,d.name AS document,p.version_id,p.page_number AS page,p.content AS text
+ SELECT p.id AS id,d.id AS document_id,d.announcement_id,d.name AS document,p.version_id,p.page_number AS page,p.content AS text,
+        p.embedding_text AS _context
  FROM documents d JOIN document_versions v ON v.document_id=d.id AND v.is_current
  JOIN document_paragraphs p ON p.version_id=v.id
  WHERE d.source_type='announcement' AND d.deleted_at IS NULL AND d.announcement_id=ANY(CAST(:announcements AS text[]))
@@ -48,8 +53,14 @@ def load_notice_corpus(connection, reports, excluded_hashes=()):
     announcements.update(str(m['announcement_id']) for d in reports for m in d.get('document_matches', []) if m.get('announcement_id'))
     if not announcements:
         raise ValueError('공고 전체 요구사항을 읽을 announcement_id가 없습니다.')
-    return [json.loads(json.dumps(dict(row), default=str)) for row in connection.execute(
-        NOTICE_SQL, {'announcements': sorted(announcements), 'excluded_hashes': list(excluded_hashes)}).mappings()]
+    rows = []
+    for row in connection.execute(
+            NOTICE_SQL, {'announcements': sorted(announcements), 'excluded_hashes': list(excluded_hashes)}).mappings():
+        item = dict(row)
+        context = item.pop('_context')
+        if is_meaningful_paragraph(item['text'], context):
+            rows.append(json.loads(json.dumps(item, default=str)))
+    return rows
 
 
 def save(path, value):

@@ -3,6 +3,8 @@
 import math
 from sqlalchemy import text
 
+from app.services.paragraph_quality import is_meaningful_paragraph
+
 PAGE_SQL = text("""
     SELECT bp.page_number AS company_page, bp.summary AS company_summary,
            hit.version_id AS notice_version_id, hit.page_number AS notice_page,
@@ -245,6 +247,8 @@ def hierarchical_compare(connection, document_id, args):
                 for r in paragraphs
                 if r["company_paragraph_id"] is not None
                 and math.isfinite(float(r["similarity"]))
+                and is_meaningful_paragraph(r["notice_content"], r["notice_input"])
+                and is_meaningful_paragraph(r["company_content"], r["company_input"])
             ]
             if not valid:
                 report["missing"].append(

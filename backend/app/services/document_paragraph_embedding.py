@@ -18,6 +18,7 @@ from app.models.document_paragraphs import (
     document_paragraph_embeddings as vectors,
 )
 from app.services.document_paragraph_chunking import CHUNKING_VERSION, chunk_page
+from app.services.paragraph_quality import is_meaningful_paragraph
 from app.services.summary_embedding import embed_summary
 from app.services.processing_diagnostics import diagnostic_stage, diagnosed
 from app.services.pipeline_runtime import blocking_work
@@ -124,42 +125,52 @@ def plan_paragraph_records(version_id, records):
     pages = {}
     for record in records:
         pages.setdefault(record["page_number"], []).append(record)
-    planned = []
+    chunked = []
     for page, items in pages.items():
         result = chunk_page(items, size, overlap)
         for chunk in result["chunks"]:
-            if not chunk["content"].strip():
-                continue
-            index = len(planned)
-            input_hash = digest(chunk["embedding_text"])
-            planned.append(
-                {
-                    "id": uuid5(
-                        UUID(str(version_id)),
-                        f"{signature}:{fingerprint}:{index}:{input_hash}",
-                    ),
-                    "version_id": version_id,
-                    "paragraph_index": index,
-                    "page_number": page,
-                    "content": chunk["content"],
-                    "embedding_text": chunk["embedding_text"],
-                    "input_hash": input_hash,
-                    "chunking_signature": signature,
-                    "context_metadata": {
-                        key: chunk[key]
-                        for key in (
-                            "kind",
-                            "start",
-                            "end",
-                            "overlap_characters",
-                            "context_sources",
-                            "review_flags",
-                            "unit_end_reasons",
-                        )
-                    },
-                    "_refs": chunk["source_blocks"],
-                }
-            )
+            if chunk["content"].strip():
+                chunked.append((page, chunk))
+    # Skip information-free paragraphs (empty form rows, page numbers, arrows).
+    # A document with nothing else keeps them so its processing does not fail.
+    keep = [is_meaningful_paragraph(c["content"], c["embedding_text"]) for _, c in chunked]
+    if not any(keep):
+        keep = [True] * len(chunked)
+    planned = []
+    # index also counts skipped paragraphs, so every kept paragraph keeps the same
+    # id/paragraph_index it had before this filter existed (gaps are allowed).
+    for index, ((page, chunk), kept) in enumerate(zip(chunked, keep)):
+        if not kept:
+            continue
+        input_hash = digest(chunk["embedding_text"])
+        planned.append(
+            {
+                "id": uuid5(
+                    UUID(str(version_id)),
+                    f"{signature}:{fingerprint}:{index}:{input_hash}",
+                ),
+                "version_id": version_id,
+                "paragraph_index": index,
+                "page_number": page,
+                "content": chunk["content"],
+                "embedding_text": chunk["embedding_text"],
+                "input_hash": input_hash,
+                "chunking_signature": signature,
+                "context_metadata": {
+                    key: chunk[key]
+                    for key in (
+                        "kind",
+                        "start",
+                        "end",
+                        "overlap_characters",
+                        "context_sources",
+                        "review_flags",
+                        "unit_end_reasons",
+                    )
+                },
+                "_refs": chunk["source_blocks"],
+            }
+        )
     return planned, fingerprint
 
 
