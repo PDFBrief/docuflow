@@ -73,19 +73,18 @@ def enqueue(db,owner,announcement):
 
 
 def available(db,prep,digest):
-    """Latest usable A; review-needed sources remain explicitly unverified.
+    """Newest usable A built from exactly the current upload snapshot.
 
-    Do not fall back to an older successful A after the latest attempt failed,
-    was superseded, or no longer matches the current upload snapshot.
+    A failed, superseded or in-progress newer attempt does not hide an older
+    ready/needs_review A of the same snapshot: its inputs are identical to the
+    current uploads. An A from any other snapshot is never used.
+    Review-needed sources remain explicitly unverified.
     """
-    latest=db.scalar(select(A).where(
+    return db.scalar(select(A).where(
         A.preparation_id==prep.id,A.owner_id==prep.owner_id,
         A.announcement_id==prep.announcement_id,
+        A.status.in_(('ready','needs_review')),A.snapshot_hash==digest,A.unit_count>0,
     ).order_by(A.version.desc()).limit(1))
-    if (latest is None or latest.status not in ('ready','needs_review')
-            or latest.snapshot_hash!=digest or latest.unit_count<=0):
-        return None
-    return latest
 
 
 def status_view(db,owner,announcement):

@@ -5,6 +5,13 @@ import time
 from collections import deque
 from .budget import WorkBudget, BudgetLimit
 from .validation import coverage_schema, evidence_schema, generation_model_key
+import httpx
+
+# Model-server/transport failures invalidate a run; malformed model answers do not.
+INFRASTRUCTURE_ERRORS = (httpx.TransportError, httpx.HTTPStatusError, TimeoutError, ConnectionError)
+INFRASTRUCTURE_ERROR_NAMES = {'ReadTimeout', 'WriteTimeout', 'ConnectTimeout', 'PoolTimeout', 'TimeoutException',
+                              'ConnectError', 'ReadError', 'WriteError', 'RemoteProtocolError', 'NetworkError',
+                              'HTTPStatusError', 'TimeoutError', 'ConnectionError'}
 
 
 def run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus, progress=None):
@@ -116,7 +123,6 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
             for index, item in enumerate(owned['screened']):
                 requirement = item['requirement']
                 if item['status'] != 'screened':
-                    if item['status']=='screening_unresolved':generation_errors.append({'stage':'screening','error_type':'InvalidModelResponse'})
                     records.append({**{k:item[k] for k in ('budget_stop','blocked_stage','initial_error') if k in item},
                                     'requirement': requirement, 'status': item['status'], 'parts': [],
                                     'reason': item.get('reason', ''), 'scan_complete': False})
@@ -152,7 +158,7 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                 task['candidates'],ranked=rerank(task['candidates'],requirement,args,budget,generate,
                     state=task.setdefault('rerank',{}),persist=lambda:save(state_path,state))
                 save(state_path,state)
-                if ranked['status']=='failed':
+                if ranked['status']=='failed' and any(e.get('type') in INFRASTRUCTURE_ERROR_NAMES for e in ranked.get('errors',[])):
                     failure={'stage':'rerank','error_type':(ranked.get('errors') or [{'type':'InterruptedRerank'}])[-1]['type'],
                              'requirement_index':index,'owner_id':owner}
                     if failure not in generation_errors:generation_errors.append(failure)
@@ -212,14 +218,27 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                         continue
                     batch = batches[task['cursor']]
                     answer = checked('coverage_check', payload(batch), schema(batch))
-                    if any(sum(a['part'] == part for a in answer['answers']) != 1 for part in parts):
-                        raise ValueError('Each required part must be checked once')
                     options = {q['id']: q for q in outline_options(batch)}
+                    seen_parts = set()
                     for decision in answer['answers']:
+                        # A malformed model decision is corrected or discarded for this
+                        # requirement only; it must never fail the whole A.
+                        # Missing parts stay unanswered (same as not_found); duplicates keep the first.
+                        if decision['part'] not in parts or decision['part'] in seen_parts:
+                            task.setdefault('discarded', []).append({'part': decision['part'], 'reason': 'unknown_or_duplicate_part'})
+                            continue
+                        seen_parts.add(decision['part'])
                         if decision['status'] == 'not_found': continue
                         quote = options.get(decision['quote'])
-                        if not quote or quote['source_id'] != decision['source_id']:
-                            raise ValueError('Quote must belong to cited original source')
+                        if not quote:
+                            task.setdefault('discarded', []).append({'part': decision['part'], 'reason': 'unknown_quote'})
+                            continue
+                        if quote['source_id'] != decision['source_id']:
+                            # The quote ID is an exact span of one real source: cite that source.
+                            # evidence_check below still verifies it independently against it.
+                            task.setdefault('discarded', []).append({'part': decision['part'], 'reason': 'source_id_corrected',
+                                                                     'model_source_id': decision['source_id']})
+                            decision = {**decision, 'source_id': quote['source_id']}
                         source = next(r for r in batch if r['id'] == decision['source_id'])
                         decision = {**decision, 'quote': quote['text']}
                         task['pending'].append([decision, source])
@@ -232,7 +251,10 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                 blocked = True
             except Exception as error:
                 task['error'] = str(error); task['done'] = True
-                generation_errors.append({'stage':'validation','error_type':type(error).__name__})
+                # A bad model answer is recorded as this requirement's validation_error.
+                # Only model-server/transport failures make the whole run unreliable.
+                if isinstance(error, INFRASTRUCTURE_ERRORS):
+                    generation_errors.append({'stage':'validation','error_type':type(error).__name__})
             save(state_path, state)
             if progress: progress('validation', sum(s['_task']['done'] for s in sections), len(sections))
             if not task['done'] and not blocked and (not queue or queue[0] is not section): queue.append(section)

@@ -114,6 +114,19 @@ def is_greeting_only(content: str) -> bool:
     )
 
 
+# Draft operations legitimately classify as "other"; any other "other" with a
+# concrete target is an information request that must be grounded in company data.
+DRAFT_REQUEST = re.compile(r"초안|작성|수정|고쳐|편집|생성|만들어|다시\s*써|써\s*줘|양식|신청서")
+
+
+def route_information_request(plan: "RequestIntent", content: str) -> "RequestIntent":
+    """Never let a small model answer a non-draft information request from its own knowledge."""
+    if plan.intent == "other" and plan.query and not DRAFT_REQUEST.search(content):
+        # The model may add general-knowledge terms to its query; search the user's own words.
+        return plan.model_copy(update={"intent": "company_search", "query": content.strip()[:300]})
+    return plan
+
+
 class AgentMessage(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     role: Literal["user", "assistant"]
@@ -129,11 +142,14 @@ class RequestIntent(BaseModel):
 
 INTENT_PROMPT = (
     "현재 사용자 요청의 의도만 분류하여 지정된 JSON으로 반환하세요. "
-    "company_search: 업로드 회사자료·문서 A에서 특정 정보를 찾거나 사실을 묻는 요청. query에는 맥락을 반영한 독립적인 검색어를 넣으세요. "
+    "이 대화는 지원사업 신청을 준비하는 회사의 자료를 다루며 일반 상식·요리·백과사전 질문을 받지 않습니다. "
+    "company_search: 초안 작업이 아닌, 정보·내용·사실을 묻는 모든 요청. "
+    "회사·자료라는 말이 없어도 특정 대상(제품, 품목, 기술, 실적, 인증, 계획 등)의 정보를 묻는다면 company_search입니다. "
+    "query에는 사용자가 말한 대상을 중심으로 맥락을 반영한 짧은 검색어를 넣고, 조리법·영양 같은 일반 지식 표현을 덧붙이지 마세요. "
     "missing_information: 누락·부족·추가로 필요한 자료를 확인하는 요청. "
     "company_status: 회사정보 A의 준비·검증 상태를 확인하는 요청. "
-    "conversation: 인사·일반 대화·당혹 표현·새 검색 대상 없는 답변 정정·의도 불명 요청. "
-    "other: 초안 생성·조회·수정 등 나머지 작업. "
+    "conversation: 인사·감사·당혹 표현·새 검색 대상 없는 답변 정정. "
+    "other: 초안 생성·조회·수정 작업만 해당합니다. 정보를 묻는 요청은 other가 아닙니다. "
     "정정과 함께 새로운 조회 대상이 제시됐다면 그 새 요청으로 분류하세요. "
     "과거 assistant 답변은 문맥일 뿐 현재 DB 상태의 증거가 아닙니다. "
     "A가 없다는 과거 답변 때문에 조회 요청을 conversation으로 분류하지 마세요. "
@@ -464,6 +480,11 @@ class AgentLLM:
                 except (ValidationError, ValueError, TypeError):
                     diagnostic("agent_intent_invalid", request_id=request_id)
                     return "요청의 조회 대상을 확인하지 못했습니다. 어떤 정보가 필요한지 조금 더 구체적으로 말씀해 주세요."
+                rerouted = route_information_request(plan, messages[-1].content)
+                if rerouted is not plan:
+                    diagnostic("agent_intent_rerouted", request_id=request_id, original_intent=plan.intent,
+                               original_query=plan.query)
+                    plan = rerouted
                 diagnostic("agent_intent", request_id=request_id, intent=plan.intent, query=plan.query)
                 if plan.intent in read_routes:
                     name = read_routes[plan.intent]

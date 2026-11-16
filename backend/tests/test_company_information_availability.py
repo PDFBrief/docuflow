@@ -48,9 +48,17 @@ def test_available_accepts_usable_a_and_preserves_status(scope, status):
 
 
 @pytest.mark.parametrize("status", ["failed", "superseded", "queued", "running"])
-def test_latest_unusable_a_never_falls_back_to_older_ready(scope, status):
+def test_latest_unusable_a_falls_back_to_older_usable_a_of_same_snapshot(scope, status):
     db, prep, add = scope
-    add("ready")
+    older = add("ready")
+    add(status, version=2)
+    assert svc.available(db, prep, "current").id == older.id
+
+
+@pytest.mark.parametrize("status", ["failed", "superseded", "queued", "running"])
+def test_latest_unusable_a_never_falls_back_to_other_snapshot(scope, status):
+    db, prep, add = scope
+    add("ready", digest="old")
     add(status, version=2)
     assert svc.available(db, prep, "current") is None
 
