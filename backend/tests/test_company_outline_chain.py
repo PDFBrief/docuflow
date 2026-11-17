@@ -115,7 +115,8 @@ class ChainTests(unittest.TestCase):
         reviews=[]
         with self.assertRaises(ValueError):
             chain.extract_requirements(notices,args,bad,reviews)
-        self.assertEqual(reviews,[])  # Schema rejects text that is not a quote-option ID.
+        # Schema rejects text that is not a quote-option ID: the paragraph is skipped, not invented.
+        self.assertEqual([r['reason'] for r in reviews],['notice_paragraph_skipped_after_invalid_answer'])
 
     def test_rerank_rejects_high_cosine_but_off_topic_source(self):
         _,corpus=fixture()
