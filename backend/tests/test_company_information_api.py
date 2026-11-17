@@ -17,6 +17,7 @@ from app.models import User,Folder,Announcement,Preparation,DocumentCategory,Doc
 from app.models.company_information import CompanyInformationDocument as A,CompanyInformationUnit as Unit
 from app.services import company_information_service as svc
 from app.services.company_information_worker import work_once
+from chain_fixtures import CHAIN_STAGES, chain_answer
 
 
 @unittest.skipUnless(os.getenv('RUN_DB_TESTS')=='1','PostgreSQL opt-in')
@@ -290,7 +291,7 @@ class APITests(unittest.TestCase):
             if stage=='rerank':return {'judgments':[dict(source_id=str(self.pid),relevance='direct',reason='Pilot plan evidence')]}
             if stage=='requirement_check':return dict(answer_kind='company_fact',valid=True,question='What is the company pilot plan?',reason='Company information required',required_parts=['P1'])
             if stage=='coverage_check':return {'answers':[dict(part=notice['text'],status='supported',source_id=str(self.pid),quote=request['quote_options'][0]['id'],reason='Original plan')]}
-            if stage=='evidence_check':return dict(answers_question=True,all_parts_supported=True,context_preserved=True,reason='Confirmed plan')
+            if stage in CHAIN_STAGES:return chain_answer(stage,request,text='The company plans a pilot.')
             self.fail('Unexpected generation stage '+stage)
         with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'COMPANY_INFORMATION_VALIDATION_CALLS':'1'}),patch('app.services.notice_store.storage_root',return_value=Path(folder)), \
              patch('app.services.company_information.retrieval.hierarchical_compare',return_value=report) as compare, \
@@ -305,7 +306,7 @@ class APITests(unittest.TestCase):
         self.assertEqual(stages.count('rerank'),1)
         self.assertEqual(stages.count('requirement_check'),1)
         self.assertEqual(stages.count('coverage_check'),1)
-        self.assertEqual(stages.count('evidence_check'),1)
+        self.assertEqual(stages.count('critique_statements'),1)   # the critic agent replaced the per-quote check
         state=self.client.get(self.url).json()
         self.assertTrue(state['readyForDraft'],state)
         result=self.client.post(self.url+'/search',json={'embedding':[1.,0.],'model':'fixture'})

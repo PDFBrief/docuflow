@@ -8,6 +8,8 @@ LABELS = {'outline':'공고 요구사항 추출','requirements':'요구사항 �
           'requirement_check':'요구사항 사전 판정','requirement_check_batch':'요구사항 묶음 판정',
           'rerank':'검색 후보 재정렬','coverage_check':'근거 충족 판정',
           'evidence_check':'인용 근거 독립 검증','embedding':'검색문 임베딩',
+          'draft_statements':'체인: 회사정보 문장 작성','critique_statements':'크리틱: 문장·근거 검수',
+          'repair_statements':'체인: 크리틱 지적 반영 수정',
           'retrieval':'회사 원문 후보 검색','validation':'근거 검증 진행','storage':'문서 A 결과 파일 저장','database_save':'문서 A DB 저장','loading':'문서·임베딩 데이터 준비'}
 
 

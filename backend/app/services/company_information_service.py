@@ -158,13 +158,14 @@ def publish(db,identifier,token,payload,evidence):
     _,digest=snapshot(db,prep)
     if digest!=job.snapshot_hash:
         job.status='superseded';job.finished_at=now();job.locked_by=None;return False
-    from app.services.company_information.payload import valid_embedding,digest as input_digest,span_text,span_embedding_text
+    from app.services.company_information.payload import valid_embedding,digest as input_digest,span_text,span_embedding_text,is_statement
     valid_versions={x['version_id'] for x in job.snapshot['company']}
     missing=[]
     requirements=list(payload.get('selection_validation',{}).get('requirements',[]))
     requirements.extend(r for r in payload.get('selection_validation',{}).get('screening_unresolved',[]) if r not in requirements)
     for r in requirements:
         if r['status'] not in ('supported','not_applicable'):missing.append(r)
+    evidence_ids={sid for unit in payload.get('units',[]) if not is_statement(unit) for sid in unit['source_ids']}
     for position,unit in enumerate(payload.get('units',[])):
         if str(unit['owner_id'])!=str(job.owner_id):raise ValueError('Company information owner mismatch')
         if job.snapshot.get('model') and unit['embedding_model']!=job.snapshot['model']:
@@ -174,6 +175,16 @@ def publish(db,identifier,token,payload,evidence):
         refs=[evidence[sid] for sid in unit['source_ids']]
         if not refs or any(str(r['owner_id'])!=str(job.owner_id) or str(r['version_id']) not in valid_versions for r in refs):
             raise ValueError('Source reference is outside the fixed upload snapshot')
+        if is_statement(unit):
+            # A critic-approved statement may only cite evidence units stored in this same A.
+            if not set(unit['source_ids'])<=evidence_ids or not unit['body'].strip() or unit['embedding_text']!=unit['body'] \
+                    or unit['context']!='\n'.join(r['text'] for r in refs):
+                raise ValueError('A statement must cite evidence stored in the same A')
+            db.add(Unit(id=uuid4(),document_id=job.id,owner_id=job.owner_id,position=position,
+                content=unit['body'],context=unit['context'],embedding_text=unit['embedding_text'],input_hash=unit['input_hash'],
+                embedding_model=unit['embedding_model'],dimensions=unit['dimensions'],embedding=unit['embedding'],
+                source_refs=refs,requirement_links=unit['requirement_links']))
+            continue
         if len(refs)!=1 or unit['body']!=refs[0]['text'] or unit['context']!=refs[0]['context']:
             raise ValueError('A content must equal its original source and context')
         original=db.get(DocumentParagraph,UUID(refs[0]['paragraph_id']))
@@ -307,8 +318,9 @@ def _process_job(identifier,token,session_factory,*,builder=None):
                 report_progress('loading',index,len(ids))
             for report in reports:report['owner_id']=str(owner)
             corpus=load_corpus(db.connection(),ids);notices=load_notice_corpus(db.connection(),reports)
-            from app.services.company_information.builder import select_notice_paragraphs
-            notices=select_notice_paragraphs(db.connection(),notices,embed_summary)
+            from app.services.company_information.builder import select_notice_paragraphs,merge_duplicate_notices
+            # The same notice attached in two formats is read once.
+            notices=select_notice_paragraphs(db.connection(),merge_duplicate_notices(notices),embed_summary)
             save(inputs_path,{'snapshot_hash':fingerprint,'complete':True,'reports':reports,'corpus':corpus,'notices':notices})
 
     def check(stage):
@@ -353,7 +365,7 @@ def search_units(db,owner,announcement,query_vector,model,limit=5):
 STAGE_LABELS={'loading':'문서·임베딩 데이터 준비','outline':'공고 요구사항 추출','requirements':'공고 요구사항 추출',
     'screening':'요구사항 사전 판정','requirement_check':'요구사항 사전 판정','validation':'근거 판정','coverage':'근거 판정',
     'coverage_check':'근거 판정','evidence_check':'근거 독립 검증','embedding':'검색문 임베딩','retrieval':'회사 원문 검색',
-    'assembly':'결과 구성','storage':'결과 저장','generation':'생성'}
+    'assembly':'결과 구성','storage':'결과 저장','generation':'생성','critic':'크리틱 검수'}
 
 
 def result_view(db,owner,announcement,identifier):
@@ -391,6 +403,7 @@ def result_view(db,owner,announcement,identifier):
     for unit in units:
         # Bounded reports already quote the cited lines; other units are shown once.
         if by_requirement and all(str(ref.get('paragraph_id')) in seen for ref in unit.source_refs):continue
+        if any(link.get('unit_kind')=='statement' for link in unit.requirement_links):continue  # shown with its requirement
         verified=any(link.get('verification_status')=='verified' for link in unit.requirement_links)
         # Unverified retrieval candidates are kept as data for review, not shown as A content.
         if not verified and job.status=='failed':continue

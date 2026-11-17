@@ -216,6 +216,7 @@ def build_payload(sections, corpus, reports, embed, *, expected=None):
 
 SENTENCE_END = re.compile(r"(?:다\.|[.!?])(?=\s|$)|\n\s*\n")
 SPAN_LIMIT = 600
+SPAN_LINES = 3   # prose wraps over a few lines; more lines without a sentence end is a table
 
 
 def evidence_spans(content, quote, limit=SPAN_LIMIT):
@@ -250,7 +251,8 @@ def evidence_spans(content, quote, limit=SPAN_LIMIT):
     stops = [m.end() for m in SENTENCE_END.finditer(content)]
     left = max([e for e in stops if e <= start], default=0)
     right = min([e for e in stops if e >= end], default=len(content))
-    if right - left > limit:
+    if right - left > limit or content.count("\n", left, right) >= SPAN_LINES:
+        # No sentence end nearby: a table or list flattened into lines. Keep the line.
         left, right = line_start, line_end
     while left < right and content[left].isspace():
         left += 1
@@ -488,6 +490,77 @@ def build_source_payload(sections, corpus, reports, embed, *, expected=None):
         evidence,
         reviews,
     )
+
+
+def is_statement(unit_or_links):
+    links = unit_or_links.get("requirement_links", []) if isinstance(unit_or_links, dict) else unit_or_links
+    return any(isinstance(link, dict) and link.get("unit_kind") == "statement" for link in links or [])
+
+
+def build_statement_units(sections, payload, evidence, embed, *, expected=None):
+    """Searchable units for statements the critic agent accepted.
+
+    A statement unit's sources are the evidence units of the same A that hold the cited
+    sentences; it never cites anything outside them. Returns review items for
+    statements that could not be stored (missing evidence unit, no embedding).
+    """
+    reviews = []
+    evidence_units = [u for u in payload["units"] if not is_statement(u)]
+    for section in sections:
+        statements = section.get("statements") or []
+        if not statements:
+            continue
+        parts = {p["part"]: p for p in (section.get("coverage") or {}).get("parts", [])}
+        sentences, source_ids = [], []
+        try:
+            for statement in statements:
+                sids = []
+                for name in statement["parts"]:
+                    part = parts.get(name)
+                    unit = next((u for u in evidence_units if part
+                                 and evidence[u["source_ids"][0]]["paragraph_id"] == str(part["source_id"])
+                                 and part["quote"].strip() in evidence[u["source_ids"][0]]["text"]), None)
+                    if unit is None:
+                        raise ValueError("Statement cites evidence that was not stored.")
+                    sids.append(unit["source_ids"][0])
+                sentences.append({"text": statement["text"], "source_ids": sids})
+                source_ids += [sid for sid in sids if sid not in source_ids]
+            body = " ".join(s["text"].strip() for s in sentences)
+            first = next(u for u in evidence_units if u["source_ids"][0] == source_ids[0])
+            result = embed(body)
+            valid_embedding(result, expected)
+            link = {"topic": section["title"], "requirement": section["requirement"], "verification_status": "verified",
+                    "unit_kind": "statement", "sentences": sentences,
+                    "critic": (section.get("coverage") or {}).get("critic_review")}
+            unit = {
+                "id": stable_id("company-information-statement", [first["document_id"], section["title"], body]),
+                "document_id": first["document_id"],
+                "owner_id": first["owner_id"],
+                "announcement_ids": first["announcement_ids"],
+                "topic": section["title"],
+                "related_topics": [section["title"]],
+                "requirement_links": [link],
+                "body": body,
+                "context": "\n".join(evidence[sid]["text"] for sid in source_ids),
+                "status": "critic_passed",
+                "kind": "statement",
+                "source_ids": source_ids,
+                "verification": {"verbatim_source": False, "critic_passed": True, "real_world_verified": False},
+                "embedding_text": body,
+                "input_hash": digest(body),
+                "embedding_model": result["model"],
+                "dimensions": result["dimensions"],
+                "embedding": result["embedding"],
+                "embedding_reused": False,
+                "version_id": first.get("version_id"),
+            }
+            payload["units"].append(unit)
+            document = next((d for d in payload["documents"] if d["id"] == unit["document_id"]), None)
+            if document is not None:
+                document["unit_ids"].append(unit["id"])
+        except Exception as error:
+            reviews.append({"reason": "statement_not_exported", "topic": section.get("title"), "error": str(error)})
+    return reviews
 
 
 def export_payload(output, payload, evidence, reviews, *, state, preview=False):

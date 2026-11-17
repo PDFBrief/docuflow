@@ -8,6 +8,7 @@ from app.services.company_information.budget import WorkBudget
 from app.services.company_information.reranking import rerank
 from app.services.company_information.builder import run_chain
 from test_company_outline_chain import fixture
+from chain_fixtures import CHAIN_STAGES, chain_answer
 
 
 class RerankTests(unittest.TestCase):
@@ -68,7 +69,7 @@ class PartialOutputTests(unittest.TestCase):
             if stage=='requirement_check':return dict(answer_kind='applicant_response',valid=True,question='What is the activity?',required_parts=['P1'],reason='Demand')
             if stage=='rerank':self.fail('The rerank stage was removed')
             if stage=='coverage_check':return {'answers':[dict(part=payload['required_parts'][0],status='supported',source_id=payload['company_sources'][0]['id'],quote=payload['quote_options'][0]['id'],reason='Exact source')]}
-            if stage=='evidence_check':return dict(answers_question=True,all_parts_supported=True,context_preserved=True,reason='Verified')
+            if stage in CHAIN_STAGES:return chain_answer(stage,payload)
             self.fail(stage)
         result=self.run_pipeline(generate)
         self.assertNotIn('generation_failure',result)

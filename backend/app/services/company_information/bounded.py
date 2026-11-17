@@ -4,7 +4,7 @@ import json
 import time
 from pathlib import Path
 from .budget import WorkBudget, BudgetLimit
-from .validation import coverage_schema, evidence_schema, generation_model_key
+from .validation import coverage_schema, generation_model_key
 import httpx
 
 # Model-server/transport failures invalidate a run; malformed model answers do not.
@@ -24,36 +24,13 @@ def notice_outline_path(args, scoped):
     if directory is None:
         return None
     from .builder import request_system, estimate_tokens
+    import os
+    # Results of a dedicated extraction model are cached apart from the general model's.
+    model = os.getenv('COMPANY_INFORMATION_OUTLINE_MODEL') or generation_model_key()
     key = hashlib.sha256(json.dumps([OUTLINE_CACHE_VERSION, [[str(r['id']), r['text']] for r in scoped],
-        generation_model_key(), args.generation_context, args.chain_max_sections, request_system('outline'),
+        model, args.generation_context, args.chain_max_sections, request_system('outline'),
         estimate_tokens('가')], ensure_ascii=False).encode()).hexdigest()
     return Path(directory) / 'outline' / (key + '.json')
-
-
-def evidence_batch_payload(question, group):
-    return {'question': question, 'checks': [
-        {'id': f'C{i+1}', 'required_part': decision['part'], 'proposed_answer': decision, 'company_source': source}
-        for i, (decision, source) in enumerate(group)]}
-
-
-def evidence_batch_schema(count):
-    from .validation import object_schema
-    verdict = evidence_schema()['properties']
-    return object_schema({'judgments': {'type': 'array', 'minItems': count, 'maxItems': count, 'items': object_schema(
-        {'id': {'type': 'string', 'enum': [f'C{i+1}' for i in range(count)]}, **verdict})}})
-
-
-def fit_evidence_group(question, pending, args):
-    """The longest prefix of pending answers whose joint review fits the model context."""
-    from .builder import request_size
-    group = [pending[0]]
-    for item in pending[1:]:
-        trial = group + [item]
-        if request_size('evidence_check_batch', evidence_batch_payload(question, trial),
-                        evidence_batch_schema(len(trial))) > args.generation_context:
-            break
-        group = trial
-    return group
 
 
 def rank_by_company_match(requirements, reports, owner):
@@ -182,6 +159,16 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
     paragraph_rows = {}
     for row in corpus:
         paragraph_rows.setdefault((str(row['owner_id']), str(row['paragraph_id'])), {k: v for k, v in row.items() if k != 'vector'})
+    # Hierarchical comparison (document -> page -> paragraph) already paired notice
+    # paragraphs with company paragraphs; those pairs are a requirement's first candidates.
+    paired = {}
+    for report in reports:
+        for match in report.get('paragraph_matches', []):
+            key = (str(match.get('owner_id')), str(match.get('notice_paragraph_id')))
+            pid = str(match.get('company_paragraph_id'))
+            if (key[0], pid) in paragraph_rows:
+                best = paired.setdefault(key, {})
+                best[pid] = max(best.get(pid, -1.), float(match.get('similarity') or 0.))
     spent = sum(state['owners'][o].get('extraction_metrics', {}).get('elapsed_seconds', 0.) for o in owners)
     budget = WorkBudget(args, spent_before=spent)
     emit(args,'validation','budget_started',**budget.log_fields('coverage'))
@@ -212,31 +199,11 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
         question, parts = task['question'], task['required_parts']
         try:
             if task['pending']:
-                # All proposed answers of this requirement are reviewed together when they
-                # fit one request; each still gets its own independent verdict.
-                group = fit_evidence_group(question, task['pending'], args)
-                if len(group) == 1:
-                    decision, source = group[0]
-                    reviews_by_index = {0: checked('evidence_check', {'question': question, 'required_part': decision['part'],
-                        'proposed_answer': decision, 'company_source': source}, evidence_schema())}
-                else:
-                    answer = checked('evidence_check_batch', evidence_batch_payload(question, group),
-                                     evidence_batch_schema(len(group)))
-                    reviews_by_index = {}
-                    for judgment in answer['judgments']:
-                        index = int(judgment['id'][1:]) - 1
-                        # A missing or repeated verdict never approves an answer.
-                        reviews_by_index[index] = None if index in reviews_by_index else {
-                            k: v for k, v in judgment.items() if k != 'id'}
-                del task['pending'][:len(group)]
-                for index, (decision, source) in enumerate(group):
-                    review = reviews_by_index.get(index)
-                    if not review or not (review['answers_question'] and review['context_preserved']):
-                        continue
-                    decision['independent_check'] = review
-                    if not review['all_parts_supported']: decision['status'] = 'partial'
+                # State written before the critic agent replaced the per-quote check.
+                for decision, _source in task['pending']:
                     old = task['best'].get(decision['part'])
                     if old is None or decision['status'] == 'supported': task['best'][decision['part']] = decision
+                task['pending'] = []
             else:
                 rows = [{'id': str(r['paragraph_id']), 'document': r['name'], 'text': r['content']} for r in task['candidates']]
                 # The original text is sent once, as quote options; sources carry only IDs
@@ -245,11 +212,7 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                     'company_sources': [{k: v for k, v in r.items() if k != 'text'} for r in batch],
                     'quote_options': outline_options(batch)}
                 schema = lambda batch: coverage_schema([r['id'] for r in batch], parts, [q['id'] for q in outline_options(batch)])
-                def review_fits(batch):
-                    return all(request_size('evidence_check', {'question': question, 'required_part': part,
-                        'proposed_answer': {'part': part, 'status': 'supported', 'source_id': row['id'], 'quote': row['text'], 'reason': 'x'*1200},
-                        'company_source': row}, evidence_schema()) <= args.generation_context for row in batch for part in parts)
-                batches = fitted_batches('coverage_check', rows, payload, schema, args, extra_fits=review_fits)
+                batches = fitted_batches('coverage_check', rows, payload, schema, args)
                 if task['cursor'] >= len(batches):
                     if not task['extra_searched']:
                         task['extra_searched'] = True
@@ -300,9 +263,11 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                         task.setdefault('discarded', []).append({'part': decision['part'], 'reason': 'source_id_corrected',
                                                                  'model_source_id': decision['source_id']})
                         decision = {**decision, 'source_id': quote['source_id']}
-                    source = next(r for r in batch if r['id'] == decision['source_id'])
                     decision = {**decision, 'quote': quote['text']}
-                    task['pending'].append([decision, source])
+                    # Candidate evidence; the critic agent reviews it before anything is published.
+                    old = task['best'].get(decision['part'])
+                    if old is None or (decision['status'] == 'supported' and old['status'] != 'supported'):
+                        task['best'][decision['part']] = decision
                 task['cursor'] += 1
             if all(task['best'].get(part, {}).get('status') == 'supported' for part in parts):
                 task['done'] = True; task['pending'] = []
@@ -317,6 +282,52 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                 generation_errors.append({'stage':'validation','error_type':type(error).__name__})
         save(state_path, state)
         return None
+
+    def evidence_items(section, rid):
+        """The cited company sentences of one requirement, numbered for the chain and critic."""
+        from .payload import evidence_spans, span_text
+        items = []
+        for j, part in enumerate(section['_task']['best'].values(), 1):
+            row = paragraph_rows.get((section['owner_id'], str(part['source_id'])))
+            spans = evidence_spans(row['content'], part['quote']) if row else None
+            items.append({'id': f'{rid}-E{j}', 'document': row['name'] if row else '',
+                          'text': span_text(row['content'], spans) if spans else part['quote'], '_part': part['part']})
+        return items
+
+    def review_chunk(chunk):
+        """Chain writes statements, the critic agent reviews them, for one chunk at once."""
+        from . import chain
+        todo = [section for section in chunk if section['_task']['done'] and section['_task']['best']
+                and not section['_task'].get('critic', {}).get('done')]
+        if not todo:
+            return
+        items = []
+        for i, section in enumerate(todo, 1):
+            task = section['_task']
+            items.append({'id': f'R{i}', 'title': section['title'], 'question': task['question'],
+                          'evidence': evidence_items(section, f'R{i}')})
+        public = [{**item, 'evidence': [{k: e[k] for k in ('id', 'document', 'text')} for e in item['evidence']]} for item in items]
+        try:
+            verdicts = chain.review_requirements(public, checked, args)
+        except BudgetLimit:
+            save(state_path, state)
+            return
+        except Exception as error:
+            if isinstance(error, INFRASTRUCTURE_ERRORS):
+                generation_errors.append({'stage': 'critic', 'error_type': type(error).__name__})
+            verdicts = {item['id']: {'error': str(error)} for item in items}
+        for item, section in zip(items, todo):
+            verdict = verdicts.get(item['id'])
+            if verdict is None:
+                continue
+            parts_by_id = {e['id']: e['_part'] for e in item['evidence']}
+            section['_task']['critic'] = {
+                'done': True, 'error': verdict.get('error'),
+                'rejected_parts': [parts_by_id[eid] for eid in verdict.get('rejected_evidence', [])],
+                'statements': [{'text': s['text'], 'parts': [parts_by_id[eid] for eid in s['evidence_ids']]}
+                               for s in verdict.get('sentences', [])],
+                'review': verdict.get('review')}
+        save(state_path, state)
 
     def verify(section):
         task = section['_task']
@@ -362,6 +373,7 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                                 item.update(status='screening_unresolved', reason=item.get('reason', '사전 판정 한도로 확인하지 못했습니다.'))
                             screened_map[str(i)] = item
                     save(state_path, state)
+                chunk_sections = []
                 for index in indexes:
                     item = screened_map[str(index)]
                     requirement = item['requirement']
@@ -388,9 +400,18 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                         # Wide embedding pool -> dedicated reranker -> the LLM verifies the best 6.
                         pool = cross_reranker.pool_size(owner_paragraphs[owner], cross_reranker.device())
                         hits = [{**hit, 'rrf_score':1/(60+rank)} for rank,hit in enumerate(search(corpus, owner, vector, pool),1)]
-                        # De-duplicate overlap-equivalent original paragraphs, preserving rank.
+                        notice_ids = [str(i) for i in requirement.get('notice_ids', [])] + \
+                            [str(ref['notice_id']) for ref in requirement.get('duplicate_source_refs', [])]
+                        pair_scores = {}
+                        for notice_id in notice_ids:
+                            for pid, similarity in paired.get((owner, notice_id), {}).items():
+                                pair_scores[pid] = max(pair_scores.get(pid, -1.), similarity)
+                        pairs = [{**paragraph_rows[(owner, pid)], 'pair_similarity': similarity}
+                                 for pid, similarity in sorted(pair_scores.items(), key=lambda item: -item[1])]
+                        # De-duplicate overlap-equivalent original paragraphs, preserving rank:
+                        # paired paragraphs first, then the wider embedding search.
                         seen = set(); candidates = []
-                        for hit in hits:
+                        for hit in pairs + hits:
                             key = ' '.join(hit['content'].split())
                             if key not in seen:
                                 candidates.append(hit); seen.add(key)
@@ -404,24 +425,34 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                                     initial_source_ids=[str(r['paragraph_id']) for r in selected])
                         save(state_path, state)
                         emit(args,'retrieval','candidates_selected',requirement_index=index+1,requirements_total=total,
-                             pool=len(candidates),candidates=len(task['candidates']),rerank=reranked['status'],
+                             pool=len(candidates),paired=len(pairs),candidates=len(task['candidates']),rerank=reranked['status'],
                              **budget.log_fields('coverage'))
                     section['_task'] = task
                     sections.append(section)
                     verify(section)
+                    chunk_sections.append(section)
                     if progress: progress('validation', finished(), total)
+                review_chunk(chunk_sections)
         save(args.output/'query_embeddings.json', queries)
         for section in sections:
             task = section.pop('_task')
             section['_rerank_status']='not_applicable'
-            parts = list(task['best'].values())
-            supported = all(task['best'].get(p, {}).get('status') == 'supported' for p in task['required_parts'])
-            # Found parts of an unfinished requirement are kept, but it is not final.
-            status = ('supported' if supported else 'validation_error' if task.get('error')
-                      else ('partial' if parts else 'missing_evidence') if task['done'] else 'budget_exhausted')
-            record = {'requirement': section['requirement'], 'status': status, 'parts': parts, 'scan_complete': False,
+            critic = task.get('critic') or {}
+            found = list(task['best'].values())
+            # Evidence the critic agent has not reviewed (time ran out) is never published.
+            reviewed = task['done'] and (not found or critic.get('done'))
+            error = task.get('error') or critic.get('error')
+            parts = [] if not reviewed or error else [p for p in found if p['part'] not in critic.get('rejected_parts', [])]
+            accepted = {p['part']: p for p in parts}
+            supported = bool(parts) and all(accepted.get(p, {}).get('status') == 'supported' for p in task['required_parts'])
+            status = ('validation_error' if error else 'budget_exhausted' if not reviewed
+                      else 'supported' if supported else 'partial' if parts else 'missing_evidence')
+            statements = [] if status in ('validation_error', 'budget_exhausted') else critic.get('statements', [])
+            section['statements'] = statements
+            record = {'requirement': section['requirement'], 'status': status, 'parts': parts, 'statements': statements,
+                      'critic_review': critic.get('review'), 'scan_complete': False,
                       'search_complete': task['done'], 'additional_searches': int(task['extra_searched']),
-                      'reason': task.get('error') or ('' if supported else '허용된 검색·검증 범위 안에서 충분한 근거를 확인하지 못했습니다.'),
+                      'reason': error or ('' if supported else '허용된 검색·검증 범위 안에서 충분한 근거를 확인하지 못했습니다.'),
                       'scope': 'retrieved_candidates_only'}
             records.append(record)
             for part in parts:
@@ -444,6 +475,9 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
             save(path,value)
             return value
         payload, evidence, errors = build_source_payload(sections, corpus, reports, assembly_embed, expected=expected)
+        from .payload import build_statement_units
+        # Statements accepted by the critic agent are stored next to their cited sentences.
+        reviews.extend(build_statement_units(sections, payload, evidence, assembly_embed, expected=expected))
         payload['selection_validation'] = {'policy': 'bounded-v1', 'terminal': True,
             'requirements': records, 'ready_for_draft': bool(records) and all(r['status'] in ('supported','not_applicable') for r in records) and all(s.get('_rerank_status') in ('completed','not_applicable') for s in sections),
             'screening_unresolved': [r for r in records if r['status']=='screening_unresolved'],

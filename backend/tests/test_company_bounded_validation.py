@@ -7,6 +7,7 @@ from types import SimpleNamespace as NS
 from app.services.company_information.budget import WorkBudget, BudgetLimit
 from app.services.company_information.builder import run_chain
 from test_company_outline_chain import fixture
+from chain_fixtures import CHAIN_STAGES, chain_answer
 
 
 class BudgetTests(unittest.TestCase):
@@ -87,7 +88,7 @@ class BoundedPipelineTests(unittest.TestCase):
                     raise httpx.ReadTimeout('fixture model server timeout')
                 status='not_found' if mode=='none' else 'partial' if mode=='partial' else 'supported'
                 return {'answers':[dict(part=payload['required_parts'][0],status=status,source_id='' if status=='not_found' else payload['company_sources'][0]['id'],quote='' if status=='not_found' else payload['quote_options'][0]['id'],reason='Fixture decision')]}
-            if stage=='evidence_check':return dict(answers_question=True,all_parts_supported=mode!='partial',context_preserved=True,reason='Exact quote and preserved context')
+            if stage in CHAIN_STAGES:return chain_answer(stage,payload)
             self.fail(stage)
         with tempfile.TemporaryDirectory() as folder:
             args=NS(output=Path(folder),bounded_validation=True,top_k=3,generation_context=20000,chain_max_sections=8,validation_max_calls=12,validation_seconds=180,generation_attempts=2)
@@ -123,7 +124,7 @@ class BoundedPipelineTests(unittest.TestCase):
     def test_miscited_source_is_corrected_and_still_independently_checked(self):
         result,calls=self.run_case('wrong_source')
         self.assertNotIn('generation_failure',result)
-        self.assertIn('evidence_check',calls)
+        self.assertIn('critique_statements',calls)
         self.assertEqual(result['selection_validation']['requirements'][0]['status'],'supported')
         self.assertTrue(result['units'])
     def test_unknown_quote_fails_only_its_requirement(self):
@@ -215,7 +216,7 @@ class BoundedPipelineTests(unittest.TestCase):
             if stage=='requirement_check_batch':return {'judgments':[dict(id=i['id'],verdict=verdict) for i in payload['items']]}
             if stage=='coverage_check':
                 return {'answers':[dict(part=payload['required_parts'][0],status='supported',source_id=payload['company_sources'][0]['id'],quote=payload['quote_options'][0]['id'],reason='Fixture decision')]}
-            if stage=='evidence_check':return dict(answers_question=True,all_parts_supported=True,context_preserved=True,reason='Exact quote')
+            if stage in CHAIN_STAGES:return chain_answer(stage,payload)
             self.fail(stage)
         def with_budget_stop(requirements,*values,**kwargs):
             response=original(requirements,*values,**kwargs)
