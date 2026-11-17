@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from app.core.config import BACKEND_ROOT, ollama_gpu_layers
 from app.services.llm.tools import AgentTool
 from app.services.llm.contracts import ToolResult
+from app.services.llm.answer_cleanup import clean_answer
 
 log = logging.getLogger(__name__)
 
@@ -73,6 +74,9 @@ SYSTEM_PROMPT = (
     "도구 실행이 필요하면 정식 tool_calls를 사용하고 호출 JSON을 일반 답변으로 출력하지 마세요. "
     "누락·부족·추가 필요 자료 질문에는 get_missing_company_information이 제공되면 먼저 조회하세요. "
     "검증 미완료를 자료 부재로 단정하지 마세요."
+    "검증 미완료는 시스템이 아직 확인하지 못한 것이므로 사용자에게 자료 제출을 요구하지 말고, 도구 결과에 안내 문장이 있으면 그 내용대로 안내하세요. "
+    "답변에는 도구 이름, 함수 이름, 영문 상태 코드, 필드명, ID를 쓰지 마세요. "
+    "사용자가 화면에서 직접 할 수 있는 행동만 안내하세요. "
     "회사정보 A의 존재·준비 여부는 반드시 이번 요청의 도구 결과로 판단하세요. "
     "이전 assistant 답변의 실패 안내는 현재 상태의 근거가 아닙니다. "
     "이번 도구가 success를 반환했다면 이전 실패 안내를 반복하지 말고 이번 결과로 답하세요."
@@ -395,9 +399,21 @@ class AgentLLM:
                             },
                         ],
                     }
+                # Tool names, status codes and a sentence cut by the output limit are not for the user.
+                cleaned = clean_answer(
+                    answer, registry, truncated=data.get("done_reason") == "length"
+                )
+                if cleaned != answer.strip():
+                    diagnostic(
+                        "agent_answer_cleaned",
+                        request_id=request_id,
+                        model_request=model_requests,
+                        original_characters=len(answer.strip()),
+                        cleaned_characters=len(cleaned),
+                    )
                 return {
                     "response": message,
-                    "answer": answer.strip(),
+                    "answer": cleaned,
                     "retry_format": False,
                 }
 

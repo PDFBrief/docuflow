@@ -1,0 +1,52 @@
+"""The user never sees tool names, status codes or a sentence cut by the output limit."""
+from app.services.llm.answer_cleanup import EMPTY_ANSWER, TRUNCATION_NOTICE, clean_answer
+from app.services.llm.yhs.presentation import for_model
+
+
+def test_internal_vocabulary_is_removed_and_user_text_is_kept():
+    answer = (
+        "전체 기업 정보 중 2개가 검증 완료(verified)되었으며, 검토가 필요한 항목(need_review)이 존재합니다.\n"
+        "- 품목명: 동결건조버섯죽 (HS 코드: 190490, 검토 중)\n"
+        "- 수출 경험: 없음 (X)\n"
+        "이 결과는 보완할 사항을 보여줍니다. 자세한 내용은 `get_evidence_detail` 도구를 통해 각 항목의 원문과"
+    )
+    cleaned = clean_answer(answer, ["get_evidence_detail"], truncated=True)
+    assert "verified" not in cleaned and "need_review" not in cleaned
+    assert "get_evidence_detail" not in cleaned and "원문과" not in cleaned
+    assert "검증 완료되었으며, 검토가 필요한 항목이 존재합니다." in cleaned
+    assert "(HS 코드: 190490, 검토 중)" in cleaned and "(X)" in cleaned
+    assert cleaned.endswith("보여줍니다.\n\n" + TRUNCATION_NOTICE)
+
+
+def test_ordinary_answers_are_unchanged():
+    for answer in ("안녕하세요. 무엇을 도와드릴까요?", "매출은 3.5억 원입니다 (2024년 기준).",
+                   "1. 사업자등록증\n2. 수출실적증명서"):
+        assert clean_answer(answer, ["get_evidence_detail"]) == answer
+
+
+def test_codes_fields_and_ids_do_not_reach_the_user():
+    assert clean_answer("현재 pending 상태가 3건, needs_review 문서입니다.") == "현재 확인 대기 상태가 3건, 검토 필요 문서입니다."
+    assert clean_answer("- 항목 A\n- unit_id는 3f2a입니다.\n- 항목 B") == "- 항목 A\n- 항목 B"
+    assert clean_answer("근거 (unit_id: 0b9c2f6e-1111-2222-3333-444455556666) 참고.") == "근거 참고."
+    assert clean_answer("search_company_information 도구를 사용하세요.") == EMPTY_ANSWER
+
+
+def test_cut_answer_ends_on_a_finished_sentence():
+    assert clean_answer("1. 첫째 항목입니다.\n2. 둘째 항목은 아직", truncated=True) == "1. 첫째 항목입니다.\n\n" + TRUNCATION_NOTICE
+    assert clean_answer("요약:\n- 가\n- 나\n\n## 추가 조치\n다음과 같", truncated=True) == "요약:\n- 가\n- 나\n\n" + TRUNCATION_NOTICE
+    assert clean_answer("잘린 답변", truncated=True) == "잘린 답변\n\n" + TRUNCATION_NOTICE
+
+
+def test_tool_results_show_labels_to_the_model():
+    data = for_model({
+        "status": {"document_status": "needs_review", "total_units": 5, "pending_units": 3},
+        "counts": {"verification_incomplete": 2}, "category_labels": {"verification_incomplete": "검증 미완료"},
+        "items": [{"category": "verification_incomplete", "saved_status": "budget_exhausted", "reason": "pending"}],
+        "results": [{"verification_status": "pending", "unit_id": "u"}], "document_status": "new_code",
+    })
+    assert data["status"] == {"document_status": "검토 필요", "전체 항목 수": 5, "확인 대기 항목 수": 3}
+    assert data["counts"] == {"검증 미완료": 2} and "category_labels" not in data
+    # Free text and identifiers are untouched; unknown codes pass through.
+    assert data["items"] == [{"category": "검증 미완료", "saved_status": "시간 한도로 미확인", "reason": "pending"}]
+    assert data["results"] == [{"verification_status": "확인 대기", "unit_id": "u"}]
+    assert data["document_status"] == "new_code"

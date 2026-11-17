@@ -274,6 +274,8 @@ def _process_job(identifier,token,session_factory,*,builder=None):
             bounded_validation=os.getenv('COMPANY_INFORMATION_BOUNDED_VALIDATION','true').lower() in ('1','true','yes'),
             work_max_calls=int(os.getenv('COMPANY_INFORMATION_WORK_MAX_CALLS','30')),
             work_seconds=float(os.getenv('COMPANY_INFORMATION_WORK_SECONDS','300')),
+            # Total active-time target of one job (budget.py); 57 of 59 requirements went unverified at 600s on a slow GPU.
+            max_wait_seconds=float(os.getenv('COMPANY_INFORMATION_MAX_WAIT_SECONDS','600')),
             rerank_min_seconds=float(os.getenv('COMPANY_INFORMATION_RERANK_MIN_SECONDS','10')),
             generation_attempts=2,preview_md=False,validation_max_calls=int(os.getenv('COMPANY_INFORMATION_VALIDATION_CALLS','12')),
             validation_seconds=float(os.getenv('COMPANY_INFORMATION_VALIDATION_SECONDS','180')),
