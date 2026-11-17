@@ -231,6 +231,7 @@ def get_agent_tools(*, context: AgentContext) -> tuple[AgentTool, ...]:
     from app.services.llm.ljh.doc_draft_tool import build_create_draft_tool
 
     from app.services.llm.ys.tools import get_draft_tool, get_edit_draft_tool
+    from app.services.llm.ys.uploaded_tools import uploaded_document_tools
     from app.services.llm.yhs.runtime import create_company_information_tools
 
     return (
@@ -247,5 +248,6 @@ def get_agent_tools(*, context: AgentContext) -> tuple[AgentTool, ...]:
         build_create_draft_tool(context),
         get_draft_tool(context),
         get_edit_draft_tool(context),
+        *uploaded_document_tools(context),
         *create_company_information_tools(context),
     )

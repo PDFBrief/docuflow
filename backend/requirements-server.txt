@@ -2,6 +2,7 @@
 # Explicit engine builds prevent pip from selecting the default PyPI CUDA build.
 # Paddle cu126 and Torch cu126 pin incompatible cuDNN/NCCL versions. Paddle's
 # cu118 build uses separate cu11 packages; both engines still run on the GPU.
+PyMuPDF>=1.26,<2
 fastapi==0.162.0
 uvicorn==0.54.0
 SQLAlchemy[asyncio]==2.1.6

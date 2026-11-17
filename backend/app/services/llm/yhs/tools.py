@@ -179,6 +179,12 @@ def verification_status(row: dict) -> str:
     return value if value in {"verified", "pending", "rejected", "unknown"} else "unknown"
 
 
+BUDGET_EXHAUSTED_REASON = (
+    "시스템 처리 시간 한도로 아직 확인하지 못한 항목입니다. "
+    "기업 자료가 부족하다는 뜻이 아니며, 기업정보를 다시 생성하면 이어서 확인합니다."
+)
+
+
 class InformationRetrievalTools:
     """
     공통 정보 조회 Tool 클래스.
@@ -286,7 +292,7 @@ class InformationRetrievalTools:
         payload = {
             "ok": True, "query": query, "total": len(results), "results": results,
             "candidate_count": len(results), "results_omitted": False,
-            "warning": "검색 미리보기입니다. 본문·출처는 get_evidence_detail로 확인하세요. needs_review A는 검토가 필요합니다. pending은 미검증이며 rejected는 채택 근거가 아닙니다.",
+            "warning": "검색 미리보기이며 본문 전체가 아닙니다. 검토가 필요한 문서의 내용은 확정된 사실로 단정하지 마세요. 확인 대기 항목은 아직 검증되지 않았고, 관련 없음으로 판정된 항목은 근거로 쓰지 마세요.",
         }
         # Measure the complete common ToolResult, including JSON escaping.
         # Keep room below AgentTool's final 20,000-character safety limit.
@@ -393,6 +399,13 @@ class InformationRetrievalTools:
                                 "needs_confirmation": "추가 확인 필요"},
             "warning": "A에 저장된 판정 결과입니다. 검증 미완료는 자료가 없다는 뜻이 아닙니다. 찾지 못함도 당시 확인 범위의 결과이며 새로 전체 문서를 검사한 것이 아닙니다.",
         }
+        if counts["verification_incomplete"]:
+            # A ready-made sentence: small models copy data more reliably than they follow rules.
+            payload["summary_for_user"] = (
+                f"{counts['verification_incomplete']}개 항목은 시스템이 아직 검증을 끝내지 못했습니다. "
+                "기업 자료가 부족하다는 뜻이 아니므로 추가 제출을 요구하지 말고, "
+                "기업정보를 다시 생성하면 이어서 확인된다고 안내하세요."
+            )
         if record_index is not None:
             if record_index >= len(entries): return {"ok": False, "error": "invalid_arguments"}
             full = json.dumps(entries[record_index], ensure_ascii=False, separators=(",", ":"))
@@ -413,6 +426,9 @@ class InformationRetrievalTools:
             if not isinstance(requirement, dict): requirement = {"title": str(requirement)}
             title = str(requirement.get("title") or record.get("title") or "확인 항목")
             reason = str(record.get("reason") or record.get("message") or "")
+            if record.get("status") == "budget_exhausted":
+                # The stored reason ("작업 시간 한도에 도달") reads as the company's fault.
+                reason = BUDGET_EXHAUSTED_REASON
             items.append({"record_index": index, "title": title[:200], "category": classify(record),
                 "saved_status": str(record.get("status") or "unknown")[:80],
                 "scan_complete": record.get("scan_complete") is True,

@@ -30,6 +30,57 @@ def notice_outline_path(args, scoped):
     return Path(directory) / 'outline' / (key + '.json')
 
 
+def evidence_batch_payload(question, group):
+    return {'question': question, 'checks': [
+        {'id': f'C{i+1}', 'required_part': decision['part'], 'proposed_answer': decision, 'company_source': source}
+        for i, (decision, source) in enumerate(group)]}
+
+
+def evidence_batch_schema(count):
+    from .validation import object_schema
+    verdict = evidence_schema()['properties']
+    return object_schema({'judgments': {'type': 'array', 'minItems': count, 'maxItems': count, 'items': object_schema(
+        {'id': {'type': 'string', 'enum': [f'C{i+1}' for i in range(count)]}, **verdict})}})
+
+
+def fit_evidence_group(question, pending, args):
+    """The longest prefix of pending answers whose joint review fits the model context."""
+    from .builder import request_size
+    group = [pending[0]]
+    for item in pending[1:]:
+        trial = group + [item]
+        if request_size('evidence_check_batch', evidence_batch_payload(question, trial),
+                        evidence_batch_schema(len(trial))) > args.generation_context:
+            break
+        group = trial
+    return group
+
+
+def rank_by_company_match(requirements, reports, owner):
+    """Verify first what the uploaded documents most likely answer.
+
+    Retrieval already compared the company documents with the notice: a notice
+    paragraph matched by company paragraphs, or a notice document similar to them,
+    ranks earlier. Requirements of unrelated attachments (e.g. a platform manual) fall
+    to the end, so a time limit cuts those instead of the application form. Stable for
+    ties, so the order is reproducible and earlier runs' answers keep matching.
+    """
+    paragraph, document = {}, {}
+    for report in reports:
+        for row in report.get('paragraph_matches', []):
+            if str(row.get('owner_id')) != owner:
+                continue
+            key = str(row.get('notice_paragraph_id'))
+            paragraph[key] = max(paragraph.get(key, 0.), float(row.get('similarity') or 0.))
+            version = str(row.get('notice_version_id'))
+            document[version] = max(document.get(version, 0.), float(row.get('document_score') or 0.))
+    def score(item):
+        notice = str(item['notice_ids'][0])
+        version = str(item.get('notice_version_id') or '')
+        return (paragraph.get(notice, 0.), document.get(version, 0.))
+    return sorted(requirements, key=score, reverse=True)
+
+
 def prioritize_requirements(requirements, scoped):
     """Merge identical quotes and screen fully read attachments' requirements first."""
     selection = {str(row['id']): row.get('selection', 'full') for row in scoped}
@@ -114,6 +165,10 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                     extract_requirements(scoped, args, extract_generate, reviews, progress), scoped)
                 if shared is not None:
                     save(shared, {'requirements': requirements, 'extraction_reviews': list(reviews)})
+            versions_by_notice = {str(row['id']): str(row.get('version_id') or '') for row in scoped}
+            requirements = rank_by_company_match(
+                [{**item, 'notice_version_id': versions_by_notice.get(str(item['notice_ids'][0]), '')} for item in requirements],
+                reports, owner)
             owned['requirements'] = requirements
             owned['extraction_metrics']={'elapsed_seconds':time.monotonic()-started,'invocations':len(invocations),
                                          'note':'Includes cached responses; excluded from downstream work budget'}
@@ -157,18 +212,38 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
         question, parts = task['question'], task['required_parts']
         try:
             if task['pending']:
-                decision, source = task['pending'][0]
-                review = checked('evidence_check', {'question': question, 'required_part': decision['part'],
-                    'proposed_answer': decision, 'company_source': source}, evidence_schema())
-                task['pending'].pop(0)
-                if review['answers_question'] and review['context_preserved']:
+                # All proposed answers of this requirement are reviewed together when they
+                # fit one request; each still gets its own independent verdict.
+                group = fit_evidence_group(question, task['pending'], args)
+                if len(group) == 1:
+                    decision, source = group[0]
+                    reviews_by_index = {0: checked('evidence_check', {'question': question, 'required_part': decision['part'],
+                        'proposed_answer': decision, 'company_source': source}, evidence_schema())}
+                else:
+                    answer = checked('evidence_check_batch', evidence_batch_payload(question, group),
+                                     evidence_batch_schema(len(group)))
+                    reviews_by_index = {}
+                    for judgment in answer['judgments']:
+                        index = int(judgment['id'][1:]) - 1
+                        # A missing or repeated verdict never approves an answer.
+                        reviews_by_index[index] = None if index in reviews_by_index else {
+                            k: v for k, v in judgment.items() if k != 'id'}
+                del task['pending'][:len(group)]
+                for index, (decision, source) in enumerate(group):
+                    review = reviews_by_index.get(index)
+                    if not review or not (review['answers_question'] and review['context_preserved']):
+                        continue
                     decision['independent_check'] = review
                     if not review['all_parts_supported']: decision['status'] = 'partial'
                     old = task['best'].get(decision['part'])
                     if old is None or decision['status'] == 'supported': task['best'][decision['part']] = decision
             else:
                 rows = [{'id': str(r['paragraph_id']), 'document': r['name'], 'text': r['content']} for r in task['candidates']]
-                payload = lambda batch: {'question': question, 'required_parts': parts, 'company_sources': batch, 'quote_options': outline_options(batch)}
+                # The original text is sent once, as quote options; sources carry only IDs
+                # and document names. Sending it twice halved how many candidates fit.
+                payload = lambda batch: {'question': question, 'required_parts': parts,
+                    'company_sources': [{k: v for k, v in r.items() if k != 'text'} for r in batch],
+                    'quote_options': outline_options(batch)}
                 schema = lambda batch: coverage_schema([r['id'] for r in batch], parts, [q['id'] for q in outline_options(batch)])
                 def review_fits(batch):
                     return all(request_size('evidence_check', {'question': question, 'required_part': part,
@@ -319,7 +394,9 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                             key = ' '.join(hit['content'].split())
                             if key not in seen:
                                 candidates.append(hit); seen.add(key)
-                        selected, reserve, reranked = cross_reranker.rerank(query, candidates, cross_reranker.SELECTED,
+                        # The parts to verify sharpen reranking beyond the one-line question.
+                        rerank_query = '\n'.join([query, *item['required_parts']])
+                        selected, reserve, reranked = cross_reranker.rerank(rerank_query, candidates, cross_reranker.SELECTED,
                                                                             budget.remaining('coverage')[1])
                         # Only IDs of the remainder are persisted; the state is saved after every step.
                         task.update(candidates=selected, reserve_ids=[str(r['paragraph_id']) for r in reserve], rerank=reranked, question=query,

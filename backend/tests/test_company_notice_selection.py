@@ -80,7 +80,7 @@ class PriorityTests(unittest.TestCase):
 class TokenEstimateTests(unittest.TestCase):
     def test_korean_is_counted_below_utf8_bytes_and_ascii_is_unchanged(self):
         self.assertEqual(estimate_tokens('abc 123'), 7)
-        self.assertEqual(estimate_tokens('가나다'), 3)
+        self.assertAlmostEqual(estimate_tokens('가나다'), 2.4)
         with patch.dict('os.environ', {'COMPANY_INFORMATION_TOKENS_PER_CHAR': '1.5'}):
             self.assertEqual(estimate_tokens('가나다'), 4.5)
         self.assertLess(estimate_tokens('가나다'), len('가나다'.encode()))

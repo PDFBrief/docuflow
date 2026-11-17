@@ -31,6 +31,7 @@ from .schemas import (
 )
 from .tools import InformationRetrievalTools
 from .repository import CompanyInformationUnavailable
+from .presentation import for_model
 
 
 # Tool 실행 중 오류가 발생했을 때 사용할 로거.
@@ -60,7 +61,7 @@ TOOL_DESCRIPTIONS = {
     "get_missing_company_information": "누락·부족·추가로 필요한 회사자료를 질문하면 먼저 호출한다. A에 저장된 요구사항 판정을 조회한다. 검증 미완료와 자료에서 찾지 못함을 구분하며, 원문 재검색이나 새 검증을 수행하지 않는다. 목록 has_more는 offset=next_offset으로, 원본 JSON은 record_index와 text_offset으로 조회한다.",
     "search_company_information": (
         "현재 기업의 사업 내용, 실적, 기술, 제품 등 "
-        "관련 기업정보를 검색한다. pending 후보도 "
+        "관련 기업정보를 검색한다. 확인 대기 후보도 "
         "조회할 수 있으며 검증 상태와 짧은 미리보기만 반환한다. 선택한 unit_id는 get_evidence_detail로 조회한다."
     ),
 
@@ -80,7 +81,7 @@ TOOL_DESCRIPTIONS = {
 
     "get_company_information_status": (
         "기업정보의 검증 상태를 조회한다. "
-        "pending, verified, rejected 항목을 집계한다."
+        "확인 대기, 확인 완료, 관련 없음 판정 항목 수를 집계한다."
     ),
 
     "check_eligibility": (
@@ -322,10 +323,11 @@ def information_result(payload: dict):
     from app.services.llm.contracts import ToolResult
 
     if payload.get("ok") is True:
-        # Original references, verification status and warnings remain in data.
-        return ToolResult(status="success", data={
+        # Original references and warnings remain in data; internal status codes
+        # are shown to the model as Korean labels so it cannot repeat them to the user.
+        return ToolResult(status="success", data=for_model({
             key: value for key, value in payload.items() if key != "ok"
-        })
+        }))
     error = payload.get("error")
     if error == "company_information_not_ready":
         return ToolResult(
