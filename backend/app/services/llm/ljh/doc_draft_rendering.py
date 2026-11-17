@@ -6,13 +6,16 @@ from pathlib import Path
 from app.services.llm.contracts import ToolFailure
 from .doc_draft_models import _is_blank_slot
 
+
 def _draft_section_lines(sections: list[dict]) -> tuple[list[str], str]:
     """파일 형식별 저장 기능이 함께 쓰는 초안 설명 문자열을 만듭니다."""
     lines: list[str] = []
     plain: list[str] = []
     for section in sections:
         label = section["field_label"]
-        content = section.get("content", "").strip() or "[작성할 정보가 확인되지 않았습니다.]"
+        content = (
+            section.get("content", "").strip() or "[작성할 정보가 확인되지 않았습니다.]"
+        )
         lines.extend([label, content])
         plain.extend([label, content])
         missing = section.get("missing_information", [])
@@ -64,7 +67,9 @@ def _replace_paragraph_text(paragraph, value: str, marker: str | None = None) ->
     return True
 
 
-def _render_docx_filled(template_path: Path, sections: list[dict]) -> tuple[bytes, str, int]:
+def _render_docx_filled(
+    template_path: Path, sections: list[dict]
+) -> tuple[bytes, str, int]:
     from io import BytesIO
     from docx import Document as DocxDocument
 
@@ -86,7 +91,11 @@ def _render_docx_filled(template_path: Path, sections: list[dict]) -> tuple[byte
             if not _is_blank_slot(cell.text):
                 continue
             paragraph = cell.paragraphs[0] if cell.paragraphs else cell.add_paragraph()
-            marker = paragraph.text if paragraph.text and _is_blank_slot(paragraph.text) else None
+            marker = (
+                paragraph.text
+                if paragraph.text and _is_blank_slot(paragraph.text)
+                else None
+            )
             applied += _replace_paragraph_text(paragraph, content, marker=marker)
         elif target.get("kind") == "paragraph_marker":
             index = locator.get("paragraph_index")
@@ -104,7 +113,9 @@ def _render_docx_filled(template_path: Path, sections: list[dict]) -> tuple[byte
     return output.getvalue(), text, applied
 
 
-def _render_xlsx_filled(template_path: Path, sections: list[dict]) -> tuple[bytes, str, int]:
+def _render_xlsx_filled(
+    template_path: Path, sections: list[dict]
+) -> tuple[bytes, str, int]:
     from io import BytesIO
     from openpyxl import load_workbook
 
@@ -142,7 +153,9 @@ def _render_xlsx_filled(template_path: Path, sections: list[dict]) -> tuple[byte
     return output.getvalue(), text, applied
 
 
-def _render_xls_filled(template_path: Path, sections: list[dict]) -> tuple[bytes, str, int]:
+def _render_xls_filled(
+    template_path: Path, sections: list[dict]
+) -> tuple[bytes, str, int]:
     """기존 통합 문서와 셀 서식을 복사한 뒤 XLS의 빈 셀을 채웁니다."""
     import xlrd
     from xlutils.copy import copy as copy_workbook
@@ -164,7 +177,11 @@ def _render_xls_filled(template_path: Path, sections: list[dict]) -> tuple[bytes
         if target.get("kind") != "table_cell" or not match:
             continue
         sheet_index = next(
-            (i for i, source_sheet in enumerate(source_sheets) if source_sheet.name == match.group(1)),
+            (
+                i
+                for i, source_sheet in enumerate(source_sheets)
+                if source_sheet.name == match.group(1)
+            ),
             None,
         )
         if sheet_index is None:
@@ -196,7 +213,9 @@ def _render_xls_filled(template_path: Path, sections: list[dict]) -> tuple[bytes
     return output.getvalue(), text, applied
 
 
-def _render_hwpx_filled(template_path: Path, sections: list[dict], suffix: str) -> tuple[bytes, str, int]:
+def _render_hwpx_filled(
+    template_path: Path, sections: list[dict], suffix: str
+) -> tuple[bytes, str, int]:
     from tempfile import TemporaryDirectory
     from hwpx import HwpxDocument
     from hwpx.table_patch import fill_cells
@@ -222,13 +241,15 @@ def _render_hwpx_filled(template_path: Path, sections: list[dict], suffix: str) 
             table_index = locator.get("table_index_in_section")
             if section_index is None or table_index is None:
                 continue
-            cells.append({
-                "section_path": f"Contents/section{int(section_index)}.xml",
-                "table_index": int(table_index),
-                "row": int(target["row"]),
-                "col": int(target["column"]),
-                "text": content,
-            })
+            cells.append(
+                {
+                    "section_path": f"Contents/section{int(section_index)}.xml",
+                    "table_index": int(table_index),
+                    "row": int(target["row"]),
+                    "col": int(target["column"]),
+                    "text": content,
+                }
+            )
         if not cells:
             return template_path.read_bytes(), _draft_section_lines(sections)[1], 0
         result = fill_cells(source_path, cells)
@@ -244,7 +265,9 @@ def _render_hwpx_filled(template_path: Path, sections: list[dict], suffix: str) 
         return content_bytes, _draft_section_lines(sections)[1], applied
 
 
-def _render_pptx_filled(template_path: Path, sections: list[dict]) -> tuple[bytes, str, int]:
+def _render_pptx_filled(
+    template_path: Path, sections: list[dict]
+) -> tuple[bytes, str, int]:
     from io import BytesIO
     from pptx import Presentation
 
@@ -256,7 +279,9 @@ def _render_pptx_filled(template_path: Path, sections: list[dict]) -> tuple[byte
         if not target or not content or section.get("value_status") == "filled":
             continue
         locator = target.get("source_locator") or {}
-        match = re.fullmatch(r"pptx/slide/(\d+)/shape/(\d+)", locator.get("paragraph_path", ""))
+        match = re.fullmatch(
+            r"pptx/slide/(\d+)/shape/(\d+)", locator.get("paragraph_path", "")
+        )
         if not match:
             continue
         slide_index, shape_index = int(match.group(1)) - 1, int(match.group(2)) - 1
@@ -281,7 +306,9 @@ def _render_pptx_filled(template_path: Path, sections: list[dict]) -> tuple[byte
     return output.getvalue(), _draft_section_lines(sections)[1], applied
 
 
-def _render_pdf_filled(template_path: Path, sections: list[dict]) -> tuple[bytes, str, int]:
+def _render_pdf_filled(
+    template_path: Path, sections: list[dict]
+) -> tuple[bytes, str, int]:
     from io import BytesIO
     from pypdf import PdfReader, PdfWriter
 
@@ -318,9 +345,14 @@ def render_draft_file(template_path: Path, title: str, sections: list[dict]):
     if suffix in renderers:
         content, full_text, applied = renderers[suffix](template_path, sections)
     elif suffix in {".hwp", ".hwpx"}:
-        content, full_text, applied = _render_hwpx_filled(template_path, sections, suffix)
+        content, full_text, applied = _render_hwpx_filled(
+            template_path, sections, suffix
+        )
     else:
-        raise ToolFailure("invalid_arguments", f"지원하지 않는 신청서 형식입니다: {suffix or '확장자 없음'}")
+        raise ToolFailure(
+            "invalid_arguments",
+            f"지원하지 않는 신청서 형식입니다: {suffix or '확장자 없음'}",
+        )
     mime_type = {
         ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -331,4 +363,3 @@ def render_draft_file(template_path: Path, title: str, sections: list[dict]):
         ".pdf": "application/pdf",
     }[suffix]
     return content, full_text, suffix, mime_type, applied
-
