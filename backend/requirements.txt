@@ -1,3 +1,4 @@
+PyMuPDF>=1.26,<2
 agent-detector==2.0.0
 aiohappyeyeballs==2.7.1
 aiohttp==3.14.5
