@@ -1,22 +1,141 @@
 """New API/worker tested against an isolated transactional PostgreSQL schema."""
 import copy,hashlib,json,os,tempfile,unittest
-from datetime import timedelta
+from datetime import datetime,timedelta,timezone
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
-from unittest.mock import patch
-from fastapi import FastAPI
+from unittest.mock import Mock,patch
+from fastapi import FastAPI,HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import select,text,func
 from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateTable,CreateIndex
 from app.database import get_engine
 from app.dependencies import get_db,get_current_user
-from app.routers.company_information import router
+from app.routers.company_information import router,validate_auth_origin
 from app.models import User,Folder,Announcement,Preparation,DocumentCategory,Document,DocumentVersion,DocumentParagraph
 from app.models.company_information import CompanyInformationDocument as A,CompanyInformationUnit as Unit
 from app.services import company_information_service as svc
 from app.services.company_information_worker import work_once
+
+
+class PreparationLoggingTests(unittest.TestCase):
+    def setUp(self):
+        app=FastAPI();app.include_router(router)
+        self.db=Mock();self.user=SimpleNamespace(id=uuid4())
+        app.dependency_overrides[get_db]=lambda:self.db
+        app.dependency_overrides[get_current_user]=lambda:self.user
+        app.dependency_overrides[validate_auth_origin]=lambda:None
+        self.client=TestClient(app);self.addCleanup(self.client.close)
+        self.url='/api/preparations/notice/company-information'
+
+    def test_prepare_post_logs_request_and_committed_job(self):
+        job=SimpleNamespace(id=uuid4(),status='queued')
+        with self.assertLogs('uvicorn.error',level='INFO') as captured, \
+             patch.object(svc,'enqueue',return_value=job), \
+             patch.object(svc,'status_view',return_value={'status':'queued'}):
+            response=self.client.post(self.url)
+        self.assertEqual(response.status_code,202)
+        self.db.commit.assert_called_once()
+        output='\n'.join(captured.output)
+        self.assertIn('company_information_prepare_requested',output)
+        self.assertIn(f'company_information_prepare_enqueued job_id={job.id} status=queued',output)
+
+    def test_prepare_rejection_logs_status_without_document_name(self):
+        with self.assertLogs('uvicorn.error',level='INFO') as captured, \
+             patch.object(svc,'enqueue',side_effect=HTTPException(409,'PRIVATE-DOCUMENT')):
+            response=self.client.post(self.url)
+        self.assertEqual(response.status_code,409)
+        self.db.commit.assert_not_called()
+        output='\n'.join(captured.output)
+        self.assertIn('company_information_prepare_requested',output)
+        self.assertIn('company_information_prepare_rejected status_code=409',output)
+        self.assertNotIn('PRIVATE-DOCUMENT',output)
+
+    def test_existing_failed_status_logs_safe_diagnostics(self):
+        job=SimpleNamespace(id=uuid4(),version=1,status='failed',unit_count=122,
+            snapshot_hash='hash',missing_information=[],error_message='PRIVATE-ERROR',
+            diagnostics={'generation_failure':{'stage':'assembly','error_type':'InvalidSourceOrEmbedding',
+                                                'message':'PRIVATE-ERROR'}},
+            created_at=datetime.now(timezone.utc),finished_at=None)
+        self.db.scalar.return_value=job
+        with self.assertLogs('uvicorn.error',level='WARNING') as captured, \
+             patch.object(svc,'owned_preparation',return_value=SimpleNamespace(id=uuid4())), \
+             patch.object(svc,'snapshot',return_value=({},'hash')), \
+             patch.object(svc,'available',return_value=None):
+            response=self.client.get(self.url)
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.json()['status'],'failed')
+        output='\n'.join(captured.output)
+        self.assertIn(f'company_information_failed_status job_id={job.id}',output)
+        self.assertIn('failure_stage=assembly error_type=InvalidSourceOrEmbedding units=122',output)
+        self.assertNotIn('PRIVATE-ERROR',output)
+
+    def test_published_result_logs_unverified_reason_without_source_text(self):
+        owner,prep_id,doc_id,version_id,paragraph_id,job_id=[uuid4() for _ in range(6)]
+        body='PRIVATE-COMPANY-SOURCE'
+        paragraph=SimpleNamespace(version_id=version_id,content=body,embedding_text=body)
+        ref={'owner_id':str(owner),'document_id':str(doc_id),'version_id':str(version_id),
+             'paragraph_id':str(paragraph_id),'text':body,'context':body}
+        unit={'owner_id':str(owner),'body':body,'context':body,'embedding_text':body,
+              'input_hash':hashlib.sha256(body.encode()).hexdigest(),'embedding_model':'fixture',
+              'dimensions':2,'embedding':[1.,0.],'source_ids':['source'],
+              'requirement_links':[{'verification_status':'pending'}]}
+        payload={'units':[unit],'incomplete':True,
+                 'incomplete_reason':{'stage':'coverage','error_type':'BudgetLimit','message':'PRIVATE-ERROR'},
+                 'unfinished_sources':[ref],
+                 'selection_validation':{'outcome':'budget_exhausted','budget':{'last_limit':'coverage'},
+                     'requirements':[{'status':'budget_exhausted','requirement':{'title':'PRIVATE-TITLE'},
+                                      'reason':'PRIVATE-REASON'}]}}
+        job=SimpleNamespace(id=job_id,owner_id=owner,preparation_id=prep_id,announcement_id='notice',
+                            status='running',locked_by='token',snapshot_hash='hash',
+                            snapshot={'company':[{'document_id':str(doc_id),'version_id':str(version_id)}],
+                                      'model':'fixture'},diagnostics={})
+        self.db.get.side_effect=lambda model,key:job if model is A else paragraph
+        self.db.scalar.return_value=job
+        with self.assertLogs('uvicorn.error',level='INFO') as captured, \
+             patch.object(svc,'owned_preparation',return_value=object()), \
+             patch.object(svc,'snapshot',return_value=({},'hash')):
+            self.assertTrue(svc.publish(self.db,job_id,'token',payload,{'source':ref}))
+        self.assertEqual(job.status,'needs_review')
+        output='\n'.join(captured.output)
+        self.assertIn(f'company_information_publish_prepared job_id={job_id}',output)
+        self.assertIn('status=needs_review reason=budget_exhausted',output)
+        self.assertIn('unverified_reason=budget_exhausted',output)
+        self.assertIn('failure_stage=coverage error_type=BudgetLimit budget_phase=coverage',output)
+        self.assertIn('units=1 unverified_units=1 unfinished_sources=1',output)
+        self.assertIn('"budget_exhausted": 1',output)
+        for value in (body,'PRIVATE-ERROR','PRIVATE-TITLE','PRIVATE-REASON'):
+            self.assertNotIn(value,output)
+
+        payload.pop('incomplete');payload.pop('incomplete_reason');payload.pop('unfinished_sources')
+        payload['selection_validation']={'requirements':[{'status':'supported','requirement':{'title':'PRIVATE-TITLE'}}]}
+        for verified,expected in ((False,'no_verified_link'),(True,'none')):
+            with self.subTest(verified=verified):
+                job.status='running';job.locked_by='token'
+                unit['requirement_links']=[{'verification_status':'verified' if verified else 'pending'}]
+                with self.assertLogs('uvicorn.error',level='INFO') as captured, \
+                     patch.object(svc,'owned_preparation',return_value=object()), \
+                     patch.object(svc,'snapshot',return_value=({},'hash')):
+                    self.assertTrue(svc.publish(self.db,job_id,'token',payload,{'source':ref}))
+                output='\n'.join(captured.output)
+                self.assertEqual(job.status,'ready')
+                self.assertIn('status=ready reason=completed',output)
+                self.assertIn(f'unverified_reason={expected}',output)
+                self.assertNotIn(body,output)
+
+        job.status='running';job.locked_by='token'
+        unit['requirement_links']=[{'verification_status':'pending'}]
+        payload['generation_failure']={'stage':'validation','error_type':'ReadTimeout','message':'PRIVATE-ERROR'}
+        payload['selection_validation']['requirements'][0]['status']='validation_error'
+        with self.assertLogs('uvicorn.error',level='INFO') as captured, \
+             patch.object(svc,'owned_preparation',return_value=object()), \
+             patch.object(svc,'snapshot',return_value=({},'hash')):
+            self.assertTrue(svc.publish(self.db,job_id,'token',payload,{'source':ref}))
+        output='\n'.join(captured.output)
+        self.assertIn('status=failed reason=generation_failed unverified_reason=generation_failed',output)
+        self.assertIn('failure_stage=validation error_type=ReadTimeout',output)
+        self.assertNotIn('PRIVATE-ERROR',output)
 
 
 @unittest.skipUnless(os.getenv('RUN_DB_TESTS')=='1','PostgreSQL opt-in')

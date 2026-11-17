@@ -22,6 +22,8 @@ async def supervise(stop, module="app.services.announcement_embedding_worker"):
                             module,
                         ],
                         cwd=BACKEND_ROOT,
+                        stdout=sys.stdout,
+                        stderr=sys.stderr,
                         creationflags=(
                             subprocess.CREATE_NO_WINDOW
                             if sys.platform == "win32"

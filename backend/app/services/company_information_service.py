@@ -1,6 +1,7 @@
 """Persistent A generation, snapshot checks, and owner-scoped draft retrieval."""
 import hashlib
 import json
+import logging
 import math
 import os
 from datetime import datetime,timedelta,timezone
@@ -12,8 +13,18 @@ from sqlalchemy import select,func,text
 from app.models import Preparation,Document,DocumentVersion,DocumentParagraph
 from app.models.company_information import CompanyInformationDocument as A,CompanyInformationUnit as Unit
 
+log = logging.getLogger("uvicorn.error")
+
 
 def now():return datetime.now(timezone.utc)
+
+def failure_log_fields(failure):
+    stages=('loading','outline','requirements','requirement_check','requirement_check_batch','retrieval','rerank','coverage','coverage_check',
+            'evidence_check','validation','embedding','assembly','storage','database_save','generation','selecting_sources')
+    stage=failure.get('stage') if failure.get('stage') in stages else None
+    error_type=failure.get('error_type')
+    if not isinstance(error_type,str) or not error_type.isascii() or not error_type.isidentifier() or len(error_type)>80:error_type=None
+    return stage,error_type
 
 def owned_preparation(db,owner,announcement,*,lock=False):
     stmt=select(Preparation).where(Preparation.owner_id==owner,Preparation.announcement_id==announcement,Preparation.status!='archived')
@@ -93,6 +104,11 @@ def status_view(db,owner,announcement):
     latest=db.scalar(select(A).where(A.preparation_id==prep.id,A.owner_id==owner).order_by(A.version.desc()).limit(1))
     good=available(db,prep,digest)
     if not latest:return {'status':'not_created','readyForDraft':False,'stale':False,'unitCount':0}
+    if latest.status=='failed':
+        diagnostics=latest.diagnostics or {}
+        stage,error_type=failure_log_fields(diagnostics.get('generation_failure') or diagnostics)
+        log.warning('company_information_failed_status job_id=%s failure_stage=%s error_type=%s units=%d',
+                    latest.id,stage,error_type,latest.unit_count)
     progress=(latest.diagnostics or {}).get('progress')
     if latest.status=='needs_review':progress={**(progress or {}),'percent':100,'label':'처리 종료 · 근거 확인 필요'}
     return {'id':str(latest.id),'version':latest.version,'status':latest.status,'unitCount':latest.unit_count,
@@ -205,7 +221,28 @@ def publish(db,identifier,token,payload,evidence):
         'incomplete':bool(payload.get('incomplete')) or failed,'incomplete_reason':payload.get('incomplete_reason'),'generation_failure':payload.get('generation_failure'),'unfinished_sources':unfinished,
         'progress':{'percent':100 if job.status=='ready' else (job.diagnostics or {}).get('progress',{}).get('percent',0) if failed else 100,
                     'label':'오류로 중단 · 미완성 결과 저장' if failed else '회사정보 준비 완료' if job.status=='ready' else '처리 종료 · 근거 확인 필요'}}
-    db.flush();return True
+    db.flush()
+    statuses=('supported','not_applicable','invalid_requirement','partial','missing_evidence',
+              'not_found_in_uploaded_sources','budget_exhausted','validation_error','validation_incomplete','screening_unresolved')
+    counts={status:sum(record.get('status')==status for record in requirements) for status in statuses}
+    counts['other']=sum(record.get('status') not in statuses for record in requirements)
+    assessment=payload.get('selection_validation') or {}
+    reason=('generation_failed' if failed else 'budget_exhausted' if assessment.get('outcome')=='budget_exhausted'
+            else 'incomplete' if payload.get('incomplete') else 'requirements_unresolved' if job.status=='needs_review' else 'completed')
+    pending_units=sum(not any(link.get('verification_status')=='verified' for link in unit.get('requirement_links',[]))
+                      for unit in payload.get('units',[]))
+    unverified_reason=(reason if (pending_units or unfinished) and reason!='completed'
+                       else 'no_verified_link' if pending_units
+                       else 'unfinished_source' if unfinished else 'none')
+    failure=payload.get('generation_failure') or payload.get('incomplete_reason') or {}
+    failure_stage,error_type=failure_log_fields(failure)
+    budget=assessment.get('budget') or {}
+    budget_phase=budget.get('last_limit')
+    if budget_phase not in ('screening','repair','rerank','coverage','embedding'):budget_phase=None
+    log.info("company_information_publish_prepared job_id=%s status=%s reason=%s unverified_reason=%s failure_stage=%s error_type=%s budget_phase=%s units=%d unverified_units=%d unfinished_sources=%d requirement_status_counts=%s",
+             job.id,job.status,reason,unverified_reason,failure_stage,error_type,budget_phase,job.unit_count,pending_units,
+             len(unfinished),json.dumps({key:value for key,value in counts.items() if value},sort_keys=True))
+    return True
 
 
 def process_job(identifier,token,session_factory,*,builder=None):
@@ -233,7 +270,8 @@ def process_job(identifier,token,session_factory,*,builder=None):
             error.company_stage=(job.diagnostics or {}).get('stage','generation')
             result=failed_result(inputs.get('reports',[]),inputs.get('corpus',[]),args,error)
             evidence=json.loads((output/'evidence.json').read_text(encoding='utf-8'))['sources']
-            publish(db,identifier,token,result,evidence);db.commit()
+            published=publish(db,identifier,token,result,evidence);db.commit()
+            log.info("company_information_publish_committed job_id=%s published=%s",identifier,published)
 
 
 def _process_job(identifier,token,session_factory,*,builder=None):
@@ -326,6 +364,7 @@ def _process_job(identifier,token,session_factory,*,builder=None):
     with operation(args,'database_save',units=len(payload.get('units',[]))):
         with session_factory() as db:
             published=publish(db,identifier,token,payload,evidence);db.commit()
+        log.info("company_information_publish_committed job_id=%s published=%s",identifier,published)
         emit(args,'database_save','result',published=published)
 
 
