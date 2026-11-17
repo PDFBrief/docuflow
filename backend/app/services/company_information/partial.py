@@ -31,7 +31,7 @@ def preserved_result(reports, corpus, args, error, *, existing=None, state=None,
                 row=retain(owner,part['source_id'])
                 if row and part.get('quote','').strip() and part['quote'] in row['content'] and review.get('answers_question') and review.get('context_preserved'):
                     verified.append({'owner_id':owner,'title':task.get('question','확보한 근거'),'requirement':{'coverage_status':'partial'},
-                        'source_hits':[{**row,'relevance_review':{'relevance':'direct' if part['status']=='supported' else 'partial','reason':part['reason']}}]})
+                        'source_hits':[{**row,'relevance_review':{'relevance':'direct' if part['status']=='supported' else 'partial','reason':part['reason'],'answer_quote':part['quote']}}]})
     def no_inference(text):raise ValueError('Incomplete output preserves existing embeddings only')
     if existing is None:
         payload,evidence,_=build_source_payload(verified,corpus,reports,no_inference,expected=state.get('expected'))

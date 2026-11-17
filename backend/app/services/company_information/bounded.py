@@ -431,7 +431,19 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
             section['requirement']['coverage_status'] = status
             section['evidence'] = [reference(hit) for hit in section['source_hits']]
         expected = state.get('expected')
-        payload, evidence, errors = build_source_payload(sections, corpus, reports, bounded_embed, expected=expected)
+        def assembly_embed(text):
+            # Cited sentences get their own vectors after verification. They take well
+            # under a second each and run inside the storage reserve, not the work budget.
+            from app.services.summary_embedding import embedding_timeout
+            key=hashlib.sha256(text.encode()).hexdigest()
+            path=args.output/'bounded-query-cache'/(key+'.json')
+            if path.exists():return json.loads(path.read_text(encoding='utf-8'))
+            with operation(args,'embedding',timeout=45.):
+                with embedding_timeout(45.):
+                    value=embed(text)
+            save(path,value)
+            return value
+        payload, evidence, errors = build_source_payload(sections, corpus, reports, assembly_embed, expected=expected)
         payload['selection_validation'] = {'policy': 'bounded-v1', 'terminal': True,
             'requirements': records, 'ready_for_draft': bool(records) and all(r['status'] in ('supported','not_applicable') for r in records) and all(s.get('_rerank_status') in ('completed','not_applicable') for s in sections),
             'screening_unresolved': [r for r in records if r['status']=='screening_unresolved'],
