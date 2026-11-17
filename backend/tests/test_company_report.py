@@ -36,7 +36,10 @@ class RenderTests(unittest.TestCase):
         self.assertIn('공고 요구사항 3개 — 확인됨 1 · 근거 없음 1 · 시간 한도로 미확인 1', text)
         self.assertIn('제외', text)
         self.assertLess(text.index('## 기업 정보 — 확인됨'), text.index('## 희망 수출국 — 근거 없음'))
-        self.assertLess(text.index('## 희망 수출국'), text.index('## 수출 실적'))
+        # Unchecked requirements are one list at the end, not an empty section each.
+        self.assertNotIn('## 수출 실적', text)
+        self.assertIn('## 아직 확인하지 못한 항목 (1개)', text)
+        self.assertIn('- 수출 실적', text.split('## 아직 확인하지 못한 항목')[1])
         self.assertIn('“기업명: 주식회사 설악바이오푸드 / 사업자번호: 681-86-20437” — 13_회의록.pdf 1쪽', text)
         self.assertIn('업로드한 자료에서 이 항목에 답하는 내용을 찾지 못했습니다.', text)
         self.assertIn('- 개인정보 보유 기간', text.split('## 제외된 공고 문구')[1])

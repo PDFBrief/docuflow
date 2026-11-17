@@ -1,0 +1,56 @@
+"""Model-facing wording for information tool results.
+
+The chat model repeats whatever codes it is shown, so internal status codes and count
+keys are replaced with Korean labels at the agent boundary (information_result).
+Tools, logs and stored data keep the original codes.
+"""
+
+CATEGORY_LABELS = {
+    "not_found_in_uploaded_sources": "검사한 업로드 자료에서 찾지 못함",
+    "additional_information_needed": "일부 충족·추가 정보 필요",
+    "verification_incomplete": "검증 미완료",
+    "needs_confirmation": "추가 확인 필요",
+}
+VALUE_LABELS = {
+    "verification_status": {
+        "verified": "확인 완료", "pending": "확인 대기", "rejected": "관련 없음으로 판정",
+        "mixed": "항목마다 다름", "unknown": "상태 정보 없음",
+    },
+    "document_status": {
+        "ready": "준비 완료", "needs_review": "검토 필요", "queued": "생성 대기 중",
+        "running": "생성 중", "failed": "생성 실패", "superseded": "이전 버전",
+    },
+    "category": CATEGORY_LABELS,
+    "saved_status": {
+        "supported": "확인됨", "partial": "일부 확인", "missing_evidence": "근거 없음",
+        "budget_exhausted": "시간 한도로 미확인", "validation_error": "확인 중 오류",
+        "validation_incomplete": "검증 미완료", "screening_unresolved": "판정 보류",
+        "not_found_in_uploaded_sources": "업로드 자료에서 찾지 못함",
+        "not_found_in_selected_sources": "확인한 자료에서 찾지 못함",
+        "invalid_requirement": "확인 대상 아님", "not_applicable": "해당 없음",
+        "unknown": "상태 정보 없음",
+    },
+    "decision": {"needs_review": "추가 검토 필요"},
+    "real_world_verification": {"not_checked_by_tool": "사실 여부는 확인하지 않음"},
+}
+COUNT_LABELS = {
+    "total_units": "전체 항목 수", "document_count": "문서 수",
+    "pending_units": "확인 대기 항목 수", "verified_units": "확인 완료 항목 수",
+    "rejected_units": "관련 없음 판정 항목 수",
+}
+
+
+def for_model(value, key=None):
+    """Copy a tool result with internal codes replaced by labels. Unknown codes pass through."""
+    if isinstance(value, dict):
+        if key == "counts":
+            return {CATEGORY_LABELS.get(name, name): item for name, item in value.items()}
+        result = {name: for_model(item, name) for name, item in value.items() if name != "category_labels"}
+        if key == "status":
+            result = {COUNT_LABELS.get(name, name): item for name, item in result.items()}
+        return result
+    if isinstance(value, list):
+        return [for_model(item) for item in value]
+    if isinstance(value, str) and key in VALUE_LABELS:
+        return VALUE_LABELS[key].get(value, value)
+    return value

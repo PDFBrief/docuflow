@@ -35,6 +35,15 @@ class BudgetTests(unittest.TestCase):
         schema={'type':'object','properties':{'ok':{'type':'boolean'}},'required':['ok']}
         self.time[0]=600-15-20.                               # 20s left, calls take 30s
         with self.assertRaises(BudgetLimit):budget.request(lambda *a:self.fail('Must not dispatch'),'coverage_check',{},schema)
+    def test_earlier_run_answers_are_reused_without_a_call(self):
+        earlier=Path(self.temp.name)/'earlier';earlier.mkdir()
+        schema={'type':'object','properties':{'ok':{'type':'boolean'}},'required':['ok']}
+        first=NS(**{**vars(self.args),'output':earlier})
+        WorkBudget(first,lambda:0.).request(lambda *a:{'ok':True},'coverage_check',{'item':1},schema)
+        current=NS(**{**vars(self.args),'output':Path(self.temp.name)/'current','previous_outputs':[earlier]});current.output.mkdir()
+        budget=WorkBudget(current,lambda:0.);budget.base=600.   # no time left: only cached answers can return
+        self.assertEqual(budget.request(lambda *a:self.fail('Must not dispatch'),'coverage_check',{'item':1},schema),{'ok':True})
+        with self.assertRaises(BudgetLimit):budget.request(lambda *a:{'ok':True},'coverage_check',{'item':2},schema)
     def test_time_survives_restart(self):
         budget=WorkBudget(self.args,lambda:self.time[0]);self.time[0]=120.
         self.assertEqual(budget.remaining('coverage')[1],600-15-120.)

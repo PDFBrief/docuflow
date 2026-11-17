@@ -1030,7 +1030,7 @@ async def test_agent_adapter_uses_server_context_and_common_result():
     result = json.loads(await tools["get_company_information_status"].aexecute(
         tools["get_company_information_status"].input_model()))
     assert result["status"] == "success"
-    assert result["data"]["status"]["total_units"] == 0
+    assert result["data"]["status"]["전체 항목 수"] == 0
     received = []
     async def detail(owner_id, announcement_id):
         received.append((owner_id, announcement_id))
@@ -1048,7 +1048,8 @@ def test_agent_adapter_preserves_evidence_and_maps_failures():
                "verification_status": "pending", "warning": "검토 필요"}
     result = information_result(payload)
     assert result.status == "success"
-    assert result.data == {k: v for k, v in payload.items() if k != "ok"}
+    # Evidence and warnings are kept; internal status codes reach the model as labels.
+    assert result.data == {"references": payload["references"], "verification_status": "확인 대기", "warning": "검토 필요"}
     assert information_result({"ok": False, "error": "company_information_not_ready"}).status == "needs_input"
     assert information_result({"ok": False, "error": "unit_not_found"}).error.code == "not_found"
     assert information_result({"ok": False, "error": "announcement_gateway_not_connected"}).error.code == "unavailable"
@@ -1362,7 +1363,8 @@ async def test_missing_findings_distinguish_absence_incomplete_and_partial():
     assert result["counts"] == {"not_found_in_uploaded_sources": 1, "additional_information_needed": 1,
                                 "verification_incomplete": 2, "needs_confirmation": 1}
     assert [item["category"] for item in result["items"]] == ["not_found_in_uploaded_sources", "verification_incomplete", "additional_information_needed", "needs_confirmation", "verification_incomplete"]
-    assert result["items"][1]["reason"] == "호출 한도"
+    assert result["items"][1]["reason"].startswith("시스템 처리 시간 한도")
+    assert "자료가 부족하다는 뜻이 아니" in result["summary_for_user"]
 
 
 @pytest.mark.asyncio
@@ -1452,4 +1454,4 @@ async def test_missing_diagnostic_logs_category_counts(caplog):
     assert payload["counts"]["verification_incomplete"] == 1
     assert payload["counts"]["not_found_in_uploaded_sources"] == 0
     assert payload["analysis_incomplete"]
-    assert payload["items"][0]["reason_preview"] == "호출 한도"
+    assert payload["items"][0]["reason_preview"].startswith("시스템 처리 시간 한도")
