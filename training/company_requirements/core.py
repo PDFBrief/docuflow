@@ -96,7 +96,7 @@ def validate_answer(answer, payload, maximum=8):
         raise ValueError('중복 추출 정답')
 
 
-def validate_rows(rows, require_review=True):
+def validate_rows(rows, require_review=True, allow_ai_reviewed=False):
     seen = set()
     if not rows:
         raise ValueError('데이터가 없습니다.')
@@ -108,16 +108,18 @@ def validate_rows(rows, require_review=True):
             raise ValueError('중복 sample ID: ' + row['id'])
         seen.add(row['id'])
         if require_review and row.get('reviewed') is not True:
-            raise ValueError('사람 검토 미완료: ' + row['id'])
+            if not (allow_ai_reviewed and row.get('ai_review_status') == 'text_review_passed'
+                    and row.get('ai_review_version') and row.get('ai_review_notes')):
+                raise ValueError('사람 검토 미완료: ' + row['id'] + ' (AI 검토본 실험은 allow_ai_reviewed를 명시적으로 켜야 합니다.)')
         if row.get('maximum', 8) != 8:
             raise ValueError('운영 형식과 일치하도록 묶음당 maximum=8을 사용하세요.')
         validate_payload(row['input'])
         validate_answer(row['answer'], row['input'])
 
 
-def split_rows(rows, seed=42):
+def split_rows(rows, seed=42, allow_ai_reviewed=False):
     """Split entire template families. Fail on known cross-family duplicates."""
-    validate_rows(rows)
+    validate_rows(rows, allow_ai_reviewed=allow_ai_reviewed)
     groups = sorted({r['split_group'] for r in rows})
     if len(groups) < 3:
         raise ValueError('학습/검증/시험 분리를 위해 최소 3개 양식 그룹이 필요합니다.')
@@ -144,8 +146,30 @@ def split_rows(rows, seed=42):
 
 
 def prompt_messages(row):
-    return [{'role': 'system', 'content': CONTRACT['system']},
-            {'role': 'user', 'content': canonical(row['input'])}]
+    return [{'role': 'system', 'content': extraction_system()},
+            {'role': 'user', 'content': canonical({
+                'input': row['input'],
+                'output_schema': schema_for(row['input'], row.get('maximum', 8)),
+                'instruction': 'output_schema를 따르는 JSON 객체 하나만 반환하세요. 정답 필드 외 설명과 코드 펜스를 넣지 마세요.'})}]
+
+
+def extraction_system():
+    return CONTRACT['system'] + '\n' + CONTRACT.get('training_instructions', '')
+
+
+def prediction_error_kind(error):
+    """Stable categories for diagnostics; this is not a semantic judge."""
+    import jsonschema
+    if isinstance(error, json.JSONDecodeError):
+        return 'invalid_json'
+    if isinstance(error, jsonschema.ValidationError):
+        return 'category_mismatch' if error.validator == 'enum' and 'category' in list(error.absolute_path) else 'schema_error'
+    message = str(error)
+    if '출력 한도' in message or '미완성' in message:
+        return 'output_truncated'
+    if '출처' in message or '인용' in message:
+        return 'source_error'
+    return 'answer_validation_error'
 
 
 def render_prompt(tokenizer, row):

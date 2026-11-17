@@ -12,5 +12,6 @@
   "lora_r": 16,
   "lora_alpha": 32,
   "save_steps": 20,
-  "smoke_test": false
+  "smoke_test": false,
+  "allow_ai_reviewed": false
 }

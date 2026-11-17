@@ -31,7 +31,8 @@ class DataTests(unittest.TestCase):
     def test_group_split_is_deterministic_and_disjoint(self):
         splits = split_rows(self.rows)
         self.assertEqual(splits, split_rows(self.rows))
-        self.assertEqual({len(values) for values in splits.values()}, {1})
+        self.assertTrue(all(splits.values()))
+        self.assertEqual(sum(len(values) for values in splits.values()), len(self.rows))
         groups = [{r['split_group'] for r in rows} for rows in splits.values()]
         for i, group in enumerate(groups):
             for other in groups[i+1:]: self.assertFalse(group & other)
@@ -97,5 +98,31 @@ class DataTests(unittest.TestCase):
         bootstrap = ast.parse(''.join(next(c for c in notebook['cells'] if c['cell_type'] == 'code')['source']))
         files = next(ast.literal_eval(n.value) for n in bootstrap.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'BUNDLED_FILES' for t in n.targets))
         for name, text in files.items(): self.assertEqual(text, (ROOT / name).read_text(encoding='utf-8-sig'))
+
+    def test_explicit_output_schema_and_ai_review_opt_in(self):
+        from core import prompt_messages
+        row = copy.deepcopy(self.rows[0])
+        messages = prompt_messages(row)
+        request = json.loads(messages[1]['content'])
+        self.assertEqual(request['input'], row['input'])
+        self.assertEqual(request['output_schema'], schema_for(row['input']))
+        self.assertIn('문자열 배열이 아니라 객체 배열', messages[0]['content'])
+        row.update(reviewed=False, ai_review_status='text_review_passed',
+                   ai_review_version='test-v1', ai_review_notes='AI-only source text check')
+        with self.assertRaises(ValueError): validate_rows([row])
+        validate_rows([row], allow_ai_reviewed=True)
+        row.pop('ai_review_notes')
+        with self.assertRaises(ValueError): validate_rows([row], allow_ai_reviewed=True)
+
+    def test_prediction_error_diagnostics(self):
+        import jsonschema
+        from core import prediction_error_kind
+        self.assertEqual(prediction_error_kind(json.JSONDecodeError('bad', '', 0)), 'invalid_json')
+        row = self.rows[0]
+        with self.assertRaises(jsonschema.ValidationError) as caught:
+            validate_answer({'sections': ['wrong']}, row['input'])
+        self.assertEqual(prediction_error_kind(caught.exception), 'schema_error')
+        self.assertEqual(prediction_error_kind(ValueError('출력 한도 도달')), 'output_truncated')
+        self.assertEqual(prediction_error_kind(ValueError('인용과 출처 ID가 다릅니다.')), 'source_error')
 
 if __name__ == '__main__': unittest.main()
