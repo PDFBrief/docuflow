@@ -15,9 +15,10 @@ STATUS_LABELS = {
 }
 STATUS_ORDER = ['supported', 'partial', 'missing_evidence', 'budget_exhausted', 'validation_error', 'screening_unresolved']
 EXCLUDED = ('not_applicable', 'invalid_requirement')
+# Listed by title at the end instead of one empty section each.
+COLLAPSED = ('budget_exhausted',)
 STATUS_NOTES = {
     'missing_evidence': '업로드한 자료에서 이 항목에 답하는 내용을 찾지 못했습니다.',
-    'budget_exhausted': '처리 시간 한도에 도달해 확인하지 못했습니다. 다시 생성하면 이어서 확인합니다.',
     'validation_error': '확인 중 오류가 발생했습니다.',
     'screening_unresolved': '회사자료로 확인할 항목인지 판정하지 못했습니다.',
 }
@@ -71,7 +72,8 @@ def render_requirements(requirements, sources, repeated=frozenset()):
     if excluded:
         lines[-1] += f' (회사자료로 확인할 항목이 아닌 {len(excluded)}개 제외)'
     rank = {status: i for i, status in enumerate(STATUS_ORDER)}
-    for record in sorted(shown, key=lambda r: rank.get(r.get('status'), len(rank))):
+    detailed = [r for r in shown if r.get('status') not in COLLAPSED]
+    for record in sorted(detailed, key=lambda r: rank.get(r.get('status'), len(rank))):
         requirement = record.get('requirement', {})
         status = record.get('status')
         lines += ['', f"## {requirement.get('title') or '요구사항'} — {STATUS_LABELS.get(status, status)}"]
@@ -92,6 +94,12 @@ def render_requirements(requirements, sources, repeated=frozenset()):
             lines += [''] + quoted
         elif STATUS_NOTES.get(status):
             lines += ['', STATUS_NOTES[status]]
+    unchecked = [r for r in shown if r.get('status') in COLLAPSED]
+    if unchecked:
+        lines += ['', f'## 아직 확인하지 못한 항목 ({len(unchecked)}개)', '',
+                  '처리 시간 한도로 이번에는 확인하지 못했습니다. 다시 생성하면 이미 확인한 항목은 건너뛰고 이어서 확인합니다.', '']
+        lines += [f"- {one_line(r.get('requirement', {}).get('title') or r.get('requirement', {}).get('requirement_quote', ''), 80)}"
+                  for r in unchecked]
     if excluded:
         lines += ['', '## 제외된 공고 문구', '',
                   '지원 내용 안내, 동의서 고지 문구, 서명·날짜 칸처럼 회사자료로 답할 내용이 아니라고 판정한 항목입니다.', '']

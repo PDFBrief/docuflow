@@ -281,6 +281,11 @@ def _process_job(identifier,token,session_factory,*,builder=None):
             validation_seconds=float(os.getenv('COMPANY_INFORMATION_VALIDATION_SECONDS','180')),
             request_timeout_seconds=float(os.getenv('COMPANY_INFORMATION_REQUEST_TIMEOUT','45')),
             output=storage_root()/'company-information'/str(owner)/str(prep_id)/str(identifier),validation_manifest=None)
+        # Earlier runs of this preparation (same owner): their verified answers are reused,
+        # so generating again continues the requirements a time limit left unchecked.
+        earlier=db.scalars(select(A.id).where(A.preparation_id==prep_id,A.owner_id==owner,A.id!=identifier)
+                           .order_by(A.version.desc()).limit(3)).all()
+        args.previous_outputs=[path for path in (storage_root()/'company-information'/str(owner)/str(prep_id)/str(i) for i in earlier) if path.exists()]
         # Reuse this job's immutable, owner/version-scoped inputs on continuation.
         inputs_path=args.output/'retrieval-inputs.json'
         inputs=json.loads(inputs_path.read_text(encoding='utf-8')) if inputs_path.exists() else None

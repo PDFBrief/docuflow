@@ -69,6 +69,14 @@ class WorkBudget:
         key = hashlib.sha256(json.dumps([stage, payload, schema], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         path = self.args.output / 'bounded-responses' / (key + '.json')
         phase = ('repair' if 'previous_answer' in payload else 'screening') if stage.startswith('requirement_check') else 'rerank' if stage == 'rerank' else 'coverage'
+        if not path.exists():
+            # A re-run of the same preparation continues where the earlier run stopped:
+            # the key covers the exact request, so only identical work is reused.
+            for previous in getattr(self.args, 'previous_outputs', ()) or ():
+                earlier = previous / 'bounded-responses' / (key + '.json')
+                if earlier.exists():
+                    save(path, json.loads(earlier.read_text(encoding='utf-8')))
+                    break
         if path.exists():
             emit(self.args,stage,'cache_hit',**self.log_fields(phase))
             value = json.loads(path.read_text(encoding='utf-8')); validate_shape(value, schema)

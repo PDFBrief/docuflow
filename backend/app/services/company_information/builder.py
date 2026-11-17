@@ -288,6 +288,7 @@ def request_system(stage):
             '단, 참여 기업의 역할·선택·제공 조건으로 적힌 내용은 회사자료로 확인할 수 있으면 applicant_response다. '
             '동의서·서약서의 고지 문구(수집 목적, 보유 기간, 제공받는 자, 거부 시 불이익 등)는 notice_rule이다. '
             '작성일·서명·동의 체크처럼 회사자료로 답할 수 없는 기재란은 writing_instruction이다. '
+            '온라인 시스템 사용법(회원가입, 로그인, 비밀번호, 화면 조작, 파일·이미지 규격)과 신청·납부 절차, 참가비·일정 안내도 writing_instruction 또는 notice_rule이다. '
             '글자가 깨져 뜻을 알 수 없는 원문은 unreadable, valid=false다.',
         'coverage_check': '회사 원문이 question과 required_parts에 실제로 답하는지 각 part별로 정확히 한 번 평가한다. '
             'supported=질문에 답할 구체적 현황·값·상태 또는 문서에 명시된 계획·전략·필요성이 있음, partial=일부만 확인됨, not_found=이번 묶음에서는 답을 확인할 수 없음. '
@@ -307,6 +308,8 @@ def request_system(stage):
                    '회사정보와 자격만으로 검색 범위를 제한하지 않는다. 각 항목은 한 가지 구체적 작성 요구로 나눈다. '
                    '사업 목적과 지원 내용은 program_description으로 추출해 검색 문맥에 활용한다. 사업 설명 자체를 기업 사실이나 새로운 작성 의무로 바꾸지 않는다. '
                    '기업이 설명할 내용을 지정한 작성 안내는 applicant_requirement다. 삭제·편집·접수 안내만 writing_instruction으로 구분한다. '
+                   '온라인 시스템 사용법(회원가입, 로그인, 비밀번호, 화면 조작, 파일·이미지 형식과 크기 규격)과 신청·납부 절차, 참가비·일정 안내는 '
+                   '회사가 자기 자료로 답할 내용이 아니므로 writing_instruction 또는 program_description이다. '
                    '단독 제목, 페이지, 연락처, 외부 참고자료만으로 검색 항목을 만들지 않는다. 특정 업종이나 양식의 목차를 가정하지 않는다. '
                    'title은 필요한 항목, query는 업로드 자료에서 근거를 찾을 검색문이다. '
                    'notice_ids는 해당 원문 ID, requirement_quote는 그 출처 quote_options의 ID 하나다. 원문을 직접 복사하거나 문장을 새로 만들지 않는다. '
