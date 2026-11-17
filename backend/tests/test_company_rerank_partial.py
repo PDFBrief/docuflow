@@ -44,11 +44,6 @@ class RerankTests(unittest.TestCase):
         self.assertEqual(status['status'],'failed');self.assertEqual(rows,self.rows);self.assertEqual(len(calls),2)
         rerank(self.rows,self.req,self.args,self.budget,generate,state=state)
         self.assertEqual(len(calls),2)
-    def test_rerank_time_survives_screening_time_exhaustion(self):
-        clock=[0.];budget=WorkBudget(self.args,lambda:clock[0]);clock[0]=45.
-        self.assertEqual(budget.remaining('screening')[1],0.)
-        self.assertGreaterEqual(budget.remaining('rerank')[1],60.)
-        self.assertEqual(budget.remaining('repair')[1],15.)
 
 
 class PartialOutputTests(unittest.TestCase):
@@ -67,21 +62,18 @@ class PartialOutputTests(unittest.TestCase):
         self.assertTrue(all(link['verification_status']=='pending' for unit in result['units'] for link in unit['requirement_links']))
         self.assertIn('오류로 인해 완성되지 않은 문서',result['warning'])
         self.assertIn('오류로 인해 완성되지 않은 문서',(self.args.output/'company_information.md').read_text(encoding='utf-8'))
-    def test_rerank_timeout_preserves_verified_and_unverified_content_and_failed_status(self):
-        attempts=[]
+    def test_pipeline_verifies_without_a_rerank_stage(self):
         def generate(stage,payload,schema):
             if stage=='outline':return {'sections':[dict(category='applicant_requirement',title='Activity',query='Activity',notice_ids=['n1'],requirement_quote=payload['quote_options'][0]['id'])]}
             if stage=='requirement_check':return dict(answer_kind='applicant_response',valid=True,question='What is the activity?',required_parts=['P1'],reason='Demand')
-            if stage=='rerank':attempts.append(stage);raise httpx.ReadTimeout('fixture')
+            if stage=='rerank':self.fail('The rerank stage was removed')
             if stage=='coverage_check':return {'answers':[dict(part=payload['required_parts'][0],status='supported',source_id=payload['company_sources'][0]['id'],quote=payload['quote_options'][0]['id'],reason='Exact source')]}
             if stage=='evidence_check':return dict(answers_question=True,all_parts_supported=True,context_preserved=True,reason='Verified')
             self.fail(stage)
         result=self.run_pipeline(generate)
-        self.assertEqual(attempts,['rerank','rerank']);self.assertEqual(result['status'],'failed')
-        self.assertTrue(result['incomplete']);self.assertFalse(result['ready_for_draft'])
-        statuses={link['verification_status'] for unit in result['units'] for link in unit['requirement_links']}
-        self.assertEqual(statuses,{'verified','pending'})
-        self.assertEqual(result['generation_failure']['stage'],'rerank')
+        self.assertNotIn('generation_failure',result)
+        self.assertTrue(result['selection_validation']['rerank_complete'])
+        self.assertEqual(result['selection_validation']['requirements'][0]['status'],'supported')
 
     def test_budget_stop_with_zero_verified_units_preserves_pending_candidates(self):
         from unittest.mock import patch

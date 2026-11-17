@@ -14,27 +14,33 @@ class BudgetTests(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
         self.time=[0.]
         self.args=NS(output=Path(self.temp.name),work_max_calls=30,work_seconds=300.,request_timeout_seconds=45,generation_attempts=2)
-    def test_calls_persist_and_cached_calls_are_free(self):
+    def test_calls_are_limited_by_time_only_and_cached_calls_are_free(self):
         budget=WorkBudget(self.args,lambda:self.time[0])
         schema={'type':'object','properties':{'ok':{'type':'boolean'}},'required':['ok']}
         calls=[]
         def generate(*args):calls.append(args);return {'ok':True}
-        for i in range(8):budget.request(generate,'requirement_check',{'item':i},schema)
-        with self.assertRaises(BudgetLimit):budget.request(generate,'requirement_check',{'item':9},schema)
-        budget=WorkBudget(self.args,lambda:self.time[0])
-        self.assertEqual(budget.remaining('screening')[0],0)
-        budget.request(generate,'requirement_check',{'item':0},schema)
-        self.assertEqual(len(calls),8)
-        for i in range(22):budget.request(generate,'coverage_check',{'item':i},schema)
-        with self.assertRaises(BudgetLimit):budget.request(generate,'coverage_check',{'item':23},schema)
-        self.assertEqual(sum(budget.data['calls'].values()),30)
-    def test_time_reserves_verification_and_survives_restart(self):
+        for i in range(60):budget.request(generate,'coverage_check',{'item':i},schema)
+        self.assertEqual(len(calls),60)                       # no per-phase call quota
+        budget.data['call_seconds']=[10.]                     # measured calls take ~10s
+        self.time[0]=600-15-1.                                # 1s left before the storage reserve
+        with self.assertRaises(BudgetLimit):budget.request(generate,'coverage_check',{'item':99},schema)
+        budget.request(generate,'coverage_check',{'item':0},schema)   # cached: free after the deadline
+        self.assertEqual(len(calls),60)
+    def test_verification_time_is_what_extraction_left_with_a_floor(self):
+        self.assertEqual(WorkBudget(self.args,lambda:0.,spent_before=200.).data['limits']['seconds'],400.)
+        other=NS(**{**vars(self.args),'output':Path(self.temp.name)/'other'});other.output.mkdir()
+        self.assertEqual(WorkBudget(other,lambda:0.,spent_before=590.).data['limits']['seconds'],120.)
+    def test_call_is_not_started_when_it_would_not_finish(self):
+        budget=WorkBudget(self.args,lambda:self.time[0]);budget.data['call_seconds']=[30.]
+        schema={'type':'object','properties':{'ok':{'type':'boolean'}},'required':['ok']}
+        self.time[0]=600-15-20.                               # 20s left, calls take 30s
+        with self.assertRaises(BudgetLimit):budget.request(lambda *a:self.fail('Must not dispatch'),'coverage_check',{},schema)
+    def test_time_survives_restart(self):
         budget=WorkBudget(self.args,lambda:self.time[0]);self.time[0]=120.
-        self.assertEqual(budget.remaining('screening')[1],0)
-        self.assertEqual(budget.remaining('coverage')[1],180.)
+        self.assertEqual(budget.remaining('coverage')[1],600-15-120.)
         budget.save();self.time[0]=1000.
         restored=WorkBudget(self.args,lambda:self.time[0])
-        self.assertEqual(restored.remaining('coverage')[1],180.)
+        self.assertEqual(restored.remaining('coverage')[1],600-15-120.)
     def test_embedding_timeout_is_scoped_and_restored(self):
         from unittest.mock import patch
         from app.services.summary_embedding import embedding_timeout, _request_timeout
@@ -186,7 +192,33 @@ class BoundedPipelineTests(unittest.TestCase):
         self.assertNotIn('p24',inspected)
 
     def test_screening_budget_metadata_survives_assembly_and_good_evidence_still_publishes(self):
-        result,_=self.run_case('full',screening_budget=True)
+        from unittest.mock import patch
+        from app.services.company_information.screening import screen_requirements as original
+        reports,corpus=fixture()
+        notices=[dict(id='n1',version_id='nv',text='Describe the proposed company activity.\nExplain the export plan.')]
+        verdict=dict(answer_kind='applicant_response',valid=True,question='What activity does the company propose?',required_parts=['P1'],reason='Explicit demand')
+        def generate(stage,payload,schema):
+            if stage=='outline':
+                q=payload['quote_options']
+                return {'sections':[dict(category='applicant_requirement',title='Activity',query='Activity',notice_ids=['n1'],requirement_quote=q[0]['id']),
+                                    dict(category='applicant_requirement',title='Not inspected',query='Plan',notice_ids=['n1'],requirement_quote=q[1]['id'])]}
+            if stage=='requirement_check':return verdict
+            if stage=='requirement_check_batch':return {'judgments':[dict(id=i['id'],verdict=verdict) for i in payload['items']]}
+            if stage=='coverage_check':
+                return {'answers':[dict(part=payload['required_parts'][0],status='supported',source_id=payload['company_sources'][0]['id'],quote=payload['quote_options'][0]['id'],reason='Fixture decision')]}
+            if stage=='evidence_check':return dict(answers_question=True,all_parts_supported=True,context_preserved=True,reason='Exact quote')
+            self.fail(stage)
+        def with_budget_stop(requirements,*values,**kwargs):
+            response=original(requirements,*values,**kwargs)
+            for item in response['requirements']:
+                if item['requirement']['title']=='Not inspected':
+                    item.update(status='budget_exhausted',reason='screening budget exhausted',blocked_stage='screening',
+                                budget_stop={'phase':'screening','kind':'stage_calls','reason':'screening budget exhausted'})
+            return response
+        with tempfile.TemporaryDirectory() as folder:
+            args=NS(output=Path(folder),bounded_validation=True,top_k=3,generation_context=20000,chain_max_sections=8,validation_max_calls=12,validation_seconds=180,generation_attempts=2)
+            with patch('app.services.company_information.screening.screen_requirements',side_effect=with_budget_stop):
+                result=run_chain(reports,corpus,args,generate=generate,embed=lambda q:dict(model='fixture',dimensions=2,embedding=[0.,1.]),notice_corpus=notices)
         self.assertTrue(result['units'])
         assessment=result['selection_validation']
         self.assertFalse(assessment['continuation_pending'])

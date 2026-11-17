@@ -119,11 +119,22 @@ def is_greeting_only(content: str) -> bool:
 DRAFT_REQUEST = re.compile(r"초안|작성|수정|고쳐|편집|생성|만들어|다시\s*써|써\s*줘|양식|신청서")
 
 
+# Only an explicit question about gaps lists missing requirements; asking for a
+# specific value ("담당자 연락처나 이메일") must search the company data instead.
+MISSING_REQUEST = re.compile(
+    r"누락|부족|빠진|빠져|모자|보완|더\s*필요|추가로?\s*필요|필요한\s*(자료|정보|서류)|없는\s*(자료|정보|항목)"
+)
+
+
 def route_information_request(plan: "RequestIntent", content: str) -> "RequestIntent":
     """Never let a small model answer a non-draft information request from its own knowledge."""
     if plan.intent == "other" and plan.query and not DRAFT_REQUEST.search(content):
         # The model may add general-knowledge terms to its query; search the user's own words.
         return plan.model_copy(update={"intent": "company_search", "query": content.strip()[:300]})
+    if plan.intent == "missing_information" and not MISSING_REQUEST.search(content):
+        # The model's query keeps context from earlier turns for short follow-ups.
+        query = plan.query if plan.query and len(plan.query) >= 2 else content.strip()[:300]
+        return plan.model_copy(update={"intent": "company_search", "query": query})
     return plan
 
 
@@ -146,7 +157,8 @@ INTENT_PROMPT = (
     "company_search: 초안 작업이 아닌, 정보·내용·사실을 묻는 모든 요청. "
     "회사·자료라는 말이 없어도 특정 대상(제품, 품목, 기술, 실적, 인증, 계획 등)의 정보를 묻는다면 company_search입니다. "
     "query에는 사용자가 말한 대상을 중심으로 맥락을 반영한 짧은 검색어를 넣고, 조리법·영양 같은 일반 지식 표현을 덧붙이지 마세요. "
-    "missing_information: 누락·부족·추가로 필요한 자료를 확인하는 요청. "
+    "missing_information: 무엇이 누락·부족한지, 추가로 어떤 자료가 필요한지 목록을 묻는 요청만 해당합니다. "
+    "연락처·이메일·금액·품목처럼 특정 정보의 값을 묻는 요청은 정보가 없을 것 같아도 company_search입니다. "
     "company_status: 회사정보 A의 준비·검증 상태를 확인하는 요청. "
     "conversation: 인사·감사·당혹 표현·새 검색 대상 없는 답변 정정. "
     "other: 초안 생성·조회·수정 작업만 해당합니다. 정보를 묻는 요청은 other가 아닙니다. "

@@ -3,12 +3,12 @@ import hashlib
 import json
 import time
 from pathlib import Path
-from collections import deque
 from .budget import WorkBudget, BudgetLimit
 from .validation import coverage_schema, evidence_schema, generation_model_key
 import httpx
 
 # Model-server/transport failures invalidate a run; malformed model answers do not.
+SCREEN_CHUNK = 4  # requirements screened together, then verified before the next chunk
 INFRASTRUCTURE_ERRORS = (httpx.TransportError, httpx.HTTPStatusError, TimeoutError, ConnectionError)
 INFRASTRUCTURE_ERROR_NAMES = {'ReadTimeout', 'WriteTimeout', 'ConnectTimeout', 'PoolTimeout', 'TimeoutException',
                               'ConnectError', 'ReadError', 'WriteError', 'RemoteProtocolError', 'NetworkError',
@@ -122,7 +122,13 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
             emit(args,'outline','extraction_summary',requirements=len(owned['requirements']),**owned['extraction_metrics'])
         else:
             emit(args,'outline','cache_hit',requirements=len(owned['requirements']),budget_exempt=True)
-    budget = WorkBudget(args)
+    from . import cross_reranker
+    owner_paragraphs = {owner: len({str(r['paragraph_id']) for r in corpus if str(r['owner_id']) == owner}) for owner in owners}
+    paragraph_rows = {}
+    for row in corpus:
+        paragraph_rows.setdefault((str(row['owner_id']), str(row['paragraph_id'])), {k: v for k, v in row.items() if k != 'vector'})
+    spent = sum(state['owners'][o].get('extraction_metrics', {}).get('elapsed_seconds', 0.) for o in owners)
+    budget = WorkBudget(args, spent_before=spent)
     emit(args,'validation','budget_started',**budget.log_fields('coverage'))
     checked = lambda stage, payload, schema: budget.request(generate, stage, payload, schema)
     records, sections, queries = [], [], []
@@ -134,177 +140,208 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
             emit(args,'embedding','cache_hit',**budget.log_fields('coverage'))
             return json.loads(path.read_text(encoding='utf-8'))
         remaining=budget.remaining('coverage')[1]
-        if remaining<=0: raise BudgetLimit('검색 처리 시간 한도에 도달했습니다.')
+        # An embedding takes a second or two; never start one that would be cut off.
+        if remaining<5: raise BudgetLimit('검색 처리 시간 한도에 도달했습니다.')
         budget.save()
         try:
-            with operation(args,'embedding',snapshot=lambda:budget.log_fields('coverage'),timeout=min(45.,remaining)):
-                with embedding_timeout(min(45.,remaining)):
+            with operation(args,'embedding',snapshot=lambda:budget.log_fields('coverage'),timeout=45.):
+                with embedding_timeout(45.):
                     value=embed(text)
             save(path,value)
             return value
         finally:
             budget.save()
+    def advance(section):
+        """One verification step of one requirement; 'blocked' when time ran out."""
+        task = section['_task']
+        question, parts = task['question'], task['required_parts']
+        try:
+            if task['pending']:
+                decision, source = task['pending'][0]
+                review = checked('evidence_check', {'question': question, 'required_part': decision['part'],
+                    'proposed_answer': decision, 'company_source': source}, evidence_schema())
+                task['pending'].pop(0)
+                if review['answers_question'] and review['context_preserved']:
+                    decision['independent_check'] = review
+                    if not review['all_parts_supported']: decision['status'] = 'partial'
+                    old = task['best'].get(decision['part'])
+                    if old is None or decision['status'] == 'supported': task['best'][decision['part']] = decision
+            else:
+                rows = [{'id': str(r['paragraph_id']), 'document': r['name'], 'text': r['content']} for r in task['candidates']]
+                payload = lambda batch: {'question': question, 'required_parts': parts, 'company_sources': batch, 'quote_options': outline_options(batch)}
+                schema = lambda batch: coverage_schema([r['id'] for r in batch], parts, [q['id'] for q in outline_options(batch)])
+                def review_fits(batch):
+                    return all(request_size('evidence_check', {'question': question, 'required_part': part,
+                        'proposed_answer': {'part': part, 'status': 'supported', 'source_id': row['id'], 'quote': row['text'], 'reason': 'x'*1200},
+                        'company_source': row}, evidence_schema()) <= args.generation_context for row in batch for part in parts)
+                batches = fitted_batches('coverage_check', rows, payload, schema, args, extra_fits=review_fits)
+                if task['cursor'] >= len(batches):
+                    if not task['extra_searched']:
+                        task['extra_searched'] = True
+                        extra_query = section['requirement']['title'] + ' ' + section['requirement']['requirement_quote']
+                        vector = bounded_embed(extra_query)
+                        already = {str(r['paragraph_id']) for r in task['candidates']}
+                        texts = {' '.join(r['content'].split()) for r in task['candidates']}
+                        # Unseen candidates: a second search with another query, then the first
+                        # pool's remainder (the order matters only when no reranker is available).
+                        pool = []
+                        owner_id = section['owner_id']
+                        reserve = [paragraph_rows[(owner_id, pid)] for pid in task.get('reserve_ids', []) if (owner_id, pid) in paragraph_rows]
+                        for hit in search(corpus, owner_id, vector, cross_reranker.pool_size(owner_paragraphs[owner_id], cross_reranker.device())) + reserve:
+                            key = ' '.join(hit['content'].split())
+                            if str(hit['paragraph_id']) not in already and key not in texts:
+                                pool.append(hit); texts.add(key)
+                        extra, _, reranked = cross_reranker.rerank(question, pool, 3, budget.remaining('coverage')[1])
+                        emit(args,'retrieval','additional_search',pool=len(pool),new_candidates=len(extra),rerank=reranked['status'],
+                             searches_used=1,searches_limit=1,**budget.log_fields('coverage'))
+                        # Separate round avoids re-batching or rechecking initial fragments.
+                        task['previous_candidates'] = task['candidates']
+                        task['candidates'] = extra; task['cursor'] = 0
+                        save(state_path, state)
+                        return None
+                    task['done'] = True
+                    save(state_path, state)
+                    return None
+                batch = batches[task['cursor']]
+                answer = checked('coverage_check', payload(batch), schema(batch))
+                options = {q['id']: q for q in outline_options(batch)}
+                seen_parts = set()
+                for decision in answer['answers']:
+                    # A malformed model decision is corrected or discarded for this
+                    # requirement only; it must never fail the whole A.
+                    # Missing parts stay unanswered (same as not_found); duplicates keep the first.
+                    if decision['part'] not in parts or decision['part'] in seen_parts:
+                        task.setdefault('discarded', []).append({'part': decision['part'], 'reason': 'unknown_or_duplicate_part'})
+                        continue
+                    seen_parts.add(decision['part'])
+                    if decision['status'] == 'not_found': continue
+                    quote = options.get(decision['quote'])
+                    if not quote:
+                        task.setdefault('discarded', []).append({'part': decision['part'], 'reason': 'unknown_quote'})
+                        continue
+                    if quote['source_id'] != decision['source_id']:
+                        # The quote ID is an exact span of one real source: cite that source.
+                        # evidence_check below still verifies it independently against it.
+                        task.setdefault('discarded', []).append({'part': decision['part'], 'reason': 'source_id_corrected',
+                                                                 'model_source_id': decision['source_id']})
+                        decision = {**decision, 'source_id': quote['source_id']}
+                    source = next(r for r in batch if r['id'] == decision['source_id'])
+                    decision = {**decision, 'quote': quote['text']}
+                    task['pending'].append([decision, source])
+                task['cursor'] += 1
+            if all(task['best'].get(part, {}).get('status') == 'supported' for part in parts):
+                task['done'] = True; task['pending'] = []
+        except BudgetLimit:
+            save(state_path, state)
+            return 'blocked'
+        except Exception as error:
+            task['error'] = str(error); task['done'] = True
+            # A bad model answer is recorded as this requirement's validation_error.
+            # Only model-server/transport failures make the whole run unreliable.
+            if isinstance(error, INFRASTRUCTURE_ERRORS):
+                generation_errors.append({'stage':'validation','error_type':type(error).__name__})
+        save(state_path, state)
+        return None
+
+    def verify(section):
+        task = section['_task']
+        while not task['done']:
+            if advance(section) == 'blocked':
+                return
+
     try:
         for owner in owners:
             owned = state['owners'][owner]
             reviews.extend(owned.get('extraction_reviews', []))
-            if 'screened' not in owned:
-                old_calls, old_seconds = getattr(args, 'validation_max_calls', 6), getattr(args, 'validation_seconds', 90.)
-                args.validation_max_calls = max(1, len(owned['requirements']) * 3)
-                args.validation_seconds = max(1., budget.remaining('screening')[1])
-                try:
-                    screened = screen_requirements(owned['requirements'], [r for r in notice_corpus if str(r['id']) in owned['notice_ids']], owner, args, checked, progress)
-                finally:
-                    args.validation_max_calls, args.validation_seconds = old_calls, old_seconds
-                for item in screened['requirements']:
-                    if item['status'] not in ('screened', 'not_applicable', 'budget_exhausted'):
-                        item.update(status='screening_unresolved', reason=item.get('reason', '사전 판정 한도로 확인하지 못했습니다.'))
-                owned['screened'] = screened['requirements']
-                save(state_path, state)
-            for index, item in enumerate(owned['screened']):
-                requirement = item['requirement']
-                if item['status'] != 'screened':
-                    records.append({**{k:item[k] for k in ('budget_stop','blocked_stage','initial_error') if k in item},
-                                    'requirement': requirement, 'status': item['status'], 'parts': [],
-                                    'reason': item.get('reason', ''), 'scan_complete': False})
-                    continue
-                task = owned.setdefault('tasks', {}).setdefault(str(index), {'cursor': 0, 'best': {}, 'pending': [], 'extra_searched': False, 'done': False})
-                section = {'owner_id': owner, 'title': requirement['title'], 'requirement': requirement, 'source_hits': [], 'evidence': [], 'accepted': []}
-                if 'candidates' not in task:
-                    query = item['question']
-                    try:
-                        vector = bounded_embed(query)
-                    except Exception as error:
-                        if not isinstance(error,BudgetLimit):generation_errors.append({'stage':'embedding','error_type':type(error).__name__})
-                        records.append({'requirement': requirement, 'status': 'budget_exhausted' if isinstance(error,BudgetLimit) else 'validation_error',
-                                        'parts': [], 'reason': str(error), 'scan_complete': False})
-                        continue
-                    queries.append({'owner_id': owner, 'query': query, **vector})
-                    expected=state.setdefault('expected', {'model':vector['model'],'dimensions':vector['dimensions']})
-                    if expected != {'model':vector['model'],'dimensions':vector['dimensions']}:
-                        raise ValueError('Query embedding model/dimensions changed during A generation')
-                    hits = [{**hit, 'rrf_score':1/(60+rank)} for rank,hit in enumerate(search(corpus, owner, vector, 6),1)]
-                    # De-duplicate overlap-equivalent original paragraphs, preserving rank.
-                    seen = set(); candidates = []
-                    for hit in hits:
-                        key = ' '.join(hit['content'].split())
-                        if key not in seen:
-                            candidates.append(hit); seen.add(key)
-                    task.update(candidates=candidates[:6], question=query, required_parts=item['required_parts'],
-                                initial_source_ids=[str(r['paragraph_id']) for r in candidates[:6]])
+            requirements_list = owned['requirements']
+            if isinstance(owned.get('screened'), list):  # state written before chunked screening
+                owned['screened_by_index'] = {str(i): item for i, item in enumerate(owned.pop('screened'))}
+            screened_map = owned.setdefault('screened_by_index', {})
+            owner_notices = [r for r in notice_corpus if str(r['id']) in owned['notice_ids']]
+            total = len(requirements_list)
+            def finished():
+                return sum(1 for key, item in screened_map.items() if item['status'] != 'screened'
+                           or owned.get('tasks', {}).get(key, {}).get('done'))
+            # Depth-first: screen a small chunk in priority order, then verify each of its
+            # requirements to a final verdict before the next chunk. When time runs out,
+            # the earliest (most important) requirements are finished instead of every
+            # requirement being half-checked.
+            for start in range(0, total, SCREEN_CHUNK):
+                indexes = list(range(start, min(start + SCREEN_CHUNK, total)))
+                todo = [i for i in indexes if str(i) not in screened_map]
+                if todo:
+                    if budget.remaining('screening')[1] < budget.expected_call_seconds():
+                        for i in todo:
+                            screened_map[str(i)] = {'requirement': requirements_list[i], 'status': 'budget_exhausted',
+                                                    'reason': '작업 시간 한도에 도달해 확인하지 못했습니다.', 'done': True}
+                    else:
+                        old_calls, old_seconds = getattr(args, 'validation_max_calls', 6), getattr(args, 'validation_seconds', 90.)
+                        args.validation_max_calls = max(1, len(todo) * 3)
+                        args.validation_seconds = max(1., budget.remaining('screening')[1])
+                        try:
+                            screened = screen_requirements([requirements_list[i] for i in todo], owner_notices, owner, args, checked, None)
+                        finally:
+                            args.validation_max_calls, args.validation_seconds = old_calls, old_seconds
+                        for i, item in zip(todo, screened['requirements']):
+                            if item['status'] not in ('screened', 'not_applicable', 'budget_exhausted', 'invalid_requirement'):
+                                item.update(status='screening_unresolved', reason=item.get('reason', '사전 판정 한도로 확인하지 못했습니다.'))
+                            screened_map[str(i)] = item
                     save(state_path, state)
-                    emit(args,'retrieval','candidates_selected',requirement_index=index+1,requirements_total=len(owned['screened']),
-                         candidates=len(task['candidates']),**budget.log_fields('coverage'))
-                from .reranking import rerank
-                task['candidates'],ranked=rerank(task['candidates'],requirement,args,budget,generate,
-                    state=task.setdefault('rerank',{}),persist=lambda:save(state_path,state))
-                save(state_path,state)
-                if ranked['status']=='failed' and any(e.get('type') in INFRASTRUCTURE_ERROR_NAMES for e in ranked.get('errors',[])):
-                    failure={'stage':'rerank','error_type':(ranked.get('errors') or [{'type':'InterruptedRerank'}])[-1]['type'],
-                             'requirement_index':index,'owner_id':owner}
-                    if failure not in generation_errors:generation_errors.append(failure)
-                section['_task'] = task
-                sections.append(section)
-        save(args.output/'query_embeddings.json', queries)
-        queue = deque(sections)
-        if progress: progress('validation', sum(s['_task']['done'] for s in sections), len(sections))
-        while queue:
-            section = queue.popleft(); task = section['_task']
-            if task['done']:
-                continue
-            question, parts = task['question'], task['required_parts']
-            blocked = False
-            try:
-                if task['pending']:
-                    decision, source = task['pending'][0]
-                    review = checked('evidence_check', {'question': question, 'required_part': decision['part'],
-                        'proposed_answer': decision, 'company_source': source}, evidence_schema())
-                    task['pending'].pop(0)
-                    if review['answers_question'] and review['context_preserved']:
-                        decision['independent_check'] = review
-                        if not review['all_parts_supported']: decision['status'] = 'partial'
-                        old = task['best'].get(decision['part'])
-                        if old is None or decision['status'] == 'supported': task['best'][decision['part']] = decision
-                else:
-                    rows = [{'id': str(r['paragraph_id']), 'document': r['name'], 'text': r['content']} for r in task['candidates']]
-                    payload = lambda batch: {'question': question, 'required_parts': parts, 'company_sources': batch, 'quote_options': outline_options(batch)}
-                    schema = lambda batch: coverage_schema([r['id'] for r in batch], parts, [q['id'] for q in outline_options(batch)])
-                    def review_fits(batch):
-                        return all(request_size('evidence_check', {'question': question, 'required_part': part,
-                            'proposed_answer': {'part': part, 'status': 'supported', 'source_id': row['id'], 'quote': row['text'], 'reason': 'x'*1200},
-                            'company_source': row}, evidence_schema()) <= args.generation_context for row in batch for part in parts)
-                    batches = fitted_batches('coverage_check', rows, payload, schema, args, extra_fits=review_fits)
-                    if task['cursor'] >= len(batches):
-                        if not task['extra_searched']:
-                            task['extra_searched'] = True
-                            extra_query = section['requirement']['title'] + ' ' + section['requirement']['requirement_quote']
-                            vector = bounded_embed(extra_query)
-                            already = {str(r['paragraph_id']) for r in task['candidates']}
-                            texts = {' '.join(r['content'].split()) for r in task['candidates']}
-                            extra = []
-                            for hit in search(corpus, section['owner_id'], vector, 9):
-                                key = ' '.join(hit['content'].split())
-                                if str(hit['paragraph_id']) not in already and key not in texts:
-                                    extra.append(hit); texts.add(key)
-                                if len(extra) == 3: break
-                            emit(args,'retrieval','additional_search',new_candidates=len(extra),searches_used=1,searches_limit=1,**budget.log_fields('coverage'))
-                            # Separate round avoids re-batching or rechecking initial fragments.
-                            task['previous_candidates'] = task['candidates']
-                            task['candidates'] = extra; task['cursor'] = 0
-                            save(state_path, state)
-                            queue.append(section)
-                            continue
-                        task['done'] = True
-                        save(state_path, state)
+                for index in indexes:
+                    item = screened_map[str(index)]
+                    requirement = item['requirement']
+                    if item['status'] != 'screened':
+                        records.append({**{k:item[k] for k in ('budget_stop','blocked_stage','initial_error') if k in item},
+                                        'requirement': requirement, 'status': item['status'], 'parts': [],
+                                        'reason': item.get('reason', ''), 'scan_complete': False})
                         continue
-                    batch = batches[task['cursor']]
-                    answer = checked('coverage_check', payload(batch), schema(batch))
-                    options = {q['id']: q for q in outline_options(batch)}
-                    seen_parts = set()
-                    for decision in answer['answers']:
-                        # A malformed model decision is corrected or discarded for this
-                        # requirement only; it must never fail the whole A.
-                        # Missing parts stay unanswered (same as not_found); duplicates keep the first.
-                        if decision['part'] not in parts or decision['part'] in seen_parts:
-                            task.setdefault('discarded', []).append({'part': decision['part'], 'reason': 'unknown_or_duplicate_part'})
+                    task = owned.setdefault('tasks', {}).setdefault(str(index), {'cursor': 0, 'best': {}, 'pending': [], 'extra_searched': False, 'done': False})
+                    section = {'owner_id': owner, 'title': requirement['title'], 'requirement': requirement, 'source_hits': [], 'evidence': [], 'accepted': []}
+                    if 'candidates' not in task:
+                        query = item['question']
+                        try:
+                            vector = bounded_embed(query)
+                        except Exception as error:
+                            if not isinstance(error,BudgetLimit):generation_errors.append({'stage':'embedding','error_type':type(error).__name__})
+                            records.append({'requirement': requirement, 'status': 'budget_exhausted' if isinstance(error,BudgetLimit) else 'validation_error',
+                                            'parts': [], 'reason': str(error), 'scan_complete': False})
                             continue
-                        seen_parts.add(decision['part'])
-                        if decision['status'] == 'not_found': continue
-                        quote = options.get(decision['quote'])
-                        if not quote:
-                            task.setdefault('discarded', []).append({'part': decision['part'], 'reason': 'unknown_quote'})
-                            continue
-                        if quote['source_id'] != decision['source_id']:
-                            # The quote ID is an exact span of one real source: cite that source.
-                            # evidence_check below still verifies it independently against it.
-                            task.setdefault('discarded', []).append({'part': decision['part'], 'reason': 'source_id_corrected',
-                                                                     'model_source_id': decision['source_id']})
-                            decision = {**decision, 'source_id': quote['source_id']}
-                        source = next(r for r in batch if r['id'] == decision['source_id'])
-                        decision = {**decision, 'quote': quote['text']}
-                        task['pending'].append([decision, source])
-                    task['cursor'] += 1
-                    # One independent check per turn prevents one requirement consuming all reviews.
-                    if task['pending']: queue.appendleft(section)
-                if all(task['best'].get(part, {}).get('status') == 'supported' for part in parts):
-                    task['done'] = True; task['pending'] = []
-            except BudgetLimit:
-                blocked = True
-            except Exception as error:
-                task['error'] = str(error); task['done'] = True
-                # A bad model answer is recorded as this requirement's validation_error.
-                # Only model-server/transport failures make the whole run unreliable.
-                if isinstance(error, INFRASTRUCTURE_ERRORS):
-                    generation_errors.append({'stage':'validation','error_type':type(error).__name__})
-            save(state_path, state)
-            if progress: progress('validation', sum(s['_task']['done'] for s in sections), len(sections))
-            if not task['done'] and not blocked and (not queue or queue[0] is not section): queue.append(section)
+                        queries.append({'owner_id': owner, 'query': query, **vector})
+                        expected=state.setdefault('expected', {'model':vector['model'],'dimensions':vector['dimensions']})
+                        if expected != {'model':vector['model'],'dimensions':vector['dimensions']}:
+                            raise ValueError('Query embedding model/dimensions changed during A generation')
+                        # Wide embedding pool -> dedicated reranker -> the LLM verifies the best 6.
+                        pool = cross_reranker.pool_size(owner_paragraphs[owner], cross_reranker.device())
+                        hits = [{**hit, 'rrf_score':1/(60+rank)} for rank,hit in enumerate(search(corpus, owner, vector, pool),1)]
+                        # De-duplicate overlap-equivalent original paragraphs, preserving rank.
+                        seen = set(); candidates = []
+                        for hit in hits:
+                            key = ' '.join(hit['content'].split())
+                            if key not in seen:
+                                candidates.append(hit); seen.add(key)
+                        selected, reserve, reranked = cross_reranker.rerank(query, candidates, cross_reranker.SELECTED,
+                                                                            budget.remaining('coverage')[1])
+                        # Only IDs of the remainder are persisted; the state is saved after every step.
+                        task.update(candidates=selected, reserve_ids=[str(r['paragraph_id']) for r in reserve], rerank=reranked, question=query,
+                                    required_parts=item['required_parts'],
+                                    initial_source_ids=[str(r['paragraph_id']) for r in selected])
+                        save(state_path, state)
+                        emit(args,'retrieval','candidates_selected',requirement_index=index+1,requirements_total=total,
+                             pool=len(candidates),candidates=len(task['candidates']),rerank=reranked['status'],
+                             **budget.log_fields('coverage'))
+                    section['_task'] = task
+                    sections.append(section)
+                    verify(section)
+                    if progress: progress('validation', finished(), total)
+        save(args.output/'query_embeddings.json', queries)
         for section in sections:
             task = section.pop('_task')
-            section['_rerank_status']=task.get('rerank',{}).get('status','skipped')
+            section['_rerank_status']='not_applicable'
             parts = list(task['best'].values())
             supported = all(task['best'].get(p, {}).get('status') == 'supported' for p in task['required_parts'])
-            status = 'supported' if supported else 'validation_error' if task.get('error') else 'partial' if parts else 'missing_evidence' if task['done'] else 'budget_exhausted'
+            # Found parts of an unfinished requirement are kept, but it is not final.
+            status = ('supported' if supported else 'validation_error' if task.get('error')
+                      else ('partial' if parts else 'missing_evidence') if task['done'] else 'budget_exhausted')
             record = {'requirement': section['requirement'], 'status': status, 'parts': parts, 'scan_complete': False,
                       'search_complete': task['done'], 'additional_searches': int(task['extra_searched']),
                       'reason': task.get('error') or ('' if supported else '허용된 검색·검증 범위 안에서 충분한 근거를 확인하지 못했습니다.'),

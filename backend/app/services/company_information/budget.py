@@ -1,6 +1,17 @@
-"""Durable post-extraction inference budget; cached responses cost no new call."""
+"""Durable time budget for post-extraction inference; cached responses cost nothing.
+
+The whole company-information job targets MAX_WAIT_SECONDS of active work. The
+verification budget is what remains after requirement extraction, never less than
+MIN_VERIFY_SECONDS. There are no per-phase call quotas: requirements are verified
+one by one in priority order until the time runs out.
+"""
 import json
 import time
+
+MAX_WAIT_SECONDS = 600.      # target active time for one job, extraction included
+MIN_VERIFY_SECONDS = 120.    # verification time even when extraction was slow
+STORAGE_RESERVE_SECONDS = 15.
+DEFAULT_CALL_SECONDS = 20.   # expected model call time before any call is measured
 
 
 class BudgetLimit(ValueError):
@@ -9,29 +20,22 @@ class BudgetLimit(ValueError):
         self.phase, self.kind = phase, kind
 
 
-
 class WorkBudget:
-    def __init__(self, args, clock=time.monotonic):
+    def __init__(self, args, clock=time.monotonic, *, spent_before=0.):
         self.args, self.clock = args, clock
         self.path = args.output / 'work-budget.json'
+        total = float(getattr(args, 'max_wait_seconds', None) or MAX_WAIT_SECONDS)
         self.data = json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {
-            'calls': {}, 'active_seconds': 0., 'limits': {
-                    'calls': 50,       # 전체 LLM 호출 횟수
-                    'seconds': 600.,   # 전체 처리 시간: 30분
-                    'screening': 24,    # 요구사항 사전 판정
-                    'rerank': 5,       # 검색 후보 재정렬
-                    'coverage': 16,     # 근거 충족 검증
-                    'repair': 3,        # 잘못된 결과 재검증
-                }}
-        if self.data['limits']['calls'] < 30:
-            raise ValueError('work_max_calls must be at least 30 to preserve reserved phase budgets')
+            'calls': {}, 'active_seconds': 0., 'call_seconds': [],
+            'limits': {'seconds': max(MIN_VERIFY_SECONDS, total - spent_before),
+                       'job_target_seconds': total, 'extraction_seconds': spent_before}}
         if self.data['limits']['seconds'] <= 0:
-            raise ValueError('work_seconds must be positive')
+            raise ValueError('work seconds must be positive')
+        self.data.setdefault('call_seconds', [])
         # Charge an interrupted request's reserved timeout, not server downtime.
         reserved = self.data.pop('inflight_timeout', 0.)
         self.base = self.data['active_seconds'] + reserved
         self.started = clock()
-        self.phase = 'screening'
         self.save()
 
     def elapsed(self):
@@ -42,29 +46,21 @@ class WorkBudget:
         self.data['active_seconds'] = self.elapsed()
         save(self.path, self.data)
 
+    def expected_call_seconds(self):
+        recent = self.data['call_seconds'][-10:]
+        return sum(recent)/len(recent) if recent else DEFAULT_CALL_SECONDS
+
     def remaining(self, phase):
-        limits, calls = self.data['limits'], self.data['calls']
-        total = sum(calls.values())
-        capacity = limits['calls'] - total
-        if phase == 'screening':
-            capacity = min(capacity, limits['screening'] - calls.get(phase, 0))
-        elif phase == 'rerank':
-            capacity = min(capacity, limits['rerank'] + max(0, limits['screening'] - calls.get('screening', 0)) - calls.get(phase, 0))
-        elif phase == 'repair':
-            capacity = min(capacity, limits['repair'] - calls.get(phase, 0))
-        seconds = limits['seconds'] - self.elapsed()
-        # Reserve time for later phases: defaults 45s screening / 15s repair /
-        # 60s reranking / 180s evidence. Unused earlier time flows forward.
-        protected = {'screening': .6, 'repair': .55, 'rerank': .3}.get(phase, 0.)
-        seconds = max(0., seconds - limits['seconds'] * protected)
-        return max(0, capacity), max(0., seconds)
+        """(calls, seconds) still available. Calls are unlimited; time is the limit."""
+        seconds = self.data['limits']['seconds'] - STORAGE_RESERVE_SECONDS - self.elapsed()
+        return (10**6 if seconds > 0 else 0), max(0., seconds)
 
     def log_fields(self, phase):
-        calls,seconds=self.remaining(phase)
-        return {'budget_phase':phase,'calls_used':sum(self.data['calls'].values()),'calls_limit':self.data['limits']['calls'],
-                'stage_calls_remaining':calls,'active_elapsed_seconds':round(self.elapsed(),1),
-                'budget_seconds_remaining':round(max(0.,self.data['limits']['seconds']-self.elapsed()),1),
-                'stage_seconds_remaining':round(seconds,1)}
+        _, seconds = self.remaining(phase)
+        return {'budget_phase': phase, 'calls_used': sum(self.data['calls'].values()), 'calls_limit': None,
+                'active_elapsed_seconds': round(self.elapsed(), 1),
+                'budget_seconds_remaining': round(seconds, 1),
+                'expected_call_seconds': round(self.expected_call_seconds(), 1)}
 
     def request(self, generate, stage, payload, schema):
         from .builder import save, validate_shape
@@ -77,23 +73,22 @@ class WorkBudget:
             emit(self.args,stage,'cache_hit',**self.log_fields(phase))
             value = json.loads(path.read_text(encoding='utf-8')); validate_shape(value, schema)
             return value
-        count, seconds = self.remaining(phase)
-        if count <= 0 or seconds <= 0:
+        _, seconds = self.remaining(phase)
+        # Do not start a call that would most likely not finish before the deadline.
+        if seconds < self.expected_call_seconds():
             self.data['last_limit'] = phase; self.save()
             emit(self.args,stage,'limit_reached',**self.log_fields(phase))
-            kind = ('total_calls' if sum(self.data['calls'].values()) >= self.data['limits']['calls']
-                    else 'total_time' if self.elapsed() >= self.data['limits']['seconds']
-                    else 'stage_calls' if count <= 0 else 'stage_time')
-            raise BudgetLimit('작업의 호출 또는 시간 한도에 도달했습니다: ' + phase, phase=phase, kind=kind)
+            raise BudgetLimit('작업 시간 한도에 도달했습니다: ' + phase, phase=phase, kind='total_time')
         old_timeout = getattr(self.args, 'request_timeout_seconds', None)
         old_attempts = getattr(self.args, 'generation_attempts', 1)
-        # Per-request limit comes from COMPANY_INFORMATION_REQUEST_TIMEOUT (default 45s),
-        # never longer than the remaining phase time.
-        self.args.request_timeout_seconds = min(old_timeout or 45., seconds)
-        self.args.generation_attempts = 1  # Retries must consume the explicit repair allocation.
+        # A started call keeps its full timeout: cutting it at the deadline would turn a
+        # slow answer into a transport failure. The job may overrun by at most one call.
+        self.args.request_timeout_seconds = old_timeout or 45.
+        self.args.generation_attempts = 1
         self.data['calls'][phase] = self.data['calls'].get(phase, 0) + 1
         self.data['inflight_timeout'] = self.args.request_timeout_seconds
         self.save()
+        started = time.monotonic()
         try:
             with operation(self.args,stage,snapshot=lambda:self.log_fields(phase),timeout=self.args.request_timeout_seconds,
                            batch_items=len(payload.get('items',payload.get('company_sources',[]))) or 1):
@@ -102,6 +97,7 @@ class WorkBudget:
             save(path, value)
             return value
         finally:
+            self.data['call_seconds'] = (self.data['call_seconds'] + [time.monotonic() - started])[-20:]
             self.args.request_timeout_seconds = old_timeout
             self.args.generation_attempts = old_attempts
             self.data.pop('inflight_timeout', None)
