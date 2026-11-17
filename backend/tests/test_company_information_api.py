@@ -73,6 +73,76 @@ class APITests(unittest.TestCase):
         with self.factory() as db:self.assertTrue(svc.publish(db,job,token,payload,evidence));db.commit()
         return job
 
+    def round_payload(self):
+        payload,evidence=self.payload()
+        payload['selection_validation']['requirements'].append(dict(status='budget_exhausted',requirement={'title':'Later'},parts=[]))
+        return payload,evidence
+
+    def auto_round(self):
+        response=self.client.post(self.url+'?until_complete=true')
+        self.assertEqual(response.status_code,202)
+        self.assertEqual(response.json()['untilComplete']['round'],1)
+        with self.factory() as db:task=svc.claim(db);db.commit();return task
+
+    def test_until_complete_queues_the_next_round_while_the_screen_is_open(self):
+        job,token=self.auto_round();payload,evidence=self.round_payload()
+        with self.factory() as db:self.assertTrue(svc.publish(db,job,token,payload,evidence));db.commit()
+        state=self.client.get(self.url).json()
+        self.assertEqual(state['status'],'queued');self.assertEqual(state['untilComplete']['round'],2)
+        self.assertTrue(state['untilComplete']['enabled'])
+        # A draft uses the saved round, which is also what the screen shows.
+        self.assertTrue(state['readyForDraft']);self.assertEqual(state['availableDocumentId'],str(job))
+        self.assertEqual(state['requirementCounts'],{'total':2,'unchecked':1})
+        # The next round reuses the same snapshot; manual and automatic rounds share one A history.
+        with self.factory() as db:self.assertEqual(db.scalar(select(func.count()).select_from(A)),2)
+
+    def test_until_complete_stops_when_the_screen_was_closed(self):
+        job,token=self.auto_round();payload,evidence=self.round_payload()
+        with self.factory() as db:
+            db.execute(text("UPDATE company_information_documents SET diagnostics=jsonb_set(diagnostics,'{auto_continue,seen_at}','\"2000-01-01T00:00:00+00:00\"')"))
+            self.assertTrue(svc.publish(db,job,token,payload,evidence));db.commit()
+        with self.factory() as db:state=svc.status_view(db,self.owner,self.notice)
+        self.assertEqual(state['status'],'needs_review');self.assertEqual(state['untilComplete']['stopped'],'viewer_left')
+        self.assertFalse(state['untilComplete']['enabled'])
+        with self.factory() as db:self.assertEqual(db.scalar(select(func.count()).select_from(A)),1)
+
+    def test_polling_keeps_until_complete_alive(self):
+        job,_=self.auto_round()
+        with self.factory() as db:
+            db.execute(text("UPDATE company_information_documents SET diagnostics=jsonb_set(diagnostics,'{auto_continue,seen_at}','\"2000-01-01T00:00:00+00:00\"')"));db.commit()
+        self.client.get(self.url)
+        with self.factory() as db:seen=db.get(A,job).diagnostics['auto_continue']['seen_at']
+        self.assertFalse(seen.startswith('2000'))
+
+    def test_stop_removes_the_unstarted_round_and_keeps_the_saved_one(self):
+        job,token=self.auto_round();payload,evidence=self.round_payload()
+        with self.factory() as db:svc.publish(db,job,token,payload,evidence);db.commit()
+        state=self.client.post(self.url+'/stop').json()
+        self.assertEqual(state['id'],str(job));self.assertEqual(state['status'],'needs_review')
+        self.assertEqual(state['untilComplete']['stopped'],'user')
+        with self.factory() as db:self.assertEqual(db.scalar(select(func.count()).select_from(A)),1)
+
+    def test_stop_during_a_round_lets_it_finish_without_a_next_one(self):
+        job,token=self.auto_round()
+        self.assertFalse(self.client.post(self.url+'/stop').json()['untilComplete']['enabled'])
+        payload,evidence=self.round_payload()
+        with self.factory() as db:svc.publish(db,job,token,payload,evidence);db.commit()
+        with self.factory() as db:self.assertEqual(db.scalar(select(func.count()).select_from(A)),1)
+
+    def test_a_manual_round_never_continues(self):
+        job,token=self.claimed();payload,evidence=self.round_payload()
+        with self.factory() as db:svc.publish(db,job,token,payload,evidence);db.commit()
+        state=self.client.get(self.url).json()
+        self.assertEqual(state['status'],'needs_review');self.assertIsNone(state['untilComplete'])
+        with self.factory() as db:self.assertEqual(db.scalar(select(func.count()).select_from(A)),1)
+
+    def test_a_running_manual_round_can_be_upgraded(self):
+        job,token=self.claimed()
+        self.assertTrue(self.client.post(self.url+'?until_complete=true').json()['untilComplete']['enabled'])
+        payload,evidence=self.round_payload()
+        with self.factory() as db:svc.publish(db,job,token,payload,evidence);db.commit()
+        with self.factory() as db:self.assertEqual(db.scalar(select(func.count()).select_from(A)),2)
+
     def test_enqueue_is_idempotent_while_active(self):
         first=self.client.post(self.url);second=self.client.post(self.url)
         self.assertEqual(first.status_code,202);self.assertEqual(first.json()['id'],second.json()['id'])

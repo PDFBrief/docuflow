@@ -25,11 +25,29 @@ def private(response):
 def prepare(
     announcement_id: str,
     response: Response,
+    until_complete: bool = False,
+    user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """One 10-minute round, or with until_complete=true rounds until every requirement is checked."""
+    private(response)
+    service.enqueue(db, user.id, announcement_id, until_complete=until_complete)
+    db.commit()
+    return service.status_view(db, user.id, announcement_id)
+
+
+@router.post(
+    "/{announcement_id}/company-information/stop",
+    dependencies=[Depends(validate_auth_origin)],
+)
+def stop(
+    announcement_id: str,
+    response: Response,
     user=Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     private(response)
-    service.enqueue(db, user.id, announcement_id)
+    service.stop_auto(db, user.id, announcement_id)
     db.commit()
     return service.status_view(db, user.id, announcement_id)
 
@@ -42,6 +60,9 @@ def status(
     db: Session = Depends(get_db),
 ):
     private(response)
+    # Polling from the open preparation screen keeps "generate to the end" going.
+    service.mark_viewing(db, user.id, announcement_id)
+    db.commit()
     return service.status_view(db, user.id, announcement_id)
 
 
