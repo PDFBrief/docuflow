@@ -30,6 +30,85 @@ def notice_outline_path(args, scoped):
     return Path(directory) / 'outline' / (key + '.json')
 
 
+def evidence_batch_payload(question, group):
+    return {'question': question, 'checks': [
+        {'id': f'C{i+1}', 'required_part': decision['part'], 'proposed_answer': decision, 'company_source': source}
+        for i, (decision, source) in enumerate(group)]}
+
+
+def evidence_batch_schema(count):
+    from .validation import object_schema
+    verdict = evidence_schema()['properties']
+    return object_schema({'judgments': {'type': 'array', 'minItems': count, 'maxItems': count, 'items': object_schema(
+        {'id': {'type': 'string', 'enum': [f'C{i+1}' for i in range(count)]}, **verdict})}})
+
+
+def fit_evidence_group(question, pending, args):
+    """The longest prefix of pending answers whose joint review fits the model context."""
+    from .builder import request_size
+    group = [pending[0]]
+    for item in pending[1:]:
+        trial = group + [item]
+        if request_size('evidence_check_batch', evidence_batch_payload(question, trial),
+                        evidence_batch_schema(len(trial))) > args.generation_context:
+            break
+        group = trial
+    return group
+
+
+def merge_by_source(requirements, scoped, args):
+    """Merge requirements quoted from the same notice paragraph into one requirement.
+
+    A form table or one notice paragraph yields many one-line requirements (company
+    name, revenue, buyers ...). They describe one topic, so they become one requirement
+    whose quote spans them; screening then selects each line as a part to verify, and
+    one coverage request checks all of them. Only the paragraph structure decides this:
+    no topic keywords. A merge is kept only while its screening request still fits the
+    model context; otherwise a new group starts.
+    """
+    from .builder import request_size
+    from .validation import requirement_schema
+    texts = {str(row['id']): row['text'] for row in scoped}
+    def fits(source_id, start, end):
+        text = texts[source_id]; span = text[start:end]
+        lines = list(dict.fromkeys(l.strip() for l in span.splitlines() if any(c.isalpha() for c in l)))
+        payload = {'requirement': {'category': 'applicant_requirement', 'source_quote': span},
+                   'notice_context': [{'notice_id': source_id, 'text': text[max(0, start-200):end+200]}],
+                   'criteria': [{'id': f'P{i+1}', 'text': line} for i, line in enumerate(lines)]}
+        return request_size('requirement_check', payload, requirement_schema([f'P{i+1}' for i in range(len(lines))])) <= args.generation_context
+    groups, order = {}, []
+    for item in requirements:
+        source_id = str(item['notice_ids'][0])
+        text = texts.get(source_id)
+        start = text.find(item['requirement_quote']) if text is not None else -1
+        if start < 0:
+            order.append(('single', item)); continue
+        if source_id not in groups:
+            groups[source_id] = []; order.append(('group', source_id))
+        groups[source_id].append((start, start + len(item['requirement_quote']), item))
+    merged = []
+    for kind, value in order:
+        if kind == 'single':
+            merged.append(value); continue
+        members = sorted(groups[value], key=lambda m: m[0])
+        clusters = [[members[0]]]
+        for member in members[1:]:
+            current = clusters[-1]
+            start, end = current[0][0], max(m[1] for m in current + [member])
+            if fits(value, start, end): current.append(member)
+            else: clusters.append([member])
+        for cluster in clusters:
+            if len(cluster) == 1:
+                merged.append(cluster[0][2]); continue
+            first = cluster[0][2]
+            start, end = cluster[0][0], max(m[1] for m in cluster)
+            titles = list(dict.fromkeys(m[2]['title'] for m in cluster))
+            merged.append({**first, 'title': ' · '.join(titles), 'requirement_quote': texts[value][start:end],
+                'merged_requirements': [{k: m[2][k] for k in ('title', 'query', 'requirement_quote') if k in m[2]} for m in cluster],
+                'duplicate_source_refs': [ref for m in cluster for ref in m[2].get('duplicate_source_refs', [])]})
+    return merged
+
+
 def prioritize_requirements(requirements, scoped):
     """Merge identical quotes and screen fully read attachments' requirements first."""
     selection = {str(row['id']): row.get('selection', 'full') for row in scoped}
@@ -114,7 +193,10 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                     extract_requirements(scoped, args, extract_generate, reviews, progress), scoped)
                 if shared is not None:
                     save(shared, {'requirements': requirements, 'extraction_reviews': list(reviews)})
+            before = len(requirements)
+            requirements = merge_by_source(requirements, scoped, args)
             owned['requirements'] = requirements
+            emit(args,'outline','requirements_merged',before=before,after=len(requirements),budget_exempt=True)
             owned['extraction_metrics']={'elapsed_seconds':time.monotonic()-started,'invocations':len(invocations),
                                          'note':'Includes cached responses; excluded from downstream work budget'}
             owned['extraction_reviews'] = list(reviews)
@@ -157,18 +239,38 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
         question, parts = task['question'], task['required_parts']
         try:
             if task['pending']:
-                decision, source = task['pending'][0]
-                review = checked('evidence_check', {'question': question, 'required_part': decision['part'],
-                    'proposed_answer': decision, 'company_source': source}, evidence_schema())
-                task['pending'].pop(0)
-                if review['answers_question'] and review['context_preserved']:
+                # All proposed answers of this requirement are reviewed together when they
+                # fit one request; each still gets its own independent verdict.
+                group = fit_evidence_group(question, task['pending'], args)
+                if len(group) == 1:
+                    decision, source = group[0]
+                    reviews_by_index = {0: checked('evidence_check', {'question': question, 'required_part': decision['part'],
+                        'proposed_answer': decision, 'company_source': source}, evidence_schema())}
+                else:
+                    answer = checked('evidence_check_batch', evidence_batch_payload(question, group),
+                                     evidence_batch_schema(len(group)))
+                    reviews_by_index = {}
+                    for judgment in answer['judgments']:
+                        index = int(judgment['id'][1:]) - 1
+                        # A missing or repeated verdict never approves an answer.
+                        reviews_by_index[index] = None if index in reviews_by_index else {
+                            k: v for k, v in judgment.items() if k != 'id'}
+                del task['pending'][:len(group)]
+                for index, (decision, source) in enumerate(group):
+                    review = reviews_by_index.get(index)
+                    if not review or not (review['answers_question'] and review['context_preserved']):
+                        continue
                     decision['independent_check'] = review
                     if not review['all_parts_supported']: decision['status'] = 'partial'
                     old = task['best'].get(decision['part'])
                     if old is None or decision['status'] == 'supported': task['best'][decision['part']] = decision
             else:
                 rows = [{'id': str(r['paragraph_id']), 'document': r['name'], 'text': r['content']} for r in task['candidates']]
-                payload = lambda batch: {'question': question, 'required_parts': parts, 'company_sources': batch, 'quote_options': outline_options(batch)}
+                # The original text is sent once, as quote options; sources carry only IDs
+                # and document names. Sending it twice halved how many candidates fit.
+                payload = lambda batch: {'question': question, 'required_parts': parts,
+                    'company_sources': [{k: v for k, v in r.items() if k != 'text'} for r in batch],
+                    'quote_options': outline_options(batch)}
                 schema = lambda batch: coverage_schema([r['id'] for r in batch], parts, [q['id'] for q in outline_options(batch)])
                 def review_fits(batch):
                     return all(request_size('evidence_check', {'question': question, 'required_part': part,
@@ -319,7 +421,11 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                             key = ' '.join(hit['content'].split())
                             if key not in seen:
                                 candidates.append(hit); seen.add(key)
-                        selected, reserve, reranked = cross_reranker.rerank(query, candidates, cross_reranker.SELECTED,
+                        # A requirement with many parts (e.g. one form table) needs more than
+                        # the default handful of candidates; the parts also sharpen reranking.
+                        keep = max(cross_reranker.SELECTED, len(item['required_parts']))
+                        rerank_query = '\n'.join([query, *item['required_parts']])
+                        selected, reserve, reranked = cross_reranker.rerank(rerank_query, candidates, keep,
                                                                             budget.remaining('coverage')[1])
                         # Only IDs of the remainder are persisted; the state is saved after every step.
                         task.update(candidates=selected, reserve_ids=[str(r['paragraph_id']) for r in reserve], rerank=reranked, question=query,
