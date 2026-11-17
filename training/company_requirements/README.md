@@ -1,6 +1,6 @@
 # 회사정보 A 요구사항 추출용 Colab 학습 패키지
 
-운영 코드를 변경하지 않는 독립 학습 도구입니다. 현재 `builder.py`의 outline 프롬프트·JSON 형식·인용 생성 규칙을 별도 파일로 고정했습니다.
+운영 코드를 변경하지 않는 독립 학습 도구입니다. 현재 `builder.py`의 outline 기본 프롬프트·JSON 형식·인용 생성 규칙을 별도 파일로 고정하고 학습 전용 출력 설명을 보강했습니다. 운영 코드에 이 프롬프트가 자동 적용되는 것은 아닙니다.
 
 ## 가장 먼저 실행할 파일
 
@@ -15,7 +15,7 @@
 6. 검토가 끝난 뒤 최종 test와 GGUF 변환을 명시적으로 켭니다.
 
 **현재 원본 PDF만으로 바로 학습되는 것은 아닙니다.** 실제 교정 정답은 사용자가 준비해야 합니다.
-가상 데이터 3건은 파이프라인 작동 점검에만 사용합니다. `SMOKE_TEST=False`가 기본값이며, 소량 예제로 성능 개선을 주장하지 않습니다.
+가상 데이터 6건은 파이프라인 작동 점검에만 사용합니다. `SMOKE_TEST=False`가 기본값이며, 소량 예제로 성능 개선을 주장하지 않습니다.
 
 ## 파일 구성
 
@@ -139,3 +139,17 @@ Vultr/Ollama 모델명은 `company-requirements-v1`처럼 별도로 등록합니
 - https://huggingface.co/docs/transformers/main_classes/trainer
 - https://github.com/ggml-org/llama.cpp
 - https://docs.ollama.com/import
+
+## v2 학습 계약 및 v3 데이터 사용
+- 모델 입력에 동적 output_schema와 허용 출처/Q ID를 함께 제공합니다. 최상위 sections만, 항목은 객체 배열로 명시합니다.
+- 접수·파일 편집 안내와 기업정보 요구를 구분하고, 단순 문의처·운영기관 내부업무는 제외합니다.
+- 장비 작성요구 예시를 applicant_requirement로 정정했습니다. 내장 가상 예제는 6개이며 성능 주장용이 아닙니다.
+- 학습 전후에는 동일한 추가학습 전용 프롬프트를 사용합니다. Ollama 평가도 동일 프롬프트+강제 schema 조건을 사용합니다. 운영과 요청 형식은 같지만 프롬프트까지 기존 운영과 동일하다는 뜻은 아닙니다.
+- 평가에 error_kind/error_counts를 저장하며 JSON 구문·schema·분류 enum·출처·출력 한도를 구분합니다. 분류가 허용 enum 안이지만 정답과 다른 경우는 citation mismatch로 표시됩니다. 이 지표는 의미 판정이 아닙니다.
+- 출력 계약이 변경되어 이전 실험은 재개할 수 없습니다. 새 RUN_NAME으로 prepare부터 다시 실행하세요.
+- 노트북은 매번 실제 annotations.jsonl을 선택하고 데이터 해시·전체 수·분할 수·예제 모드를 표시합니다.
+- 프로젝트 밖 notice-requirements-v3/annotations.jsonl은 332개 AI 텍스트 검토본입니다. 사람 검토본은 아닙니다.
+- 이 데이터로 실험하려면 SMOKE_TEST=False, ALLOW_AI_REVIEWED=True를 직접 선택하세요. 기본 False에서는 사람 검토만 허용합니다.
+- reviewed=true를 일괄 지정하지 않습니다. allow_ai_reviewed=True는 ai_review_status/ai_review_version/ai_review_notes가 모두 있는 행만 허용합니다.
+- held_for_context.jsonl의 39개는 학습에서 제외합니다. 원본 첨부 시각 대조·tokenizer 검사는 별도로 필요합니다.
+- CUDA 13.0 호환 bitsandbytes 0.49.0 및 실제 NF4 순전파/역전파 사전검사를 포함합니다.

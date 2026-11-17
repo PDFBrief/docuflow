@@ -9,7 +9,7 @@ import random
 import time
 from pathlib import Path
 from core import (CONTRACT, aggregate_metrics, canonical, citation_counts, digest, read_jsonl,
-                  render_prompt, split_rows, training_tokens, validate_answer, validate_rows, write_json)
+                  render_prompt, split_rows, training_tokens, validate_answer, validate_rows, write_json, prediction_error_kind)
 
 
 def configuration(path):
@@ -49,12 +49,12 @@ def config_fingerprint(config):
 
 def prepare(config):
     rows = read_jsonl(config['data_path'])
-    validate_rows(rows)
+    validate_rows(rows, allow_ai_reviewed=config.get('allow_ai_reviewed', False))
     if len({r['split_group'] for r in rows}) < 20 and not config.get('smoke_test', False):
         raise ValueError('본 실험은 최소 20개 양식 그룹으로 시작하세요. 작동 확인만 하려면 smoke_test=true. 이는 충분한 학습량 보장이 아닙니다.')
     if any(r.get('synthetic_demo') for r in rows) and not config.get('smoke_test'):
         raise ValueError('가상 예제는 본 학습/성능 주장에 사용할 수 없습니다.')
-    splits = split_rows(rows, config['seed'])
+    splits = split_rows(rows, config['seed'], allow_ai_reviewed=config.get('allow_ai_reviewed', False))
     tokenizer = tokenizer_for(config)
     lengths = []
     for row in rows:
@@ -71,7 +71,9 @@ def prepare(config):
                 'contract': digest(CONTRACT), 'base_model': config['base_model'], 'revision': config['base_revision'],
                 'seed': config['seed'], 'split_groups': {name: sorted({r['split_group'] for r in values}) for name, values in splits.items()},
                 'sample_counts': {name: len(values) for name, values in splits.items()}, 'lengths': lengths,
-                'smoke_test': bool(config.get('smoke_test'))}
+                'smoke_test': bool(config.get('smoke_test')), 'review_policy': 'ai_text_review_allowed' if config.get('allow_ai_reviewed') else 'human_review_required',
+                'human_reviewed_samples': sum(r.get('reviewed') is True for r in rows),
+                'ai_reviewed_samples': sum(r.get('ai_review_status') == 'text_review_passed' for r in rows)}
     write_json(folder / 'manifest.json', manifest)
     write_json(Path(config['output_dir']) / 'config.lock.json', config)
     versions = {}
@@ -136,7 +138,7 @@ def evaluate(config, kind='baseline', split='validation', model=None, tokenizer=
             generated = ids[0, inputs['input_ids'].shape[1]:]
             raw = tokenizer.decode(generated, skip_special_tokens=True)
             truncated = len(generated) >= config['max_new_tokens'] and int(generated[-1]) != tokenizer.eos_token_id
-            answer, valid, error = None, False, None
+            answer, valid, error, error_kind = None, False, None, None
             try:
                 if truncated:
                     raise ValueError('출력 한도 도달')
@@ -145,28 +147,33 @@ def evaluate(config, kind='baseline', split='validation', model=None, tokenizer=
                 valid = True
             except (ValueError, TypeError, KeyError) as exc:
                 error = str(exc)
+                error_kind = prediction_error_kind(exc)
             except Exception as exc:
                 # jsonschema validation errors; unexpected CUDA/model errors above propagate.
                 import jsonschema
                 if not isinstance(exc, jsonschema.ValidationError): raise
                 error = str(exc).splitlines()[0]
+                error_kind = prediction_error_kind(exc)
             # Invalid outputs count as missing every gold requirement; no silent skipping.
             counts = citation_counts(row['answer'], answer if valid else {'sections': []})
             predictions.append({'id': row['id'], 'notice_id': row['notice_id'], 'split_group': row['split_group'],
-                'valid': valid, 'truncated': truncated, 'error': error, 'raw': raw, 'prediction': answer,
+                'valid': valid, 'truncated': truncated, 'error': error, 'error_kind': error_kind, 'raw': raw, 'prediction': answer,
                 'gold': row['answer'], 'counts': counts, 'elapsed_seconds': elapsed, 'new_tokens': len(generated)})
             write_json(folder / 'predictions.json', predictions)
         metrics = aggregate_metrics(predictions)
+        from collections import Counter
+        metrics['error_counts'] = dict(Counter(r['error_kind'] for r in predictions if r['error_kind']))
+        metrics['valid_but_citation_mismatch'] = sum(r['valid'] and (r['counts']['fp'] or r['counts']['fn']) > 0 for r in predictions)
         metrics.update(kind=kind, split=split, model_revision=config['base_revision'],
                        data_digest=manifest['data_digest'], mean_seconds=sum(r['elapsed_seconds'] for r in predictions)/len(predictions),
                        constrained_decoding=False, smoke_test=manifest['smoke_test'])
         write_json(folder / 'metrics.json', metrics)
         with (folder / 'review.csv').open('w', encoding='utf-8-sig', newline='') as stream:
             writer = csv.DictWriter(stream, fieldnames=['id', 'gold', 'prediction', 'valid', 'missing_requirements',
-                'extra_requirements', 'conditions_preserved', 'source_correct', 'query_useful', 'notes'])
+                'extra_requirements', 'conditions_preserved', 'source_correct', 'query_useful', 'error_kind', 'error', 'notes'])
             writer.writeheader()
             for row in predictions:
-                writer.writerow({'id': row['id'], 'gold': canonical(row['gold']), 'prediction': row['raw'], 'valid': row['valid']})
+                writer.writerow({'id': row['id'], 'gold': canonical(row['gold']), 'prediction': row['raw'], 'valid': row['valid'], 'error_kind': row['error_kind'], 'error': row['error']})
         print(json.dumps(metrics, ensure_ascii=False, indent=2))
     finally:
         model.config.use_cache = old_cache
