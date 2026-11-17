@@ -425,7 +425,7 @@ def _process_job(identifier,token,session_factory,*,builder=None):
             corpus=load_corpus(db.connection(),ids);notices=load_notice_corpus(db.connection(),reports)
             from app.services.company_information.builder import select_notice_paragraphs,merge_duplicate_notices
             # The same notice attached in two formats is read once.
-            notices=select_notice_paragraphs(db.connection(),merge_duplicate_notices(notices),embed_summary)
+            notices=select_notice_paragraphs(db.connection(),merge_duplicate_notices(notices),embed_summary,args)
             save(inputs_path,{'snapshot_hash':fingerprint,'complete':True,'reports':reports,'corpus':corpus,'notices':notices})
 
     def check(stage):
