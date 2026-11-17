@@ -56,6 +56,31 @@ def fit_evidence_group(question, pending, args):
     return group
 
 
+def rank_by_company_match(requirements, reports, owner):
+    """Verify first what the uploaded documents most likely answer.
+
+    Retrieval already compared the company documents with the notice: a notice
+    paragraph matched by company paragraphs, or a notice document similar to them,
+    ranks earlier. Requirements of unrelated attachments (e.g. a platform manual) fall
+    to the end, so a time limit cuts those instead of the application form. Stable for
+    ties, so the order is reproducible and earlier runs' answers keep matching.
+    """
+    paragraph, document = {}, {}
+    for report in reports:
+        for row in report.get('paragraph_matches', []):
+            if str(row.get('owner_id')) != owner:
+                continue
+            key = str(row.get('notice_paragraph_id'))
+            paragraph[key] = max(paragraph.get(key, 0.), float(row.get('similarity') or 0.))
+            version = str(row.get('notice_version_id'))
+            document[version] = max(document.get(version, 0.), float(row.get('document_score') or 0.))
+    def score(item):
+        notice = str(item['notice_ids'][0])
+        version = str(item.get('notice_version_id') or '')
+        return (paragraph.get(notice, 0.), document.get(version, 0.))
+    return sorted(requirements, key=score, reverse=True)
+
+
 def prioritize_requirements(requirements, scoped):
     """Merge identical quotes and screen fully read attachments' requirements first."""
     selection = {str(row['id']): row.get('selection', 'full') for row in scoped}
@@ -140,6 +165,10 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                     extract_requirements(scoped, args, extract_generate, reviews, progress), scoped)
                 if shared is not None:
                     save(shared, {'requirements': requirements, 'extraction_reviews': list(reviews)})
+            versions_by_notice = {str(row['id']): str(row.get('version_id') or '') for row in scoped}
+            requirements = rank_by_company_match(
+                [{**item, 'notice_version_id': versions_by_notice.get(str(item['notice_ids'][0]), '')} for item in requirements],
+                reports, owner)
             owned['requirements'] = requirements
             owned['extraction_metrics']={'elapsed_seconds':time.monotonic()-started,'invocations':len(invocations),
                                          'note':'Includes cached responses; excluded from downstream work budget'}
