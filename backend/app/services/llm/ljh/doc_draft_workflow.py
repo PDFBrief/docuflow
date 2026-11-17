@@ -25,16 +25,16 @@ from .doc_draft_models import (
 log = logging.getLogger(__name__)
 
 
-def _log_model_request_failure(event: str, context: AgentContext, model: str, error: Exception) -> None:
+def _log_model_request_failure(
+    event: str, context: AgentContext, model: str, error: Exception
+) -> None:
     response = error.response if isinstance(error, httpx.HTTPStatusError) else None
     detail = ""
     if response is not None:
         try:
             payload = response.json()
             detail = (
-                payload.get("error", "")
-                if isinstance(payload, dict)
-                else str(payload)
+                payload.get("error", "") if isinstance(payload, dict) else str(payload)
             )
         except ValueError:
             detail = response.text
