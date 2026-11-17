@@ -192,6 +192,163 @@ class FormFieldExtractionTests(unittest.TestCase):
         )
         self.assertIsNone(result["form_fields"][0]["fill_target"])
 
+    def test_long_form_is_chunked_and_fields_are_merged_in_order(self):
+        blocks = []
+        block_ids = {}
+        for index in range(12):
+            block_id = uuid4()
+            block_ids[index] = block_id
+            blocks.append(
+                {
+                    "block_id": block_id,
+                    "block_index": index,
+                    "block_type": "table" if index == 0 else "paragraph",
+                    "page_number": index + 1,
+                    "content": f"항목 {index}: " + "설명 " * 60,
+                    "table_data": (
+                        {"rows": [[f"항목 {index}", ""]]} if index == 0 else None
+                    ),
+                    "source_locator": {"internal_location": index},
+                }
+            )
+        self.state["form_blocks"] = blocks
+        self.llm.context = 4096
+        requests = []
+        real_client = httpx.Client
+
+        def respond(request):
+            payload = json.loads(request.content)
+            prompt = payload["messages"][1]["content"]
+            prompt_data = json.loads(prompt.split("신청서 블록:\n", 1)[1])
+            prompt_blocks = prompt_data["blocks"]
+            requests.append(prompt_blocks)
+            fields = [
+                {
+                    "label": f"항목 {block['block_index']}",
+                    "writing_rules": [],
+                    "required": None,
+                    "value_status": "blank",
+                    "existing_value": None,
+                    "source_block_indexes": [block["block_index"]],
+                }
+                for block in prompt_blocks
+            ]
+            return httpx.Response(
+                200,
+                json={
+                    "done": True,
+                    "message": {
+                        "content": json.dumps({"fields": fields}, ensure_ascii=False)
+                    },
+                },
+            )
+
+        def client_factory(**kwargs):
+            return real_client(**kwargs, transport=httpx.MockTransport(respond))
+
+        with patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm",
+            return_value=self.llm,
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=client_factory,
+        ):
+            result = extract_form_fields_node(self.state)
+
+        fields = result["form_fields"]
+        self.assertGreater(len(requests), 1)
+        self.assertEqual(
+            [field["field_label"] for field in fields],
+            [f"항목 {index}" for index in range(12)],
+        )
+        self.assertEqual(
+            [field["sources"][0].block_id for field in fields],
+            [block_ids[index] for index in range(12)],
+        )
+        self.assertTrue(
+            all(
+                "source_locator" not in block
+                for prompt_blocks in requests
+                for block in prompt_blocks
+            )
+        )
+        self.assertEqual(requests[0][0]["rows"], [["항목 0", ""]])
+        self.assertNotIn("content", requests[0][0])
+
+    def test_single_oversized_block_has_actionable_form_error(self):
+        self.state["form_blocks"][0]["content"] = "설명 " * 1000
+        self.llm.context = 4096
+
+        with patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm",
+            return_value=self.llm,
+        ):
+            with self.assertRaises(ToolFailure) as raised:
+                extract_form_fields_node(self.state)
+
+        self.assertEqual(raised.exception.result.error.code, "result_too_large")
+        self.assertIn("신청서", raised.exception.result.error.message)
+        self.assertIn("나누어 업로드", raised.exception.result.error.message)
+
+    def test_chunk_cannot_cite_a_block_from_another_chunk(self):
+        self.state["form_blocks"] = [
+            {
+                **self.state["form_blocks"][0],
+                "block_index": index,
+                "page_number": index + 1,
+                "content": f"항목 {index}: " + "설명 " * 500,
+            }
+            for index in range(2)
+        ]
+        self.llm.context = 4096
+        requests = []
+        real_client = httpx.Client
+
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(
+                200,
+                json={
+                    "done": True,
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "fields": [
+                                    {
+                                        "label": "항목",
+                                        "writing_rules": [],
+                                        "required": None,
+                                        "value_status": "blank",
+                                        "existing_value": None,
+                                        "source_block_indexes": [0, 1],
+                                    }
+                                ]
+                            },
+                            ensure_ascii=False,
+                        )
+                    },
+                },
+            )
+
+        def client_factory(**kwargs):
+            return real_client(**kwargs, transport=httpx.MockTransport(respond))
+
+        with patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm",
+            return_value=self.llm,
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=client_factory,
+        ):
+            with self.assertRaises(ToolFailure) as raised:
+                extract_form_fields_node(self.state)
+
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(raised.exception.result.error.code, "unavailable")
+        self.assertIn(
+            "현재 분석 구간에 없는 블록", raised.exception.result.error.message
+        )
+
     def test_routes_form_blocks_through_extraction_before_company_info(self):
         self.assertEqual(
             route_after_form_load({"form_load_status": "ready"}),
