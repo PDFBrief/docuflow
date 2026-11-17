@@ -159,6 +159,18 @@ class InformationRoutingTests(unittest.TestCase):
         self.assertEqual(routed.intent, "company_search")
         self.assertEqual(routed.query, "버섯죽 정보")
 
+    def test_value_request_misclassified_as_missing_is_searched(self):
+        plan = RequestIntent(intent="missing_information", query="동결건조 버섯죽 담당자 연락처 또는 이메일")
+        routed = route_information_request(plan, "담당자 연락처나 이메일")
+        self.assertEqual(routed.intent, "company_search")
+        self.assertEqual(routed.query, "동결건조 버섯죽 담당자 연락처 또는 이메일")
+
+    def test_explicit_gap_questions_stay_missing_information(self):
+        for content in ["누락된 자료 알려줘", "부족한 정보가 뭐야?", "추가로 필요한 서류 있어?", "보완할 부분"]:
+            with self.subTest(content=content):
+                plan = RequestIntent(intent="missing_information", query=None)
+                self.assertIs(route_information_request(plan, content), plan)
+
     def test_draft_requests_and_other_intents_are_unchanged(self):
         draft = RequestIntent(intent="other", query="사업계획서 초안")
         self.assertIs(route_information_request(draft, "사업계획서 초안 작성해줘"), draft)

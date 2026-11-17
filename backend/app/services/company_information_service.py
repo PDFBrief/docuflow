@@ -139,8 +139,12 @@ def coverage_publishable(payload):
     if payload.get('generation_failure') or payload.get('incomplete') or assessment.get('rerank_complete') is False:return False
     if not payload.get('units') or not requirements or assessment.get('extraction_incomplete'):return False
     if assessment.get('policy')=='bounded-v1' and assessment.get('terminal'):
-        return all(r['status'] in ('supported','not_applicable','partial','missing_evidence',
-                                  'budget_exhausted','screening_unresolved','validation_error','invalid_requirement') for r in requirements)
+        # ready only when every requirement received a final verdict: found, not applicable,
+        # invalid, or searched to the end. Time-outs, failed screening or validation errors
+        # leave the A usable but needs_review.
+        return all(r['status'] in ('supported','not_applicable','invalid_requirement')
+                   or (r['status'] in ('partial','missing_evidence') and r.get('search_complete'))
+                   for r in requirements)
     return all(r['status'] in ('supported','not_applicable') or (r['status'] in ('partial','not_found_in_uploaded_sources') and r.get('scan_complete'))
                for r in requirements)
 
