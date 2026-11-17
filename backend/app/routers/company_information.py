@@ -1,6 +1,8 @@
 """Company information APIs for preparation UI and downstream draft agents."""
 
-from fastapi import APIRouter, Depends, Response
+import logging
+
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field, ConfigDict
 from sqlalchemy.orm import Session
 from uuid import UUID
@@ -10,6 +12,7 @@ from app.dependencies import get_current_user, get_db
 from app.services import company_information_service as service
 
 router = APIRouter(prefix="/api/preparations", tags=["company-information"])
+log = logging.getLogger("uvicorn.error")
 
 
 def private(response):
@@ -29,8 +32,14 @@ def prepare(
     db: Session = Depends(get_db),
 ):
     private(response)
-    service.enqueue(db, user.id, announcement_id)
+    log.info("company_information_prepare_requested")
+    try:
+        job = service.enqueue(db, user.id, announcement_id)
+    except HTTPException as error:
+        log.warning("company_information_prepare_rejected status_code=%d", error.status_code)
+        raise
     db.commit()
+    log.info("company_information_prepare_enqueued job_id=%s status=%s", job.id, job.status)
     return service.status_view(db, user.id, announcement_id)
 
 
