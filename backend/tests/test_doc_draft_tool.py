@@ -29,6 +29,12 @@ class FormFieldExtractionTests(unittest.TestCase):
         self.version_id = uuid4()
         self.block_id = uuid4()
         self.state = {
+            "context": AgentContext(
+                user_id=uuid4(),
+                announcement_id="test-announcement",
+                conversation_id=uuid4(),
+                request_id=uuid4(),
+            ),
             "selected_form": {
                 "document_id": self.document_id,
                 "version_id": self.version_id,
@@ -125,19 +131,22 @@ class FormFieldExtractionTests(unittest.TestCase):
         self.assertIsNone(field["existing_value"])
 
     def test_unknown_source_block_is_rejected(self):
-        with self.assertRaises(ToolFailure):
-            self.run_extraction(
-                [
-                    {
-                        "label": "회사명",
-                        "writing_rules": [],
-                        "required": None,
-                        "value_status": "blank",
-                        "existing_value": None,
-                        "source_block_indexes": [9],
-                    }
-                ]
-            )
+        with self.assertLogs(
+            "app.services.llm.ljh.doc_draft_workflow", level="WARNING"
+        ):
+            with self.assertRaises(ToolFailure):
+                self.run_extraction(
+                    [
+                        {
+                            "label": "회사명",
+                            "writing_rules": [],
+                            "required": None,
+                            "value_status": "blank",
+                            "existing_value": None,
+                            "source_block_indexes": [9],
+                        }
+                    ]
+                )
 
     def test_extracts_a_verified_blank_table_cell_as_fill_target(self):
         self.state["form_blocks"] = [
@@ -294,6 +303,25 @@ class FormFieldExtractionTests(unittest.TestCase):
         self.assertIn("신청서", raised.exception.result.error.message)
         self.assertIn("나누어 업로드", raised.exception.result.error.message)
 
+    def test_oversized_table_row_context_still_returns_size_error(self):
+        self.state["form_blocks"][0].update(
+            block_type="table",
+            table_data={"rows": [["설명 " * 1000, "", "회사명", ""]]},
+        )
+        self.llm.context = 4096
+
+        with patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm",
+            return_value=self.llm,
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+        ) as client:
+            with self.assertRaises(ToolFailure) as raised:
+                extract_form_fields_node(self.state)
+
+        self.assertEqual(raised.exception.result.error.code, "result_too_large")
+        client.assert_not_called()
+
     def test_chunk_cannot_cite_a_block_from_another_chunk(self):
         self.state["form_blocks"] = [
             {
@@ -319,12 +347,12 @@ class FormFieldExtractionTests(unittest.TestCase):
                             {
                                 "fields": [
                                     {
-                                        "label": "항목",
+                                        "label": "PRIVATE-LABEL",
                                         "writing_rules": [],
                                         "required": None,
                                         "value_status": "blank",
                                         "existing_value": None,
-                                        "source_block_indexes": [0, 1],
+                                        "source_block_indexes": [0, 1, 987654321],
                                     }
                                 ]
                             },
@@ -337,7 +365,9 @@ class FormFieldExtractionTests(unittest.TestCase):
         def client_factory(**kwargs):
             return real_client(**kwargs, transport=httpx.MockTransport(respond))
 
-        with patch(
+        with self.assertLogs(
+            "app.services.llm.ljh.doc_draft_workflow", level="WARNING"
+        ) as captured, patch(
             "app.services.llm.ljh.doc_draft_workflow.get_agent_llm",
             return_value=self.llm,
         ), patch(
@@ -347,11 +377,87 @@ class FormFieldExtractionTests(unittest.TestCase):
             with self.assertRaises(ToolFailure) as raised:
                 extract_form_fields_node(self.state)
 
-        self.assertEqual(len(requests), 1)
+        self.assertEqual(len(requests), 2)
         self.assertEqual(raised.exception.result.error.code, "unavailable")
         self.assertIn(
             "현재 분석 구간에 없는 블록", raised.exception.result.error.message
         )
+        output = "\n".join(captured.output)
+        self.assertIn("chunk=1/2", output)
+        self.assertIn("block_indexes=[0]", output)
+        self.assertIn("affected_field_count=1", output)
+        self.assertIn("invalid_reference_count=2", output)
+        self.assertIn("other_block_reference_count=1", output)
+        self.assertIn("other_block_indexes=[1]", output)
+        self.assertIn("unknown_reference_count=1", output)
+        self.assertIn("local_index_reference_count=0", output)
+        self.assertIn("retry_count=1 retry_limit=1", output)
+        self.assertNotIn("PRIVATE-LABEL", output)
+        self.assertNotIn("987654321", output)
+
+    def test_invalid_source_retries_only_the_failed_chunk(self):
+        self.state["form_blocks"] = [
+            {
+                **self.state["form_blocks"][0],
+                "block_id": uuid4(),
+                "block_index": index,
+                "content": f"항목 {index}: " + "설명 " * 500,
+            }
+            for index in range(2)
+        ]
+        self.llm.context = 4096
+        requests = []
+        real_client = httpx.Client
+
+        def respond(request):
+            payload = json.loads(request.content)
+            requests.append(payload)
+            prompt = payload["messages"][1]["content"]
+            block = json.loads(prompt.split("신청서 블록:\n", 1)[1])["blocks"][0]
+            index = block["block_index"]
+            field = {
+                "label": f"항목 {index}",
+                "writing_rules": [],
+                "required": None,
+                "value_status": "blank",
+                "existing_value": None,
+                "source_block_indexes": [0 if len(requests) == 2 else index],
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "done": True,
+                    "message": {"content": json.dumps({"fields": [field]})},
+                },
+            )
+
+        def client_factory(**kwargs):
+            return real_client(**kwargs, transport=httpx.MockTransport(respond))
+
+        with self.assertLogs(
+            "app.services.llm.ljh.doc_draft_workflow", level="WARNING"
+        ) as captured, patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm",
+            return_value=self.llm,
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=client_factory,
+        ):
+            result = extract_form_fields_node(self.state)
+
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(requests[1]["messages"][1], requests[2]["messages"][1])
+        self.assertNotIn("이전 응답", requests[1]["messages"][0]["content"])
+        self.assertIn("[1]", requests[2]["messages"][0]["content"])
+        self.assertEqual(
+            [field["field_label"] for field in result["form_fields"]],
+            ["항목 0", "항목 1"],
+        )
+        self.assertEqual(
+            [field["sources"][0].block_id for field in result["form_fields"]],
+            [block["block_id"] for block in self.state["form_blocks"]],
+        )
+        self.assertIn("chunk=2/2", "\n".join(captured.output))
 
     def test_invalid_model_output_logs_schema_location_without_input(self):
         private_value = "PRIVATE-" + "x" * 301
@@ -388,6 +494,8 @@ class FormFieldExtractionTests(unittest.TestCase):
 
     def test_output_limited_model_response_returns_form_size_error(self):
         self.llm.context = 4096
+        private_value = "PRIVATE-CONTENT"
+        self.state["form_blocks"][0]["content"] = private_value
         self.state["context"] = AgentContext(
             user_id=uuid4(),
             announcement_id="test-announcement",
@@ -405,12 +513,422 @@ class FormFieldExtractionTests(unittest.TestCase):
 
         with self.assertLogs(
             "app.services.llm.ljh.doc_draft_workflow", level="ERROR"
-        ):
+        ) as captured:
             with self.assertRaises(ToolFailure) as raised:
                 self.run_extraction([field], done_reason="length")
 
         self.assertEqual(raised.exception.result.error.code, "result_too_large")
         self.assertIn("더 작게 나누어", raised.exception.result.error.message)
+        output = "\n".join(captured.output)
+        self.assertIn("refinement_depth=0 stop_reason=unsplittable", output)
+        self.assertIn('"block_type": "paragraph"', output)
+        self.assertIn('"line_count": 1', output)
+        self.assertIn(f'"content_characters": {len(private_value)}', output)
+        self.assertNotIn(private_value, output)
+
+    def test_output_limited_table_logs_structure_without_cell_contents(self):
+        private_value = "PRIVATE-CELL"
+        self.state["form_blocks"][0].update(
+            block_type="table",
+            content=private_value,
+            table_data={"rows": [[private_value]]},
+        )
+        self.state["context"] = AgentContext(
+            user_id=uuid4(),
+            announcement_id="test-announcement",
+            conversation_id=uuid4(),
+            request_id=uuid4(),
+        )
+
+        with self.assertLogs(
+            "app.services.llm.ljh.doc_draft_workflow", level="ERROR"
+        ) as captured:
+            with self.assertRaises(ToolFailure):
+                self.run_extraction([], done_reason="length")
+
+        output = "\n".join(captured.output)
+        self.assertIn("stop_reason=unsplittable", output)
+        self.assertIn('"block_type": "table"', output)
+        self.assertIn('"row_offset": 0', output)
+        self.assertIn('"row_count": 1', output)
+        self.assertIn('"max_column_count": 1', output)
+        self.assertNotIn(private_value, output)
+
+    def test_single_cell_output_retry_preserves_source_retry_and_position(self):
+        row = ["", "회사명", "대표자", "", "주소", "", "비고"]
+        self.state["form_blocks"][0].update(
+            block_type="table",
+            table_data={"rows": [row]},
+            source_locator={"table_index": 0},
+        )
+        self.llm.context = 4096
+        requests = []
+        real_client = httpx.Client
+
+        def respond(request):
+            payload = json.loads(request.content)
+            prompt = payload["messages"][1]["content"]
+            block = json.loads(prompt.split("신청서 블록:\n", 1)[1])["blocks"][0]
+            limit = payload["options"]["num_predict"]
+            start = block.get("column_start", 0)
+            end = block.get("column_end", len(row))
+            requests.append((start, end, limit, payload))
+            limited = end - start > 1 or (start == 0 and limit == 512)
+            fields = []
+            if start == 0 and end == 1 and not limited:
+                source = 0 if "이전 응답" in payload["messages"][0]["content"] else 9
+                fields = [
+                    {
+                        "label": "회사명",
+                        "writing_rules": [],
+                        "required": None,
+                        "value_status": "blank",
+                        "existing_value": None,
+                        "source_block_indexes": [source],
+                        "target_block_index": 0,
+                        "target_row": 0,
+                        "target_column": 0,
+                    }
+                ]
+            return httpx.Response(
+                200,
+                json={
+                    "done": True,
+                    "done_reason": "length" if limited else "stop",
+                    "prompt_eval_count": 500,
+                    "eval_count": limit if limited else 50,
+                    "message": {"content": json.dumps({"fields": fields})},
+                },
+            )
+
+        def client_factory(**kwargs):
+            return real_client(**kwargs, transport=httpx.MockTransport(respond))
+
+        with self.assertLogs(
+            "app.services.llm.ljh.doc_draft_workflow", level="WARNING"
+        ) as captured, patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm",
+            return_value=self.llm,
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=client_factory,
+        ):
+            result = extract_form_fields_node(self.state)
+
+        cell_requests = [request for request in requests if request[:2] == (0, 1)]
+        self.assertEqual([request[2] for request in cell_requests], [512, 1024, 1024])
+        self.assertEqual(
+            cell_requests[0][3]["messages"][1], cell_requests[1][3]["messages"][1]
+        )
+        self.assertIn("이전 응답", cell_requests[2][3]["messages"][0]["content"])
+        self.assertTrue(
+            all(request[2] == 512 for request in requests if request[:2] != (0, 1))
+        )
+        field = result["form_fields"][0]
+        self.assertEqual(field["field_label"], "회사명")
+        self.assertEqual(
+            (field["fill_target"]["row"], field["fill_target"]["column"]), (0, 0)
+        )
+        output = "\n".join(captured.output)
+        self.assertIn("draft_form_structure_output_retry", output)
+        self.assertIn("previous_max_output_tokens=512 retry_max_output_tokens=1024", output)
+        self.assertIn("draft_form_structure_source_mismatch", output)
+
+    def test_single_cell_output_retry_stops_after_second_limit(self):
+        self.llm.context = 4096
+        self.state["form_blocks"][0]["content"] = "PRIVATE-CONTENT"
+        limits = []
+        real_client = httpx.Client
+
+        def respond(request):
+            limit = json.loads(request.content)["options"]["num_predict"]
+            limits.append(limit)
+            return httpx.Response(
+                200,
+                json={
+                    "done": True,
+                    "done_reason": "length",
+                    "prompt_eval_count": 500,
+                    "eval_count": limit,
+                    "message": {"content": "PRIVATE-RESPONSE"},
+                },
+            )
+
+        def client_factory(**kwargs):
+            return real_client(**kwargs, transport=httpx.MockTransport(respond))
+
+        with self.assertLogs(
+            "app.services.llm.ljh.doc_draft_workflow", level="WARNING"
+        ) as captured, patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm",
+            return_value=self.llm,
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=client_factory,
+        ):
+            with self.assertRaises(ToolFailure) as raised:
+                extract_form_fields_node(self.state)
+
+        self.assertEqual(limits, [512, 1024])
+        self.assertEqual(raised.exception.result.error.code, "result_too_large")
+        self.assertIn("재시도해도", raised.exception.result.error.message)
+        output = "\n".join(captured.output)
+        self.assertIn("retry_stop=retry_exhausted", output)
+        self.assertIn("max_output_tokens=1024", output)
+        self.assertNotIn("PRIVATE-CONTENT", output)
+        self.assertNotIn("PRIVATE-RESPONSE", output)
+
+    def test_output_retry_requires_verified_context_capacity(self):
+        real_client = httpx.Client
+        for context, output_limit, prompt_tokens, expected_stop in (
+            (2048, 512, None, "prompt_tokens_unavailable"),
+            (2048, 512, 1500, "insufficient_context"),
+            (4096, 2048, 500, "retry_cap_reached"),
+        ):
+            with self.subTest(expected_stop=expected_stop):
+                self.llm.context = context
+                self.llm.max_output_tokens = output_limit
+                requests = []
+
+                def respond(request):
+                    requests.append(request)
+                    return httpx.Response(
+                        200,
+                        json={
+                            "done": True,
+                            "done_reason": "length",
+                            "prompt_eval_count": prompt_tokens,
+                            "message": {"content": '{"fields":['},
+                        },
+                    )
+
+                def client_factory(**kwargs):
+                    return real_client(**kwargs, transport=httpx.MockTransport(respond))
+
+                with self.assertLogs(
+                    "app.services.llm.ljh.doc_draft_workflow", level="ERROR"
+                ) as captured, patch(
+                    "app.services.llm.ljh.doc_draft_workflow.get_agent_llm",
+                    return_value=self.llm,
+                ), patch(
+                    "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+                    side_effect=client_factory,
+                ):
+                    with self.assertRaises(ToolFailure) as raised:
+                        extract_form_fields_node(self.state)
+
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(raised.exception.result.error.code, "result_too_large")
+                self.assertIn(f"retry_stop={expected_stop}", "\n".join(captured.output))
+
+    def test_output_retry_is_limited_by_remaining_context(self):
+        self.llm.context = 2048
+        limits = []
+        real_client = httpx.Client
+
+        def respond(request):
+            limit = json.loads(request.content)["options"]["num_predict"]
+            limits.append(limit)
+            return httpx.Response(
+                200,
+                json={
+                    "done": True,
+                    "done_reason": "length" if len(limits) == 1 else "stop",
+                    "prompt_eval_count": 1300,
+                    "message": {"content": '{"fields":[]}'},
+                },
+            )
+
+        def client_factory(**kwargs):
+            return real_client(**kwargs, transport=httpx.MockTransport(respond))
+
+        with self.assertLogs(
+            "app.services.llm.ljh.doc_draft_workflow", level="WARNING"
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm",
+            return_value=self.llm,
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=client_factory,
+        ):
+            result = extract_form_fields_node(self.state)
+
+        self.assertEqual(limits, [512, 620])
+        self.assertEqual(result["form_field_extraction_status"], "no_fields")
+
+    def test_output_limited_single_row_splits_columns_with_full_row_context(self):
+        row = ["회사명", "", "대표자", "", "주소", "", "비고"]
+        rows = [["참고"] for _ in range(7)]
+        rows[4] = row
+        self.state["form_blocks"][0].update(
+            block_type="table",
+            content="table",
+            table_data={"rows": rows},
+            source_locator={"table_index": 0},
+        )
+        self.state["context"] = AgentContext(
+            user_id=uuid4(),
+            announcement_id="test-announcement",
+            conversation_id=uuid4(),
+            request_id=uuid4(),
+        )
+        self.llm.context = 4096
+        requests = []
+        real_client = httpx.Client
+
+        def respond(request):
+            payload = json.loads(request.content)
+            prompt = payload["messages"][1]["content"]
+            block = json.loads(prompt.split("신청서 블록:\n", 1)[1])["blocks"][0]
+            requests.append(block)
+            row_offset = block["row_offset"]
+            target_in_range = row_offset <= 4 < row_offset + len(block["rows"])
+            start = block.get("column_start", 0)
+            end = block.get("column_end", len(row))
+            limited = target_in_range and (
+                len(block["rows"]) > 1 or end - start > 2
+            )
+            fields = []
+            if target_in_range and not limited:
+                self.assertEqual(block["rows"], [row])
+                fields = [
+                    {
+                        "label": row[column - 1],
+                        "writing_rules": [],
+                        "required": None,
+                        "value_status": "blank",
+                        "existing_value": None,
+                        "source_block_indexes": [0],
+                        "target_block_index": 0,
+                        "target_row": 4,
+                        "target_column": column,
+                    }
+                    for column in (1, 3, 5)
+                    if start <= column < end
+                ]
+            return httpx.Response(
+                200,
+                json={
+                    "done": True,
+                    "done_reason": "length" if limited else "stop",
+                    "message": {"content": json.dumps({"fields": fields})},
+                },
+            )
+
+        def client_factory(**kwargs):
+            return real_client(**kwargs, transport=httpx.MockTransport(respond))
+
+        with self.assertLogs(
+            "app.services.llm.ljh.doc_draft_workflow", level="WARNING"
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm",
+            return_value=self.llm,
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=client_factory,
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow._MAX_FORM_CHUNK_REFINEMENTS", 2
+        ):
+            result = extract_form_fields_node(self.state)
+
+        fields = result["form_fields"]
+        self.assertEqual(
+            [field["field_label"] for field in fields], ["회사명", "대표자", "주소"]
+        )
+        self.assertEqual(
+            [(field["fill_target"]["row"], field["fill_target"]["column"]) for field in fields],
+            [(4, 1), (4, 3), (4, 5)],
+        )
+        column_requests = [block for block in requests if "column_start" in block]
+        self.assertTrue(column_requests)
+        self.assertTrue(all(block["rows"] == [row] for block in column_requests))
+        self.assertTrue(
+            any(block["column_start"] == 0 and block["column_end"] == 3 for block in column_requests)
+        )
+
+    def test_column_fragment_rejects_fields_without_owned_cell(self):
+        self.state["form_blocks"][0].update(
+            block_type="table",
+            table_data={"rows": [["회사명", "", "대표자", ""]]},
+        )
+        self.state["context"] = AgentContext(
+            user_id=uuid4(),
+            announcement_id="test-announcement",
+            conversation_id=uuid4(),
+            request_id=uuid4(),
+        )
+        real_client = httpx.Client
+
+        for invalid_column in (None, 3):
+            with self.subTest(invalid_column=invalid_column):
+                def respond(request):
+                    payload = json.loads(request.content)
+                    prompt = payload["messages"][1]["content"]
+                    block = json.loads(prompt.split("신청서 블록:\n", 1)[1])["blocks"][0]
+                    limited = "column_start" not in block
+                    field = {
+                        "label": "대표자",
+                        "writing_rules": [],
+                        "required": None,
+                        "value_status": "blank",
+                        "existing_value": None,
+                        "source_block_indexes": [0],
+                        "target_block_index": 0,
+                        "target_row": 0,
+                        "target_column": invalid_column,
+                    }
+                    return httpx.Response(
+                        200,
+                        json={
+                            "done": True,
+                            "done_reason": "length" if limited else "stop",
+                            "message": {"content": json.dumps({"fields": [field]})},
+                        },
+                    )
+
+                def client_factory(**kwargs):
+                    return real_client(**kwargs, transport=httpx.MockTransport(respond))
+
+                with self.assertLogs(
+                    "app.services.llm.ljh.doc_draft_workflow", level="WARNING"
+                ), patch(
+                    "app.services.llm.ljh.doc_draft_workflow.get_agent_llm",
+                    return_value=self.llm,
+                ), patch(
+                    "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+                    side_effect=client_factory,
+                ):
+                    with self.assertRaises(ToolFailure) as raised:
+                        extract_form_fields_node(self.state)
+
+                self.assertEqual(raised.exception.result.error.code, "unavailable")
+                self.assertIn("표 셀", raised.exception.result.error.message)
+
+    def test_output_limited_logs_when_refinement_limit_is_reached(self):
+        self.state["form_blocks"] = [
+            {
+                **self.state["form_blocks"][0],
+                "block_index": index,
+                "content": "\n".join(f"line {line}" for line in range(8)),
+            }
+            for index in range(4)
+        ]
+        self.state["context"] = AgentContext(
+            user_id=uuid4(),
+            announcement_id="test-announcement",
+            conversation_id=uuid4(),
+            request_id=uuid4(),
+        )
+
+        with self.assertLogs(
+            "app.services.llm.ljh.doc_draft_workflow", level="ERROR"
+        ) as captured:
+            with self.assertRaises(ToolFailure):
+                self.run_extraction([], done_reason="length")
+
+        output = "\n".join(captured.output)
+        self.assertIn("refinement_depth=4 stop_reason=refinement_limit", output)
+        self.assertIn('"line_count": 2', output)
 
     def test_output_limited_table_chunk_is_split_and_row_offsets_are_preserved(self):
         rows = [[f"항목 {index}", ""] for index in range(12)]
