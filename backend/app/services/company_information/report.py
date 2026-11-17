@@ -119,6 +119,9 @@ def render_requirements(requirements, sources, repeated=frozenset()):
             if not strip_repeated(part.get('quote', ''), repeated):
                 continue
             source = sources.get(str(part.get('source_id')), {})
+            if isinstance(source, list):
+                # A paragraph may hold several cited ranges: use the one containing the quote.
+                source = next((r for r in source if part.get('quote', '') in r.get('text', '')), source[0] if source else {})
             paragraph = strip_repeated(source.get('text', ''), repeated)
             quote = expand_quote(paragraph, part.get('quote', ''))
             where = source.get('document_name', '업로드 자료')

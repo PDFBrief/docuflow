@@ -113,11 +113,14 @@ class APITests(unittest.TestCase):
             self.assertEqual(db.scalar(select(func.count()).select_from(Unit).where(Unit.document_id==job)),1)
         state=self.client.get(self.url).json();self.assertTrue(state['incomplete']);self.assertFalse(state['readyForDraft'])
         content=self.client.get(self.url+'/'+str(job)+'/result')
-        self.assertEqual(content.status_code,200);self.assertIn(WARNING,content.json()['content'])
-        self.assertIn(payload['units'][0]['body'],content.json()['content'])
+        self.assertEqual(content.status_code,200);self.assertEqual(content.json()['warning'],WARNING)
+        # The failure is named; unverified candidates are kept as data but not shown as A content.
+        self.assertIn('중단 단계: rerank, 오류: ReadTimeout',content.json()['content'])
+        self.assertNotIn(payload['units'][0]['body'],content.json()['content'])
+        self.assertIn('근거로 확인된 회사 자료가 없습니다',content.json()['content'])
         download=self.client.get(self.url+'/'+str(job)+'/result.md')
         self.assertEqual(download.status_code,200);self.assertIn('attachment',download.headers['content-disposition'])
-        self.assertIn(WARNING,download.text)
+        self.assertIn('생성 중 오류로 중단되었습니다',download.text)
         self.assertEqual(self.client.post(self.url+'/search',json={'embedding':[1.,0.],'model':'fixture'}).status_code,409)
         self.active=self.other
         self.assertEqual(self.client.get(self.url+'/'+str(job)+'/result').status_code,404)
@@ -138,7 +141,8 @@ class APITests(unittest.TestCase):
         state=self.client.get(self.url).json()
         self.assertEqual(state['status'],'failed');self.assertEqual(state['unitCount'],1)
         result=self.client.get(self.url+'/'+state['id']+'/result').json()
-        self.assertIn(body,result['content']);self.assertTrue(result['incomplete'])
+        self.assertNotIn(body,result['content']);self.assertTrue(result['incomplete'])
+        self.assertIn('생성 중 오류로 중단되었습니다',result['content'])
 
     def test_budget_partial_is_terminal_review_and_searchable(self):
         from app.services.company_information.partial import BUDGET_WARNING

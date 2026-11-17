@@ -158,7 +158,7 @@ def publish(db,identifier,token,payload,evidence):
     _,digest=snapshot(db,prep)
     if digest!=job.snapshot_hash:
         job.status='superseded';job.finished_at=now();job.locked_by=None;return False
-    from app.services.company_information.payload import valid_embedding,digest as input_digest
+    from app.services.company_information.payload import valid_embedding,digest as input_digest,span_text,span_embedding_text
     valid_versions={x['version_id'] for x in job.snapshot['company']}
     missing=[]
     requirements=list(payload.get('selection_validation',{}).get('requirements',[]))
@@ -177,9 +177,14 @@ def publish(db,identifier,token,payload,evidence):
         if len(refs)!=1 or unit['body']!=refs[0]['text'] or unit['context']!=refs[0]['context']:
             raise ValueError('A content must equal its original source and context')
         original=db.get(DocumentParagraph,UUID(refs[0]['paragraph_id']))
-        if original is None or str(original.version_id)!=str(refs[0]['version_id']) or original.content!=unit['body'] or original.embedding_text!=unit['context']:
+        # A unit is the whole original paragraph, or exact cited ranges of it.
+        spans=[tuple(s) for s in refs[0]['source_spans']] if refs[0].get('source_spans') else None
+        if original is not None and spans is not None and any(not 0<=s<e<=len(original.content) for s,e in spans):
+            raise ValueError('Cited range lies outside the stored original paragraph')
+        expected_body=None if original is None else original.content if spans is None else span_text(original.content,spans)
+        if original is None or str(original.version_id)!=str(refs[0]['version_id']) or expected_body!=unit['body'] or original.embedding_text!=unit['context']:
             raise ValueError('Published A does not match the stored original paragraph')
-        expected_input=original.embedding_text if original.content in original.embedding_text else original.content+'\n'+original.embedding_text
+        expected_input=span_embedding_text(original.content,original.embedding_text,spans)
         if unit['embedding_text']!=expected_input:raise ValueError('A vector input differs from the original context')
         source_doc=next((s['document_id'] for s in job.snapshot['company'] if s['version_id']==str(original.version_id)),None)
         if str(refs[0]['document_id'])!=source_doc:raise ValueError('Source document/version mismatch')
@@ -345,6 +350,12 @@ def search_units(db,owner,announcement,query_vector,model,limit=5):
                   'sourceRefs':u.source_refs,'requirementLinks':u.requirement_links} for u,score in rows]}
 
 
+STAGE_LABELS={'loading':'문서·임베딩 데이터 준비','outline':'공고 요구사항 추출','requirements':'공고 요구사항 추출',
+    'screening':'요구사항 사전 판정','requirement_check':'요구사항 사전 판정','validation':'근거 판정','coverage':'근거 판정',
+    'coverage_check':'근거 판정','evidence_check':'근거 독립 검증','embedding':'검색문 임베딩','retrieval':'회사 원문 검색',
+    'assembly':'결과 구성','storage':'결과 저장','generation':'생성'}
+
+
 def result_view(db,owner,announcement,identifier):
     prep=owned_preparation(db,owner,announcement)
     job=db.scalar(select(A).where(A.id==identifier,A.owner_id==owner,A.preparation_id==prep.id))
@@ -354,7 +365,11 @@ def result_view(db,owner,announcement,identifier):
     units=db.scalars(select(Unit).where(Unit.document_id==job.id,Unit.owner_id==owner).order_by(Unit.position)).all()
     diagnostic=job.diagnostics or {}
     lines=['# 회사정보 A — 미완성 결과' if job.status in ('failed','needs_review') else '# 회사정보 A']
-    if job.status=='failed':lines.extend(['',WARNING,''])
+    if job.status=='failed':
+        failure=diagnostic.get('generation_failure') or {}
+        stage=STAGE_LABELS.get(failure.get('stage'),failure.get('stage') or '알 수 없는 단계')
+        lines.extend(['',f"생성 중 오류로 중단되었습니다 (중단 단계: {stage}, 오류: {failure.get('error_type','알 수 없음')}). "
+                      '아래에는 오류 전까지 공고 항목의 근거로 확인된 내용만 담았습니다. 다시 생성하면 확인한 항목은 건너뛰고 이어서 진행합니다.',''])
     elif job.status!='ready':lines.extend(['',diagnostic.get('incomplete_reason',{}).get('message','일부 처리가 완료되지 않은 문서입니다.') if diagnostic.get('incomplete_reason') else '일부 처리가 완료되지 않은 문서입니다.',''])
     from app.services.company_information.report import render_requirements,has_requirement_records,repeated_lines,strip_repeated
     # Page headers/footers are found from each cited document's own repeated lines.
@@ -368,21 +383,29 @@ def result_view(db,owner,announcement,identifier):
     by_requirement=diagnostic.get('selection_validation',{}).get('policy')=='bounded-v1' and has_requirement_records(job.requirements or [])
     if by_requirement:
         # One section per notice requirement, quoting only the cited lines.
-        sources={str(ref.get('paragraph_id')):ref for ref in refs}
+        sources={}
+        for ref in refs:sources.setdefault(str(ref.get('paragraph_id')),[]).append(ref)
         lines.extend(render_requirements(job.requirements,sources,repeated))
         seen.update(str(part.get('source_id')) for r in job.requirements for part in r.get('parts',[]))
+    shown=0
     for unit in units:
-        # Bounded reports already quote the cited lines; other units keep the full paragraph.
+        # Bounded reports already quote the cited lines; other units are shown once.
         if by_requirement and all(str(ref.get('paragraph_id')) in seen for ref in unit.source_refs):continue
         verified=any(link.get('verification_status')=='verified' for link in unit.requirement_links)
+        # Unverified retrieval candidates are kept as data for review, not shown as A content.
+        if not verified and job.status=='failed':continue
+        body=strip_repeated(unit.content,repeated)
+        if not body:continue
         name=unit.source_refs[0].get('document_name','확보한 원문') if unit.source_refs else '확보한 원문'
-        lines.extend(['', '## '+name+(' — 검증된 근거' if verified else ' — 미검증 후보'),'',strip_repeated(unit.content,repeated)])
+        lines.extend(['', '## '+name+(' — 검증된 근거' if verified else ' — 미검증 후보'),'',body]);shown+=1
         seen.update(str(ref.get('paragraph_id')) for ref in unit.source_refs)
-    for ref in diagnostic.get('unfinished_sources',[]):
-        if str(ref['paragraph_id']) in seen:continue
-        lines.extend(['','## '+ref['document_name']+' — 미검증 후보','',strip_repeated(ref['text'],repeated)]);seen.add(str(ref['paragraph_id']))
-    if not units and not diagnostic.get('unfinished_sources') and not by_requirement:
-        lines.extend(['','오류 발생 전까지 저장된 회사 원문이 없습니다.'])
+    if job.status!='failed':
+        for ref in diagnostic.get('unfinished_sources',[]):
+            body=strip_repeated(ref['text'],repeated)
+            if str(ref['paragraph_id']) in seen or not body:continue
+            lines.extend(['','## '+ref['document_name']+' — 미검증 후보','',body]);seen.add(str(ref['paragraph_id']));shown+=1
+    if not shown and not by_requirement:
+        lines.extend(['','오류 전까지 공고 항목의 근거로 확인된 회사 자료가 없습니다.' if job.status=='failed' else '저장된 회사 원문이 없습니다.'])
     return {'id':str(job.id),'status':job.status,'incomplete':job.status!='ready','content':'\n'.join(lines),
             'warning':WARNING if job.status=='failed' else (diagnostic.get('incomplete_reason') or {}).get('message'),'unitCount':job.unit_count,
             'failure':diagnostic.get('generation_failure')}
