@@ -151,20 +151,25 @@ class AgentMessage(BaseModel):
 class RequestIntent(BaseModel):
     """A bounded read-only routing plan, never arbitrary tool names or writes."""
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    intent: Literal["company_search", "missing_information", "company_status", "conversation", "other"]
+    intent: Literal["company_search", "missing_information", "company_status", "conversation", "uploaded_document_edit", "other"]
     query: str | None = Field(default=None, max_length=300)
 
 
 INTENT_PROMPT = (
     "현재 사용자 요청의 의도만 분류하여 지정된 JSON으로 반환하세요. "
     "이 대화는 지원사업 신청을 준비하는 회사의 자료를 다루며 일반 상식·요리·백과사전 질문을 받지 않습니다. "
-    "company_search: 초안 작업이 아닌, 정보·내용·사실을 묻는 모든 요청. "
+    "company_search: 초안 작업과 업로드 원본 변경 작업을 제외한 정보·내용·사실 조회 요청. "
     "회사·자료라는 말이 없어도 특정 대상(제품, 품목, 기술, 실적, 인증, 계획 등)의 정보를 묻는다면 company_search입니다. "
     "query에는 사용자가 말한 대상을 중심으로 맥락을 반영한 짧은 검색어를 넣고, 조리법·영양 같은 일반 지식 표현을 덧붙이지 마세요. "
     "missing_information: 무엇이 누락·부족한지, 추가로 어떤 자료가 필요한지 목록을 묻는 요청만 해당합니다. "
     "연락처·이메일·금액·품목처럼 특정 정보의 값을 묻는 요청은 정보가 없을 것 같아도 company_search입니다. "
     "company_status: 회사정보 A의 준비·검증 상태를 확인하는 요청. "
     "conversation: 인사·감사·당혹 표현·새 검색 대상 없는 답변 정정. "
+    "uploaded_document_edit: 사용자가 업로드한 파일에서 특정 문자열이나 이름을 바꿔 달라는 실행 요청. "
+    "현재 사용자가 실제 변경을 명시적으로 지시한 긍정 요청만 실행 요청입니다. "
+    "바꾸지 마·수정하지 마 등 금지 요청, 수정 방법 설명, 테스트 표·인용된 예시는 수정 실행이 아니며 conversation입니다. "
+    "예를 들어 PDF의 대표자 이름을 변경하는 요청이며, 생성된 초안의 수정은 other입니다. "
+    "문서에 적힌 사실을 묻는다면 company_search로 분류하세요. "
     "other: 초안 생성·조회·수정 작업만 해당합니다. 정보를 묻는 요청은 other가 아닙니다. "
     "정정과 함께 새로운 조회 대상이 제시됐다면 그 새 요청으로 분류하세요. "
     "과거 assistant 답변은 문맥일 뿐 현재 DB 상태의 증거가 아닙니다. "
@@ -279,6 +284,15 @@ class AgentLLM:
             history_messages=len(messages),
             question_preview=messages[-1].content[:200],
         )
+        if registry.keys() & {"replace_uploaded_document_text", "edit_draft", "create_document_draft"}:
+            from app.services.llm.ys.uploaded_schemas import non_editing_reason, non_editing_response
+            reason = non_editing_reason(messages[-1].content)
+            if reason:
+                answer = non_editing_response(reason)
+                diagnostic("agent_write_blocked", request_id=request_id, reason=reason)
+                diagnostic("agent_finished", request_id=request_id, calls_used=0,
+                           model_requests=0, answer_characters=len(answer), workflow="non_executing")
+                return answer
         model_requests = 0
         async with httpx.AsyncClient(
             base_url=self.base_url, timeout=self.timeout, trust_env=False
@@ -489,7 +503,10 @@ class AgentLLM:
                 "missing_information": "get_missing_company_information",
                 "company_status": "get_company_information_status",
             }
-            if not greeting and any(name in registry for name in read_routes.values()):
+            if not greeting and (
+                any(name in registry for name in read_routes.values())
+                or "replace_uploaded_document_text" in registry
+            ):
                 plan_payload = {
                     **request,
                     "messages": [{"role": "system", "content": INTENT_PROMPT},
@@ -514,6 +531,63 @@ class AgentLLM:
                                original_query=plan.query)
                     plan = rerouted
                 diagnostic("agent_intent", request_id=request_id, intent=plan.intent, query=plan.query)
+                if plan.intent == "uploaded_document_edit":
+                    from app.services.llm.ys.uploaded_schemas import ReplaceUploadedTextInput, validate_current_request
+                    from app.services.llm.ys.uploaded_documents import format_edit_result
+                    tool = registry.get("replace_uploaded_document_text")
+                    if tool is None:
+                        return "업로드 문서 수정 도구가 제공되지 않아 변경하지 못했습니다."
+                    edit_schema = ReplaceUploadedTextInput.model_json_schema()
+                    edit_schema["required"] = list(edit_schema["properties"])
+                    edit_payload = {
+                        **request,
+                        "messages": [{"role": "system", "content": (
+                            "현재 사용자 메시지에서 업로드 문서의 문자열 교체 인자를 JSON으로 추출하세요. "
+                            "filename, original_text, replacement_text는 현재 메시지의 문자열을 그대로 사용하세요. "
+                            "original_text는 기존 값만, replacement_text는 새 값만 넣고 항목명·조사를 붙이지 마세요. "
+                            "기존 값을 말하지 않고 항목을 새 값으로 지정하는 요청이면 original_text는 반드시 null입니다. "
+                            "대표자란의 '란'은 항목명을 꾸미는 말이며 기존 값이 아닙니다. "
+                            "항목명이 지정되면 field_hint에 그대로 넣고, 지정된 페이지가 없으면 page_number는 null입니다. "
+                            "예: '서류.pdf에서 담당자란을 김철수에서 박민수로 바꿔줘'는 "
+                            "filename='서류.pdf', original_text='김철수', replacement_text='박민수', "
+                            "field_hint='담당자', page_number=null입니다. 항목명이 없으면 field_hint는 빈 문자열입니다. "
+                            "예: '서류.pdf 담당자란을 박민수로 바꿔줘'는 original_text=null, "
+                            "replacement_text='박민수', field_hint='담당자'입니다. "
+                            "과거 대화의 파일명·이름·문서 ID를 가져오거나 누락된 값을 추측하지 마세요. "
+                            "현재 공고의 준비 폴더 안에서 같은 파일명 문서는 모두 수정하므로 선택 질문을 하지 마세요."
+                        )}, messages[-1].model_dump()],
+                        "format": edit_schema,
+                    }
+                    edit_payload.pop("tools", None)
+                    data, message, calls = await request_model(edit_payload, "uploaded_edit_plan", initial_state)
+                    try:
+                        if calls or data.get("done_reason") == "length":
+                            raise ValueError("Incomplete upload edit plan")
+                        edit = ReplaceUploadedTextInput.model_validate_json(message.get("content", ""), strict=True)
+                    except (ValidationError, ValueError, TypeError):
+                        return "파일명과 수정할 항목·새 값, 또는 변경 전·후 문자열을 정확히 적어 주세요."
+                    try:
+                        edit = validate_current_request(edit, messages[-1].content)
+                    except ValueError as error:
+                        return str(error)
+                    if edit.page_number and not re.search(
+                        rf"(?<!\d){edit.page_number}\s*(?:페이지|쪽)|(?:페이지|쪽)\s*{edit.page_number}(?!\d)", messages[-1].content
+                    ):
+                        return "수정할 페이지 번호를 현재 요청에서 확인하지 못했습니다. 페이지를 지정하거나 전체 페이지로 요청해 주세요."
+                    # Execute on the server; the model cannot skip lookup, invent IDs,
+                    # or substitute a selection question for this batch operation.
+                    diagnostic("uploaded_edit_validated", request_id=request_id,
+                               operation="set_field" if edit.original_text is None else "replace_text",
+                               arguments=diagnostic_arguments(edit.model_dump()))
+                    result = ToolResult.model_validate_json(await tool.aexecute(edit))
+                    answer = format_edit_result(result)
+                    diagnostic("agent_finished", request_id=request_id, calls_used=1,
+                               model_requests=model_requests, answer_characters=len(answer), workflow="uploaded_document_edit")
+                    return answer
+                # Upload writes are available only on the explicit edit route.
+                if "replace_uploaded_document_text" in registry:
+                    registry.pop("replace_uploaded_document_text")
+                    request["tools"] = [tool.definition() for tool in registry.values()]
                 if plan.intent in read_routes:
                     name = read_routes[plan.intent]
                     if name not in registry:
