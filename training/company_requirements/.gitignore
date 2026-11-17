@@ -1,0 +1,12 @@
+# Colab requirements fine-tuning artifacts
+__pycache__/
+*.pyc
+runs/
+*.gguf
+*.safetensors
+*.bin
+checkpoints/
+merged/
+adapter/
+annotations.jsonl
+config.json
