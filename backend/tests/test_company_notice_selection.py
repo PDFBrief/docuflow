@@ -1,5 +1,6 @@
 """Adaptive notice reading, shared notice-only results and requirement priority."""
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,7 +8,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 from app.services.company_information.builder import (
-    estimate_tokens, extract_requirements, select_notice_paragraphs)
+    estimate_tokens, extract_requirements, notice_char_budget, outline_batch_limit, select_notice_paragraphs)
 from app.services.company_information.bounded import prioritize_requirements
 
 
@@ -44,11 +45,27 @@ class SelectionTests(unittest.TestCase):
         self.assertTrue({'r5', 'r17', 'r30'} <= set(selected))  # most similar paragraphs
         self.assertEqual([r['id'] for r in result], [r['id'] for r in notices() if r['id'] in full + selected])
 
-    def test_without_an_outlier_or_with_two_attachments_everything_is_read(self):
+    def test_without_an_outlier_everything_is_read(self):
         rows = notices()[:3]
         self.assertTrue(all(r['selection'] == 'full' for r in select_notice_paragraphs(FakeConnection({}), rows, embed)))
+
+    def test_two_attachments_are_compared_and_the_long_one_is_read_selectively(self):
+        # The notice plus one huge reference attachment (e.g. an industry code table):
+        # with only two documents left the long one used to be read entirely.
+        vectors = {f'r{i}': [1., 0.] if i in (5, 17, 30) else [0., 1.] for i in range(40)}
         rows = [notices()[0]] + notices()[3:]
-        self.assertTrue(all(r['selection'] == 'full' for r in select_notice_paragraphs(FakeConnection({}), rows, embed)))
+        result = select_notice_paragraphs(FakeConnection(vectors), rows, embed)
+        self.assertEqual([r['id'] for r in result if r['selection'] == 'full'], ['notice'])
+        selected = [r['id'] for r in result if r['selection'] == 'selected']
+        self.assertEqual(len(selected), 4)
+        self.assertTrue({'r5', 'r17', 'r30'} <= set(selected))
+
+    def test_a_single_attachment_over_the_budget_is_read_selectively(self):
+        rows = notices()[3:]
+        result = select_notice_paragraphs(FakeConnection({}), rows, embed)
+        self.assertTrue(result)
+        self.assertTrue(all(r['selection'] == 'selected' for r in result))
+        self.assertLessEqual(sum(len(r['text']) for r in result), notice_char_budget())
 
     def test_similarity_failure_falls_back_to_keywords_without_reading_everything(self):
         def broken(_):
@@ -60,10 +77,43 @@ class SelectionTests(unittest.TestCase):
         self.assertIn(rows[10]['id'], selected)
         self.assertEqual(len(selected), 4)
 
-    def test_cap_limits_only_selected_paragraphs(self):
-        with patch.dict('os.environ', {'COMPANY_INFORMATION_NOTICE_MAX_CHARS': '1'}):
-            result = select_notice_paragraphs(FakeConnection({}), notices(), embed)
-        self.assertEqual([r['id'] for r in result], ['notice', 'form', 'consent'])
+    def test_short_attachments_over_the_budget_still_leave_room_for_long_ones(self):
+        # Short attachments that only overflow together compete by score; the best paragraph
+        # of a long attachment is no longer dropped because nothing was left for it.
+        rows = notices()[:3] + [dict(id=f'r{i}', document_id='d-report', text=f'시장 동향 {i} ' * 40)
+                                for i in range(40)]
+        vectors = {'r5': [1., 0.]}
+        with patch.dict('os.environ', {'COMPANY_INFORMATION_NOTICE_MAX_CHARS': '1800'}):
+            result = select_notice_paragraphs(FakeConnection(vectors), rows, embed)
+        ids = [r['id'] for r in result]
+        self.assertIn('r5', ids)
+        self.assertIn('notice', ids)            # keyword hit outranks the unrelated short ones
+        self.assertTrue(all(r['selection'] == 'selected' for r in result))
+        self.assertLessEqual(sum(len(r['text']) for r in result), 1800)
+
+    def test_real_batches_are_trimmed_to_the_time_target(self):
+        vectors = {f'r{i}': [1., 0.] for i in range(40)}
+        rows = [notices()[0]] + notices()[3:]
+        env = {'COMPANY_INFORMATION_OUTLINE_MAX_SECONDS': str(27*1.4*3),   # 3 batches
+               'COMPANY_INFORMATION_OUTLINE_CHARS_PER_BATCH': '100000'}  # characters never bind here
+        one_batch_per_row = lambda result, args: [[r] for r in result]
+        with patch.dict('os.environ', env), \
+                patch('app.services.company_information.builder.outline_batches', one_batch_per_row):
+            self.assertEqual(outline_batch_limit(), 3)
+            result = select_notice_paragraphs(FakeConnection(vectors), rows, embed, args=NS())
+        self.assertEqual(len(result), 3)
+        self.assertEqual(result[0]['id'], 'notice')   # full documents are kept
+
+    def test_budget_is_derived_from_the_time_target(self):
+        with patch.dict('os.environ', {}, clear=False):
+            for key in ('COMPANY_INFORMATION_OUTLINE_MAX_SECONDS', 'COMPANY_INFORMATION_OUTLINE_SECONDS_PER_BATCH',
+                        'COMPANY_INFORMATION_OUTLINE_SAFETY', 'COMPANY_INFORMATION_OUTLINE_CHARS_PER_BATCH',
+                        'COMPANY_INFORMATION_NOTICE_MAX_CHARS'):
+                os.environ.pop(key, None)
+            self.assertEqual(outline_batch_limit(), 15)            # 600 / (27 x 1.4)
+            self.assertEqual(notice_char_budget(), 15*2770)
+        with patch.dict('os.environ', {'COMPANY_INFORMATION_NOTICE_MAX_CHARS': '1234'}):
+            self.assertEqual(notice_char_budget(), 1234)
 
 
 class PriorityTests(unittest.TestCase):

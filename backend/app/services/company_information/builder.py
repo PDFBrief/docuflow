@@ -110,32 +110,69 @@ def merge_duplicate_notices(notices, threshold=0.5):
     return [row for row in notices if str(row['id']) not in dropped]
 
 
-def select_notice_paragraphs(connection, notices, embed):
-    """Read short attachments fully and only requirement-like parts of long ones.
+def outline_batch_limit():
+    """Requirement extraction batches that fit the time target.
 
-    A document is long relative to the same announcement's other attachments:
-    more than COMPANY_INFORMATION_NOTICE_LONG_RATIO (3) times their median length.
-    In a long document the top COMPANY_INFORMATION_NOTICE_LONG_SHARE (10%, at least 3)
-    paragraphs by similarity to requirement questions (keyword hits get a boost) are
-    read. COMPANY_INFORMATION_NOTICE_MAX_CHARS caps only the selected paragraphs.
+    COMPANY_INFORMATION_OUTLINE_MAX_SECONDS (600) / (SECONDS_PER_BATCH (27, measured mean on
+    qwen3:4b-instruct) x SAFETY (1.4, measured batches ranged 13-45s)) = 15 batches, so slow
+    batches in a row still end near the target instead of only the average case.
+    """
+    seconds = float(os.getenv('COMPANY_INFORMATION_OUTLINE_MAX_SECONDS', '600'))
+    per_batch = float(os.getenv('COMPANY_INFORMATION_OUTLINE_SECONDS_PER_BATCH', '27'))
+    safety = float(os.getenv('COMPANY_INFORMATION_OUTLINE_SAFETY', '1.4'))
+    return max(1, int(seconds // (per_batch*safety)))
+
+
+def notice_char_budget():
+    """Notice characters read for requirement extraction.
+
+    The batch limit times the measured characters per outline batch (2,770: 625,763 chars
+    became 226 batches). COMPANY_INFORMATION_NOTICE_MAX_CHARS, when set, overrides it.
+    The final count is checked with real batches when args are given.
+    """
+    explicit = os.getenv('COMPANY_INFORMATION_NOTICE_MAX_CHARS', '').strip()
+    if explicit:
+        return int(explicit)
+    per_batch = int(os.getenv('COMPANY_INFORMATION_OUTLINE_CHARS_PER_BATCH', '2770'))
+    return outline_batch_limit()*per_batch
+
+
+def select_notice_paragraphs(connection, notices, embed, args=None):
+    """Read short attachments fully and only requirement-like parts of the rest, within a budget.
+
+    The budget comes from the extraction time target (notice_char_budget). A document is
+    long when it alone exceeds the budget, or when it is more than
+    COMPANY_INFORMATION_NOTICE_LONG_RATIO (3) times the median length of the announcement's
+    other attachments (so two attachments are compared with each other too). Short
+    documents are read fully while together they fit the budget; if they do not, their
+    paragraphs compete for the budget like long ones. A long document offers its top
+    COMPANY_INFORMATION_NOTICE_LONG_SHARE (10%, at least 3) paragraphs by similarity to
+    requirement questions (keyword hits get a boost); the best of all offered paragraphs fill
+    what the full documents leave. With args, the real outline batches are built and the
+    lowest-scored selected paragraphs are dropped until they fit outline_batch_limit().
     Every row gets selection='full' or 'selected'; original order is preserved.
     """
+    if not notices:
+        return []
     ratio = float(os.getenv('COMPANY_INFORMATION_NOTICE_LONG_RATIO', '3'))
     share = float(os.getenv('COMPANY_INFORMATION_NOTICE_LONG_SHARE', '0.1'))
-    cap = int(os.getenv('COMPANY_INFORMATION_NOTICE_MAX_CHARS', '40000'))
+    cap = notice_char_budget()
     by_document = {}
     for row in notices:
         by_document.setdefault(str(row['document_id']), []).append(row)
     sizes = {key: sum(len(row['text']) for row in rows) for key, rows in by_document.items()}
     long_documents = set()
-    if len(by_document) > 2:
-        median = statistics.median(sizes.values())
-        long_documents = {key for key, size in sizes.items() if size > ratio*median}
-    if not long_documents:
+    for key, size in sizes.items():
+        others = [value for other, value in sizes.items() if other != key]
+        if size > cap or (others and size > ratio*statistics.median(others)):
+            long_documents.add(key)
+    short_chars = sum(size for key, size in sizes.items() if key not in long_documents)
+    full_documents = set(sizes) - long_documents if short_chars <= cap else set()
+    if not long_documents and full_documents:
         print('[공고 원문 선택] ' + json.dumps({'documents': len(sizes), 'long_documents': 0,
-              'chars': sum(sizes.values())}, ensure_ascii=False), flush=True)
+              'chars': short_chars, 'budget_chars': cap}, ensure_ascii=False), flush=True)
         return [{**row, 'selection': 'full'} for row in notices]
-    candidates = [row for key in long_documents for row in by_document[key]]
+    candidates = [row for key in by_document if key not in full_documents for row in by_document[key]]
     vectors, probes = {}, []
     try:
         probes = [embed(question) for question in REQUIREMENT_PROBES]
@@ -150,25 +187,43 @@ def select_notice_paragraphs(connection, notices, embed):
         similarity = max((cosine(vector, probe['embedding']) for probe in probes), default=0.) if vector else 0.
         return similarity + (0.05 if any(word in row['text'] for word in REQUIREMENT_KEYWORDS) else 0.)
     scored = []
-    for key in long_documents:
-        rows = by_document[key]
-        count = max(3, math.ceil(share*len(rows)))
-        scored.extend(sorted(((score(row), row) for row in rows), key=lambda item: -item[0])[:count])
-    full_chars = sum(size for key, size in sizes.items() if key not in long_documents)
-    remaining, selected = cap - full_chars, set()
+    for key in by_document:
+        if key in full_documents:
+            continue
+        rows = sorted(((score(row), row) for row in by_document[key]), key=lambda item: -item[0])
+        # Short documents that only overflow together offer every paragraph.
+        count = max(3, math.ceil(share*len(rows))) if key in long_documents else len(rows)
+        scored.extend(rows[:count])
+    full_chars = sum(sizes[key] for key in full_documents)
+    remaining, ranked = cap - full_chars, []
     for value, row in sorted(scored, key=lambda item: -item[0]):
         if len(row['text']) <= remaining:
-            selected.add(str(row['id'])); remaining -= len(row['text'])
-    result = []
-    for row in notices:
-        if str(row['document_id']) not in long_documents:
-            result.append({**row, 'selection': 'full'})
-        elif str(row['id']) in selected:
-            result.append({**row, 'selection': 'selected'})
+            ranked.append(row); remaining -= len(row['text'])
+    def assemble(chosen):
+        out = []
+        for row in notices:
+            if str(row['document_id']) in full_documents:
+                out.append({**row, 'selection': 'full'})
+            elif str(row['id']) in chosen:
+                out.append({**row, 'selection': 'selected'})
+        return out
+    limit, batches = outline_batch_limit(), None
+    result = assemble({str(row['id']) for row in ranked})
+    if args is not None:
+        # The character budget is an estimate; the real outline batches decide.
+        while True:
+            batches = len(outline_batches(result, args))
+            if batches <= limit or not ranked:
+                break
+            excess = math.ceil(len(ranked)*(batches-limit)/batches)
+            ranked = ranked[:len(ranked)-max(1, excess)]
+            result = assemble({str(row['id']) for row in ranked})
+    selected_count = sum(1 for r in result if r['selection'] == 'selected')
     print('[공고 원문 선택] ' + json.dumps({'documents': len(sizes), 'long_documents': len(long_documents),
-          'full_chars': full_chars, 'selected_paragraphs': len(selected),
+          'full_documents': len(full_documents), 'budget_chars': cap, 'batch_limit': limit,
+          'batches': batches, 'full_chars': full_chars, 'selected_paragraphs': selected_count,
           'selected_chars': sum(len(r['text']) for r in result if r['selection'] == 'selected'),
-          'skipped_paragraphs': len(candidates) - len(selected), 'similarity': bool(vectors)},
+          'skipped_paragraphs': len(candidates) - selected_count, 'similarity': bool(vectors)},
           ensure_ascii=False), flush=True)
     return result
 
@@ -500,18 +555,29 @@ def outline_options(rows):
     return result
 
 
-def extract_requirements(notices, args, generate, reviews, progress=None):
+def outline_payload(rows):
+    # Notice text is sent once, as quote options; sources carry only their IDs.
+    return {'announcement_sources':[{'id':row['id']} for row in rows],'quote_options':outline_options(rows)}
+
+
+def outline_schema(rows, args):
+    return schema_for('outline',[r['id'] for r in rows],args.chain_max_sections,
+        [q['id'] for q in outline_options(rows)])
+
+
+def outline_batches(notices, args):
     # Rows without any letter (page numbers, dates, table digits) can never yield a
     # requirement quote. Sending a batch of only such rows produces an empty
     # requirement_quote enum, which Ollama rejects with HTTP 400.
     minimal=[{k:row[k] for k in ('id','text')} for row in notices if any(c.isalpha() for c in row['text'])]
-    def payload(rows):
-        # Notice text is sent once, as quote options; sources carry only their IDs.
-        return {'announcement_sources':[{'id':row['id']} for row in rows],'quote_options':outline_options(rows)}
+    return fitted_batches('outline',minimal,outline_payload,lambda rows:outline_schema(rows,args),args)
+
+
+def extract_requirements(notices, args, generate, reviews, progress=None):
+    payload=outline_payload
     def schema(rows):
-        return schema_for('outline',[r['id'] for r in rows],args.chain_max_sections,
-            [q['id'] for q in outline_options(rows)])
-    batches=fitted_batches('outline',minimal,payload,schema,args)
+        return outline_schema(rows,args)
+    batches=outline_batches(notices,args)
     requirements=[];seen={};contexts=[]
     queue=list(batches);done=0
     while queue:
