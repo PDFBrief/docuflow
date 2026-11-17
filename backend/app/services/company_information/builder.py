@@ -295,11 +295,13 @@ def request_system(stage):
             '제목이나 관련 단어만 있는 것은 supported가 아니다. 원문에 없는 관계/자격/실적은 추론하지 않는다. '
             'supported/partial은 source_id와 그 출처 quote_options의 id를 quote에 제시한다. 원문 문구를 직접 쓰지 않는다. 조건·부정·계획·단위를 확인한다. '
             'not_found는 source_id와 quote를 빈 문자열로 둔다. 회사자료 전체에 없다는 결론은 내리지 않는다. '
-            'company_sources는 출처 ID와 문서명이고 회사 원문은 quote_options의 text에 있다(각 quote의 source_id가 출처다).',
+            'company_sources는 출처 ID와 문서명이고 회사 원문은 quote_options의 text에 있다(각 quote의 source_id가 출처다). '
+            'reason은 판단 근거를 한 문장(80자 이내)으로만 쓰고, not_found의 reason은 빈 문자열로 둔다.',
         'evidence_check': '독립 검수자다. 질문의 각 요구를 인용문과 전후 원문만으로 확인한다. 단어 유사성은 근거가 아니다. '
             '회사 주체, 관계, 기간, 수치, 단위, 부정, 계획과 실적을 보존해야 한다. 제목이나 작성 지시, 준비 필요 문장은 실제 보유 현황을 증명하지 않는다. '
             '요구가 계획·필요성·전략에 관한 것이면 원문에 명시된 해당 내용을 답으로 인정할 수 있다. 계획을 실적이나 확정 자격으로 바꾸지 않는다. '
-            'answers_question은 실제 답인지, all_parts_supported는 요구 전체가 충족되는지, context_preserved는 조건과 주체가 보존되는지 판정한다. 불확실하면 false다.',
+            'answers_question은 실제 답인지, all_parts_supported는 요구 전체가 충족되는지, context_preserved는 조건과 주체가 보존되는지 판정한다. 불확실하면 false다. '
+            'reason은 한 문장(80자 이내)으로만 쓴다.',
         'outline': '공고에서 신청 기업이 설명·입증·작성하도록 요구하는 내용을 applicant_requirement로 추출한다. '
                    '회사 현황·자격뿐 아니라 필요성, 문제, 추진 계획·일정·예산, 기술·시장 전략, 기대효과 등도 포함하며 고정 목록으로 제한하지 않는다. '
                    '회사정보와 자격만으로 검색 범위를 제한하지 않는다. 각 항목은 한 가지 구체적 작성 요구로 나눈다. '
@@ -361,7 +363,8 @@ def estimate_tokens(text):
     """
     # Measured for qwen3:4b-instruct on notice paragraphs: at most 0.88 tokens per
     # character overall and 0.66 per non-ASCII character when ASCII counts as 1.
-    factor = float(os.getenv('COMPANY_INFORMATION_TOKENS_PER_CHAR', '1.0'))
+    # 0.8 keeps about 20% headroom over that maximum (plus the fixed output reserve).
+    factor = float(os.getenv('COMPANY_INFORMATION_TOKENS_PER_CHAR', '0.8'))
     non_ascii = sum(1 for c in text if ord(c) > 127)
     return len(text) - non_ascii + non_ascii*factor
 

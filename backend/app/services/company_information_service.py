@@ -349,16 +349,33 @@ def result_view(db,owner,announcement,identifier):
     lines=['# 회사정보 A — 미완성 결과' if job.status in ('failed','needs_review') else '# 회사정보 A']
     if job.status=='failed':lines.extend(['',WARNING,''])
     elif job.status!='ready':lines.extend(['',diagnostic.get('incomplete_reason',{}).get('message','일부 처리가 완료되지 않은 문서입니다.') if diagnostic.get('incomplete_reason') else '일부 처리가 완료되지 않은 문서입니다.',''])
+    from app.services.company_information.report import render_requirements,has_requirement_records,repeated_lines,strip_repeated
+    # Page headers/footers are found from each cited document's own repeated lines.
+    refs=[ref for unit in units for ref in unit.source_refs]+list(diagnostic.get('unfinished_sources',[]))
+    versions={str(ref['version_id']) for ref in refs if ref.get('version_id')}
+    repeated=set()
+    for version in versions:
+        rows=db.execute(select(DocumentParagraph.page_number,DocumentParagraph.content).where(DocumentParagraph.version_id==UUID(version))).all()
+        repeated|=repeated_lines([(page,content) for page,content in rows])
     seen=set()
+    by_requirement=diagnostic.get('selection_validation',{}).get('policy')=='bounded-v1' and has_requirement_records(job.requirements or [])
+    if by_requirement:
+        # One section per notice requirement, quoting only the cited lines.
+        sources={str(ref.get('paragraph_id')):ref for ref in refs}
+        lines.extend(render_requirements(job.requirements,sources,repeated))
+        seen.update(str(part.get('source_id')) for r in job.requirements for part in r.get('parts',[]))
     for unit in units:
+        # Bounded reports already quote the cited lines; other units keep the full paragraph.
+        if by_requirement and all(str(ref.get('paragraph_id')) in seen for ref in unit.source_refs):continue
         verified=any(link.get('verification_status')=='verified' for link in unit.requirement_links)
         name=unit.source_refs[0].get('document_name','확보한 원문') if unit.source_refs else '확보한 원문'
-        lines.extend(['', '## '+name+(' — 검증된 근거' if verified else ' — 미검증 후보'),'',unit.content])
-        seen.update(ref.get('paragraph_id') for ref in unit.source_refs)
+        lines.extend(['', '## '+name+(' — 검증된 근거' if verified else ' — 미검증 후보'),'',strip_repeated(unit.content,repeated)])
+        seen.update(str(ref.get('paragraph_id')) for ref in unit.source_refs)
     for ref in diagnostic.get('unfinished_sources',[]):
-        if ref['paragraph_id'] in seen:continue
-        lines.extend(['','## '+ref['document_name']+' — 미검증 후보','',ref['text']]);seen.add(ref['paragraph_id'])
-    if not units and not diagnostic.get('unfinished_sources'):lines.extend(['','오류 발생 전까지 저장된 회사 원문이 없습니다.'])
+        if str(ref['paragraph_id']) in seen:continue
+        lines.extend(['','## '+ref['document_name']+' — 미검증 후보','',strip_repeated(ref['text'],repeated)]);seen.add(str(ref['paragraph_id']))
+    if not units and not diagnostic.get('unfinished_sources') and not by_requirement:
+        lines.extend(['','오류 발생 전까지 저장된 회사 원문이 없습니다.'])
     return {'id':str(job.id),'status':job.status,'incomplete':job.status!='ready','content':'\n'.join(lines),
             'warning':WARNING if job.status=='failed' else (diagnostic.get('incomplete_reason') or {}).get('message'),'unitCount':job.unit_count,
             'failure':diagnostic.get('generation_failure')}

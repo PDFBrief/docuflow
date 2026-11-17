@@ -19,7 +19,7 @@ def object_schema(fields):
 
 def requirement_schema(ids):
     return object_schema({'answer_kind':{'type':'string','enum':['applicant_response','company_fact','notice_rule','writing_instruction','heading','unreadable','ambiguous']},'valid':{'type':'boolean'},'question':{'type':'string','maxLength':300},'reason':{'type':'string','maxLength':300},
-        'required_parts':{'type':'array','maxItems':max(1,len(ids)),'items':{'type':'string','enum':ids}}})
+        'required_parts':{'type':'array','maxItems':6,'items':{'type':'string','enum':ids}}})
 
 
 def coverage_schema(ids, parts, quote_ids=None):
