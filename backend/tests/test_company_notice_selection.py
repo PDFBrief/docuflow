@@ -132,6 +132,30 @@ class OutlineSourceTests(unittest.TestCase):
                                       NS(generation_context=20000, chain_max_sections=8), generate, [])
         self.assertEqual(result[0]['notice_ids'], ['b'])
 
+    def test_invalid_answer_for_one_batch_is_retried_in_halves_not_fatal(self):
+        notices = [dict(id=i, text=f'{i} 문단: 수출 실적을 제출한다') for i in 'abcd']
+        seen = []
+        def generate(stage, payload, schema):
+            ids = [s['id'] for s in payload['announcement_sources']]
+            seen.append(ids)
+            if 'c' in ids:   # this paragraph always yields an unusable answer
+                raise ValueError('outline 응답 검증 실패: Incomplete model response')
+            return {'sections': [dict(category='applicant_requirement', title=f'T{i}', query='Q', notice_ids=[i],
+                    requirement_quote=next(q['id'] for q in payload['quote_options'] if q['source_id'] == i)) for i in ids]}
+        reviews = []
+        result = extract_requirements(notices, NS(generation_context=20000, chain_max_sections=8), generate, reviews)
+        self.assertEqual(sorted(r['title'] for r in result), ['Ta', 'Tb', 'Td'])
+        self.assertEqual(seen[0], ['a', 'b', 'c', 'd'])
+        self.assertIn(['c'], seen)
+        self.assertTrue(any(r['reason'] == 'notice_paragraph_skipped_after_invalid_answer' and r['notice_ids'] == ['c'] for r in reviews))
+
+    def test_transport_errors_still_fail_extraction(self):
+        def generate(stage, payload, schema):
+            raise TimeoutError('model server down')
+        with self.assertRaises(TimeoutError):
+            extract_requirements([dict(id='a', text='수출 실적을 제출한다')],
+                                 NS(generation_context=20000, chain_max_sections=8), generate, [])
+
 
 if __name__ == '__main__':
     unittest.main()

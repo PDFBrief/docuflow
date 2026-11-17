@@ -462,15 +462,33 @@ def extract_requirements(notices, args, generate, reviews, progress=None):
             [q['id'] for q in outline_options(rows)])
     batches=fitted_batches('outline',minimal,payload,schema,args)
     requirements=[];seen={};contexts=[]
-    for index,batch in enumerate(batches,1):
-        if progress:progress('requirements',index-1,len(batches))
-        print(f'[공고 요구사항 분석 {index}/{len(batches)}]',flush=True)
+    queue=list(batches);done=0
+    while queue:
+        batch=queue.pop(0)
+        total=done+len(queue)+1
+        if progress:progress('requirements',done,total)
+        done+=1
+        print(f'[공고 요구사항 분석 {done}/{total}]',flush=True)
         if not outline_options(batch):
             # A fragment split from a long row may still contain no quotable text.
             reviews.append({'reason':'notice_batch_without_quotable_text','notice_ids':[row['id'] for row in batch]})
             continue
-        answer=generate('outline',payload(batch),schema(batch))
-        validate_shape(answer,schema(batch))
+        try:
+            answer=generate('outline',payload(batch),schema(batch))
+            validate_shape(answer,schema(batch))
+        except ValueError as error:
+            from .budget import BudgetLimit
+            if isinstance(error,BudgetLimit):raise
+            # An unusable model answer (cut off, malformed) for one batch must not fail
+            # the whole A: the same input fails again at temperature 0, so the batch is
+            # retried in halves, and a single paragraph that still fails is recorded.
+            if len(batch)>1:
+                half=len(batch)//2
+                queue[0:0]=[batch[:half],batch[half:]]
+                reviews.append({'reason':'notice_batch_split_after_invalid_answer','notice_ids':[row['id'] for row in batch],'error':str(error)})
+            else:
+                reviews.append({'reason':'notice_paragraph_skipped_after_invalid_answer','notice_ids':[batch[0]['id']],'error':str(error)})
+            continue
         options={q['id']:q for q in outline_options(batch)}
         for item in answer['sections']:
             selected=options[item['requirement_quote']]
@@ -494,7 +512,7 @@ def extract_requirements(notices, args, generate, reviews, progress=None):
                 reviews.append({'reason':'duplicate_requirement_merged','item':item,'retained_title':existing['title']})
                 continue
             seen[key]=item;requirements.append(item)
-    if progress:progress('requirements',len(batches),len(batches))
+    if progress:progress('requirements',done,done)
     if not requirements:
         raise ValueError('공고 원문에서 근거가 연결된 회사정보 요구사항을 추출하지 못했습니다. outline 응답을 확인하세요.')
     positions={str(row['id']):i for i,row in enumerate(notices)}
