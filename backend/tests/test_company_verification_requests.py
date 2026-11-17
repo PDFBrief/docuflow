@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
-from app.services.company_information.bounded import fit_evidence_group
+from app.services.company_information.bounded import fit_evidence_group, rank_by_company_match
 from app.services.company_information.builder import run_chain
 from app.services.company_information.validation import requirement_schema
 from test_company_outline_chain import fixture
@@ -22,6 +22,20 @@ class SchemaTests(unittest.TestCase):
         schema = requirement_schema([f'P{i}' for i in range(1, 10)])
         self.assertEqual(schema['properties']['required_parts']['maxItems'], 6)
         self.assertIn('unreadable', schema['properties']['answer_kind']['enum'])
+
+
+class RankTests(unittest.TestCase):
+    def test_requirements_the_company_documents_match_come_first(self):
+        req = lambda name, notice, version: dict(title=name, notice_ids=[notice], notice_version_id=version)
+        requirements = [req('manual image size', 'm1', 'manual'), req('company name', 'f1', 'form'),
+                        req('form other', 'f2', 'form'), req('manual password', 'm2', 'manual')]
+        reports = [{'paragraph_matches': [
+            dict(owner_id='o', notice_paragraph_id='f1', notice_version_id='form', similarity=0.7, document_score=0.5),
+            dict(owner_id='o', notice_paragraph_id='m1', notice_version_id='manual', similarity=0.4, document_score=0.3),
+            dict(owner_id='x', notice_paragraph_id='m2', notice_version_id='manual', similarity=0.9, document_score=0.9)]}]
+        ranked = [r['title'] for r in rank_by_company_match(requirements, reports, 'o')]
+        # Paragraph match first, then the better matching document; another owner's matches are ignored.
+        self.assertEqual(ranked, ['company name', 'manual image size', 'form other', 'manual password'])
 
 
 class EvidenceGroupTests(unittest.TestCase):

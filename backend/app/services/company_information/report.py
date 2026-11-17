@@ -6,8 +6,9 @@ this module only decides what the person reads.
 import re
 
 STATUS_LABELS = {
-    'supported': '확인됨',
-    'partial': '일부 확인',
+    # "Evidence found", not "requirement met": the cited text may say an item is missing.
+    'supported': '근거 있음',
+    'partial': '일부 근거',
     'missing_evidence': '근거 없음',
     'budget_exhausted': '시간 한도로 미확인',
     'validation_error': '확인 중 오류',
@@ -59,6 +60,39 @@ def one_line(text, limit=160):
     return text if len(text) <= limit else text[:limit - 1] + '…'
 
 
+SENTENCE_END = re.compile(r'(?:다\.|[.!?])(?=\s|$)|\n\s*\n')
+
+
+def clean_cells(text):
+    """A form row repeats one placeholder per cell: '회사명 | (영문) | (영문)' -> '회사명 | (영문)'."""
+    if '|' not in text:
+        return text
+    cells = list(dict.fromkeys(c.strip() for c in text.split('|') if c.strip()))
+    return ' | '.join(cells)
+
+
+def expand_quote(paragraph, quote, limit=600):
+    """The whole sentence(s) around a cited line.
+
+    Quotes are single extracted lines, and PDF lines wrap mid-sentence. A table row is
+    already a complete unit; prose is widened to the surrounding sentence boundaries.
+    """
+    start = paragraph.find(quote) if paragraph and quote else -1
+    if start < 0:
+        return quote
+    end = start + len(quote)
+    line_start = paragraph.rfind('\n', 0, start) + 1
+    line_end = paragraph.find('\n', end); line_end = len(paragraph) if line_end < 0 else line_end
+    if '|' in paragraph[line_start:line_end]:
+        return paragraph[line_start:line_end]
+    stops = [m.end() for m in SENTENCE_END.finditer(paragraph)]
+    left = max([e for e in stops if e <= start], default=0)
+    right = min([e for e in stops if e >= end], default=len(paragraph))
+    if right - left > limit:
+        return paragraph[line_start:line_end]
+    return paragraph[left:right]
+
+
 def render_requirements(requirements, sources, repeated=frozenset()):
     """Markdown lines for bounded-v1 requirement records.
 
@@ -77,19 +111,26 @@ def render_requirements(requirements, sources, repeated=frozenset()):
         requirement = record.get('requirement', {})
         status = record.get('status')
         lines += ['', f"## {requirement.get('title') or '요구사항'} — {STATUS_LABELS.get(status, status)}"]
-        if requirement.get('requirement_quote'):
-            lines += ['', f"공고: {one_line(requirement['requirement_quote'])}"]
+        notice = clean_cells(requirement.get('requirement_quote', ''))
+        if notice:
+            lines += ['', f"공고: {one_line(notice)}"]
         quoted = []
         for part in record.get('parts', []):
-            quote = strip_repeated(part.get('quote', ''), repeated)
-            if not quote:
+            if not strip_repeated(part.get('quote', ''), repeated):
                 continue
             source = sources.get(str(part.get('source_id')), {})
+            paragraph = strip_repeated(source.get('text', ''), repeated)
+            quote = expand_quote(paragraph, part.get('quote', ''))
             where = source.get('document_name', '업로드 자료')
             if source.get('page_number') is not None:
                 where += f" {source['page_number']}쪽"
             mark = '' if part.get('status') == 'supported' else ' (일부)'
-            quoted.append(f"- {one_line(part.get('part', ''), 80)}{mark}: “{one_line(quote, 400)}” — {where}")
+            label = clean_cells(part.get('part', ''))
+            # The part is usually the notice line itself; repeating it adds nothing.
+            prefix = '' if ' '.join(label.split()) == ' '.join(notice.split()) else f'{one_line(label, 80)}{mark}: '
+            if not prefix and mark:
+                prefix = '(일부) '
+            quoted.append(f"- {prefix}“{one_line(clean_cells(quote), 600)}” — {where}")
         if quoted:
             lines += [''] + quoted
         elif STATUS_NOTES.get(status):
