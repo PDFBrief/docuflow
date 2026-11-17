@@ -66,6 +66,50 @@ REQUIREMENT_PROBES = (
 REQUIREMENT_KEYWORDS = ('제출', '자격', '요건', '평가', '작성', '서식', '신청서', '증빙', '선정', '기재')
 
 
+def _compact(text):
+    return ''.join(ch for ch in text if ch.isalnum())
+
+
+def _shingles(text, size=4):
+    compact = _compact(text)
+    return {compact[i:i+size] for i in range(max(1, len(compact)-size+1))} if compact else set()
+
+
+def merge_duplicate_notices(notices, threshold=0.5):
+    """Read an attachment that repeats another one (same notice as .hwpx and .pdf) once.
+
+    Text is compared by 4-character shingles of letters and digits only, so spacing,
+    table bars, line breaks and column order of each format do not matter. Measured on
+    a real notice: its .hwpx copy shares 0.86 of its shingles with the .pdf (0.58-0.99
+    per paragraph), while unrelated documents share at most 0.08. `threshold` (0.5)
+    sits in that gap. Attachments are compared largest first; one whose text is mostly
+    contained in larger kept attachments is a copy, and only its paragraphs that are not
+    contained (the parts only it has) are kept.
+    """
+    by_document = {}
+    for row in notices:
+        by_document.setdefault(str(row['document_id']), []).append(row)
+    size = lambda rows: sum(len(_compact(r['text'])) for r in rows)
+    # Compared by letters and digits only: one format's extra spacing must not make it 'larger'.
+    order = sorted(by_document, key=lambda key: -size(by_document[key]))
+    contained = lambda shingles, pool: len(shingles & pool) / len(shingles) if shingles else 0.
+    kept_shingles, dropped, merged = set(), set(), []
+    for key in order:
+        rows = by_document[key]
+        whole = set().union(*(_shingles(r['text']) for r in rows))
+        if kept_shingles and contained(whole, kept_shingles) >= threshold:
+            covered = [r for r in rows if contained(_shingles(r['text']), kept_shingles) >= threshold]
+            dropped.update(str(r['id']) for r in covered)
+            merged.append({'document': rows[0].get('document'), 'dropped_paragraphs': len(covered),
+                           'kept_paragraphs': len(rows)-len(covered)})
+        for row in rows:
+            if str(row['id']) not in dropped:
+                kept_shingles |= _shingles(row['text'])
+    if merged:
+        print('[공고 첨부 중복] ' + json.dumps(merged, ensure_ascii=False), flush=True)
+    return [row for row in notices if str(row['id']) not in dropped]
+
+
 def select_notice_paragraphs(connection, notices, embed):
     """Read short attachments fully and only requirement-like parts of long ones.
 
@@ -229,12 +273,19 @@ def model_request(stage, payload, schema, args):
     llm = get_llm()
     if os.getenv('COMPANY_INFORMATION_MODEL'):
         llm=replace(llm,model=os.environ['COMPANY_INFORMATION_MODEL'])
+    if stage=='outline' and os.getenv('COMPANY_INFORMATION_OUTLINE_MODEL'):
+        # A model trained for requirement extraction (training/company_requirements) is used
+        # for this stage only; every other stage keeps the general model.
+        llm=replace(llm,model=os.environ['COMPANY_INFORMATION_OUTLINE_MODEL'])
     if getattr(args, 'request_timeout_seconds', None):
         llm = replace(llm, timeout=args.request_timeout_seconds)
-    system = request_system(stage)
+    from . import chain
+    # Chain/critic prompts live in chain.py so the extraction contract stays fixed.
+    system = chain.SYSTEM[stage] if stage in chain.SYSTEM else request_system(stage)
     encoded = json.dumps(payload, ensure_ascii=False)
+    size = chain.request_size(stage, payload, schema) if stage in chain.SYSTEM else request_size(stage, payload, schema)
     # UTF-8 bytes conservatively bound input tokens, including schema and output reserve.
-    if request_size(stage, payload, schema) > args.generation_context:
+    if size > args.generation_context:
         raise ValueError(f'{stage}: 모델 입력을 분할할 수 없습니다. 컨텍스트 설정을 확인해 주세요.')
     key = hashlib.sha256(json.dumps(['requirements-coverage-v5', stage, system, payload, schema, llm.model,
                                    args.generation_context], sort_keys=True, ensure_ascii=False).encode()).hexdigest()

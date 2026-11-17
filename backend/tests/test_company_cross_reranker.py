@@ -8,6 +8,7 @@ from unittest.mock import patch
 from app.services.company_information import cross_reranker
 from app.services.company_information.builder import run_chain
 from test_company_outline_chain import fixture
+from chain_fixtures import CHAIN_STAGES, chain_answer
 
 
 class FakeModel:
@@ -77,8 +78,8 @@ class PipelineTests(unittest.TestCase):
                 hit = next((q for q in payload['quote_options'] if 'ANSWER' in q['text']), None)
                 return {'answers': [dict(part=payload['required_parts'][0], status='supported' if hit else 'not_found',
                         source_id=hit['source_id'] if hit else '', quote=hit['id'] if hit else '', reason='x')]}
-            if stage == 'evidence_check':
-                return dict(answers_question=True, all_parts_supported=True, context_preserved=True, reason='x')
+            if stage in CHAIN_STAGES:
+                return chain_answer(stage, payload)
             self.fail(stage)
         with tempfile.TemporaryDirectory() as folder:
             args = NS(output=Path(folder), bounded_validation=True, top_k=3, generation_context=20000, chain_max_sections=8,

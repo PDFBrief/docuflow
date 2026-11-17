@@ -2,7 +2,8 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
-from app.services.company_information.bounded import fit_evidence_group, rank_by_company_match
+from app.services.company_information.bounded import rank_by_company_match
+from chain_fixtures import CHAIN_STAGES, chain_answer
 from app.services.company_information.builder import run_chain
 from app.services.company_information.validation import requirement_schema
 from test_company_outline_chain import fixture
@@ -38,19 +39,37 @@ class RankTests(unittest.TestCase):
         self.assertEqual(ranked, ['company name', 'manual image size', 'form other', 'manual password'])
 
 
-class EvidenceGroupTests(unittest.TestCase):
-    def test_group_is_the_prefix_that_fits(self):
-        pending = [[dict(part=f'part{i}', status='supported', source_id='p', quote='가' * 1500, reason='r'),
-                    dict(id='p', document='d', text='가' * 1500)] for i in range(4)]
-        self.assertEqual(len(fit_evidence_group('질문', pending, NS(generation_context=100000))), 4)
-        small = fit_evidence_group('질문', pending, NS(generation_context=7000))
-        self.assertTrue(1 <= len(small) < 4)
+class PairedCandidateTests(unittest.TestCase):
+    def test_hierarchically_paired_paragraph_is_the_first_candidate(self):
+        reports, corpus = fixture()   # pairs notice paragraph n1 with company paragraph p1
+        notices = [dict(id='n1', version_id='nv', text='시험과 인증에 필요한 사업 내용을 설명한다.')]
+        first_sources = []
+
+        def generate(stage, payload, schema):
+            if stage == 'outline':
+                return {'sections': [dict(category='applicant_requirement', title='사업 내용', query='사업 내용',
+                                          notice_ids=['n1'], requirement_quote=payload['quote_options'][0]['id'])]}
+            if stage == 'requirement_check':
+                return dict(answer_kind='company_fact', valid=True, question='회사 사업 내용은?', reason='r', required_parts=['P1'])
+            if stage == 'coverage_check':
+                first_sources.append([s['id'] for s in payload['company_sources']])
+                return {'answers': [dict(part=payload['required_parts'][0], status='not_found', source_id='', quote='', reason='')]}
+            return chain_answer(stage, payload)
+
+        with tempfile.TemporaryDirectory() as folder:
+            args = NS(output=Path(folder), bounded_validation=True, top_k=3, generation_context=20000, chain_max_sections=8,
+                      validation_max_calls=12, validation_seconds=180, generation_attempts=2)
+            # The query vector favours p2; without the pair p1 would come second.
+            run_chain(reports, corpus, args, generate=generate,
+                      embed=lambda q: dict(model='fixture', dimensions=2, embedding=[0., 1.]), notice_corpus=notices)
+        self.assertEqual(first_sources[0][0], 'p1')
 
 
 class VerificationRequestTests(unittest.TestCase):
     def run_case(self, evidence_answer):
         reports, corpus = fixture()
         calls = []
+        calls_by_stage = {}
 
         def generate(stage, payload, schema):
             calls.append(stage)
@@ -67,8 +86,10 @@ class VerificationRequestTests(unittest.TestCase):
                 answers = [dict(part=part, status='supported', source_id=quotes[t]['source_id'], quote=quotes[t]['id'], reason='근거')
                            for t in ('신규 제품 시험 비용은 30만 원이다.',) if t in quotes]
                 return {'answers': answers or [dict(part=part, status='not_found', source_id='', quote='', reason='')]}
-            if stage == 'evidence_check':
-                return evidence_answer
+            if stage in CHAIN_STAGES:
+                calls_by_stage.setdefault(stage, 0)
+                calls_by_stage[stage] += 1
+                return chain_answer(stage, payload, **evidence_answer)
             self.fail(stage)
 
         with tempfile.TemporaryDirectory() as folder:
@@ -79,68 +100,25 @@ class VerificationRequestTests(unittest.TestCase):
         return result['selection_validation']['requirements'][0], calls
 
     def test_all_candidates_fit_one_coverage_request(self):
-        record, calls = self.run_case(dict(answers_question=True, all_parts_supported=True, context_preserved=True, reason='ok'))
+        record, calls = self.run_case(dict(accept=True))
         self.assertEqual(record['status'], 'supported')
         self.assertEqual(calls.count('coverage_check'), 1)
+        # Chain writes, the critic agent reviews: no separate per-quote evidence check.
+        self.assertEqual([c for c in calls if c in CHAIN_STAGES], ['draft_statements', 'critique_statements'])
+        self.assertEqual(record['statements'][0]['text'], '회사 원문에 따른 요약 문장')
 
     def test_rejected_evidence_is_not_published(self):
-        record, _ = self.run_case(dict(answers_question=False, all_parts_supported=False, context_preserved=True, reason='no'))
-        self.assertNotEqual(record['status'], 'supported')
+        record, _ = self.run_case(dict(accept=False))
+        self.assertEqual(record['status'], 'missing_evidence')
         self.assertEqual(record['parts'], [])
+        self.assertEqual(record['statements'], [])
 
-
-class EvidenceBatchTests(unittest.TestCase):
-    def run_batch(self, judgments):
-        from app.services.company_information import bounded
-        reports, corpus = fixture()
-        notices = [dict(id='n1', version_id='nv', text='주요 제품과 시험 비용을 적는다.\n주요 제품 |\n시험 비용 |')]
-        calls = []
-
-        def generate(stage, payload, schema):
-            calls.append(stage)
-            if stage == 'outline':
-                q = {o['text']: o['id'] for o in payload['quote_options']}
-                return {'sections': [dict(category='applicant_requirement', title='제품과 비용', query='제품 비용',
-                                          notice_ids=['n1'], requirement_quote=q['주요 제품과 시험 비용을 적는다.'])]}
-            if stage == 'requirement_check':
-                return dict(answer_kind='company_fact', valid=True, question='회사 제품과 시험 비용은?', reason='양식', required_parts=['P1'])
-            if stage == 'coverage_check':
-                quotes = {o['text']: o for o in payload['quote_options']}
-                part = payload['required_parts'][0]
-                # Two proposed answers for the same part from two sources.
-                return {'answers': [dict(part=part, status='supported', source_id=quotes[t]['source_id'], quote=quotes[t]['id'], reason='근거')
-                                    for t in ('포장 제품을 제조한다.', '신규 제품 시험 비용은 30만 원이다.') if t in quotes][:1]}
-            if stage == 'evidence_check_batch':
-                self.assertEqual(len(payload['checks']), 2)
-                return {'judgments': judgments}
-            if stage == 'evidence_check':
-                return dict(answers_question=False, all_parts_supported=False, context_preserved=False, reason='no')
-            self.fail(stage)
-
-        # Force two pending answers: the second coverage batch appends to the first.
-        original = bounded.fit_evidence_group
-        with tempfile.TemporaryDirectory() as folder:
-            args = NS(output=Path(folder), bounded_validation=True, top_k=3, generation_context=20000, chain_max_sections=8,
-                      validation_max_calls=12, validation_seconds=180, generation_attempts=2)
-            from unittest.mock import patch
-            def group(question, pending, args):
-                pending.append(pending[0]) if len(pending) == 1 else None
-                return original(question, pending, args)
-            with patch.object(bounded, 'fit_evidence_group', side_effect=group):
-                result = run_chain(reports, corpus, args, generate=generate,
-                                   embed=lambda q: dict(model='fixture', dimensions=2, embedding=[0.5, 0.5]), notice_corpus=notices)
-        return result['selection_validation']['requirements'][0], calls
-
-    def test_batch_review_is_one_request(self):
-        ok = dict(answers_question=True, all_parts_supported=True, context_preserved=True, reason='ok')
-        record, calls = self.run_batch([dict(id='C1', **ok), dict(id='C2', **ok)])
-        self.assertEqual(calls.count('evidence_check_batch'), 1)
+    def test_unfaithful_statement_is_repaired_once_then_dropped_but_evidence_kept(self):
+        record, calls = self.run_case(dict(accept=True, faithful=False))
+        self.assertEqual([c for c in calls if c in CHAIN_STAGES],
+                         ['draft_statements', 'critique_statements', 'repair_statements', 'critique_statements'])
         self.assertEqual(record['status'], 'supported')
-
-    def test_missing_or_repeated_verdict_does_not_approve(self):
-        ok = dict(answers_question=True, all_parts_supported=True, context_preserved=True, reason='ok')
-        record, _ = self.run_batch([dict(id='C1', **ok), dict(id='C1', **ok)])
-        self.assertNotEqual(record['status'], 'supported')
+        self.assertEqual(record['statements'], [])
 
 
 if __name__ == '__main__':

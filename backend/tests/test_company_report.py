@@ -40,7 +40,7 @@ class RenderTests(unittest.TestCase):
         self.assertNotIn('## 수출 실적', text)
         self.assertIn('## 아직 확인하지 못한 항목 (1개)', text)
         self.assertIn('- 수출 실적', text.split('## 아직 확인하지 못한 항목')[1])
-        self.assertIn('- 기업명: “기업명: 주식회사 설악바이오푸드 / 사업자번호: 681-86-20437” — 13_회의록.pdf 1쪽', text)
+        self.assertIn('1. 기업명: “기업명: 주식회사 설악바이오푸드 / 사업자번호: 681-86-20437” — 13_회의록.pdf 1쪽', text)
         self.assertIn('업로드한 자료에서 이 항목에 답하는 내용을 찾지 못했습니다.', text)
         self.assertIn('- 개인정보 보유 기간', text.split('## 제외된 공고 문구')[1])
 
@@ -55,7 +55,24 @@ class RenderTests(unittest.TestCase):
         self.assertIn('공고: 담당자 | (국문)', text)
         self.assertIn('“전시 총괄 담당자는 이서연 팀장이며, 영문 상담과 바이어 후속 연락을 담당한다.” — 01.pdf 1쪽', text)
         self.assertNotIn('기술 상담', text)
-        self.assertNotIn('- 담당자 | (국문): ', text)   # the part repeats the notice line: no label
+        self.assertNotIn('담당자 | (국문): “', text)   # the part repeats the notice line: no label
+
+    def test_accepted_statement_comes_first_with_its_evidence_numbers(self):
+        sources = {'p1': {'document_name': '01.pdf', 'page_number': 2, 'text': '2025년 수출액은 980,000달러이다.'}}
+        req = record('수출 실적', 'supported',
+                     [dict(part='수출 실적', status='supported', source_id='p1', quote='2025년 수출액은 980,000달러이다.')])
+        req['statements'] = [{'text': '회사의 2025년 수출액은 980,000달러이다.', 'parts': ['수출 실적']}]
+        text = '\n'.join(render_requirements([req], sources))
+        self.assertIn('회사의 2025년 수출액은 980,000달러이다. [1]', text)
+        self.assertLess(text.index('[1]'), text.index('근거 원문:'))
+        self.assertIn('1. 수출 실적: “2025년 수출액은 980,000달러이다.” — 01.pdf 2쪽', text)
+
+    def test_supported_without_a_quotable_sentence_counts_as_missing(self):
+        repeated = repeated_lines([(1, FOOTER.format(1)), (2, FOOTER.format(2))])
+        req = record('기업 정보', 'supported', [dict(part='기업명', status='supported', source_id='p', quote=FOOTER.format(1))])
+        text = '\n'.join(render_requirements([req], {}, repeated))
+        self.assertIn('공고 요구사항 1개 — 근거 없음 1', text)
+        self.assertIn('## 기업 정보 — 근거 없음', text)
 
     def test_quoted_footer_is_dropped(self):
         repeated = repeated_lines([(1, FOOTER.format(1)), (2, FOOTER.format(2))])

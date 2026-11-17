@@ -93,52 +93,83 @@ def expand_quote(paragraph, quote, limit=600):
     return paragraph[left:right]
 
 
+def _source_for(sources, part):
+    source = sources.get(str(part.get('source_id')), {})
+    if isinstance(source, list):
+        # A paragraph may hold several cited ranges: use the one containing the quote.
+        source = next((r for r in source if part.get('quote', '') in r.get('text', '')), source[0] if source else {})
+    return source
+
+
+def _evidence_lines(record, sources, repeated):
+    """(part name -> evidence number, markdown lines) for the quotable cited sentences."""
+    requirement = record.get('requirement', {})
+    notice = clean_cells(requirement.get('requirement_quote', ''))
+    numbers, lines = {}, []
+    for part in record.get('parts', []):
+        if not strip_repeated(part.get('quote', ''), repeated):
+            continue
+        source = _source_for(sources, part)
+        paragraph = strip_repeated(source.get('text', ''), repeated)
+        quote = expand_quote(paragraph, part.get('quote', ''))
+        where = source.get('document_name', '업로드 자료')
+        if source.get('page_number') is not None:
+            where += f" {source['page_number']}쪽"
+        mark = '' if part.get('status') == 'supported' else ' (일부)'
+        label = clean_cells(part.get('part', ''))
+        # The part is usually the notice line itself; repeating it adds nothing.
+        prefix = '' if ' '.join(label.split()) == ' '.join(notice.split()) else f'{one_line(label, 80)}{mark}: '
+        if not prefix and mark:
+            prefix = '(일부) '
+        numbers[part.get('part')] = len(lines) + 1
+        lines.append(f"{len(lines) + 1}. {prefix}“{one_line(clean_cells(quote), 600)}” — {where}")
+    return numbers, lines
+
+
 def render_requirements(requirements, sources, repeated=frozenset()):
     """Markdown lines for bounded-v1 requirement records.
 
-    `sources` maps paragraph_id -> {'document_name', 'page_number'} of the cited originals.
+    Per requirement: the statement the chain wrote and the critic agent accepted, then
+    the cited original sentences it rests on. `sources` maps paragraph_id -> ref(s).
     """
     shown = [r for r in requirements if r.get('status') not in EXCLUDED]
     excluded = [r for r in requirements if r.get('status') in EXCLUDED]
-    counts = {status: sum(r.get('status') == status for r in shown) for status in STATUS_ORDER}
+    rendered = []
+    for record in shown:
+        status = record.get('status')
+        numbers, evidence = _evidence_lines(record, sources, repeated)
+        if status in ('supported', 'partial') and not evidence:
+            status = 'missing_evidence_unquotable'   # only a page header was cited: not evidence
+        rendered.append((record, status, numbers, evidence))
+    effective = lambda st: 'missing_evidence' if st == 'missing_evidence_unquotable' else st
+    counts = {s: sum(effective(st) == s for _, st, _, _ in rendered) for s in STATUS_ORDER}
     summary = ' · '.join(f'{STATUS_LABELS[s]} {n}' for s, n in counts.items() if n)
     lines = ['', f'공고 요구사항 {len(shown)}개 — {summary}' if shown else '확인할 공고 요구사항이 없습니다.']
     if excluded:
         lines[-1] += f' (회사자료로 확인할 항목이 아닌 {len(excluded)}개 제외)'
     rank = {status: i for i, status in enumerate(STATUS_ORDER)}
-    detailed = [r for r in shown if r.get('status') not in COLLAPSED]
-    for record in sorted(detailed, key=lambda r: rank.get(r.get('status'), len(rank))):
+    detailed = [item for item in rendered if effective(item[1]) not in COLLAPSED]
+    for record, status, numbers, evidence in sorted(detailed, key=lambda item: rank.get(effective(item[1]), len(rank))):
         requirement = record.get('requirement', {})
-        status = record.get('status')
-        lines += ['', f"## {requirement.get('title') or '요구사항'} — {STATUS_LABELS.get(status, status)}"]
+        lines += ['', f"## {requirement.get('title') or '요구사항'} — {STATUS_LABELS.get(effective(status), status)}"]
         notice = clean_cells(requirement.get('requirement_quote', ''))
         if notice:
             lines += ['', f"공고: {one_line(notice)}"]
-        quoted = []
-        for part in record.get('parts', []):
-            if not strip_repeated(part.get('quote', ''), repeated):
-                continue
-            source = sources.get(str(part.get('source_id')), {})
-            if isinstance(source, list):
-                # A paragraph may hold several cited ranges: use the one containing the quote.
-                source = next((r for r in source if part.get('quote', '') in r.get('text', '')), source[0] if source else {})
-            paragraph = strip_repeated(source.get('text', ''), repeated)
-            quote = expand_quote(paragraph, part.get('quote', ''))
-            where = source.get('document_name', '업로드 자료')
-            if source.get('page_number') is not None:
-                where += f" {source['page_number']}쪽"
-            mark = '' if part.get('status') == 'supported' else ' (일부)'
-            label = clean_cells(part.get('part', ''))
-            # The part is usually the notice line itself; repeating it adds nothing.
-            prefix = '' if ' '.join(label.split()) == ' '.join(notice.split()) else f'{one_line(label, 80)}{mark}: '
-            if not prefix and mark:
-                prefix = '(일부) '
-            quoted.append(f"- {prefix}“{one_line(clean_cells(quote), 600)}” — {where}")
-        if quoted:
-            lines += [''] + quoted
+        if status == 'missing_evidence_unquotable':
+            lines += ['', '인용할 수 있는 근거 문장이 없어 근거로 보지 않았습니다.']
+            continue
+        statements = [s for s in record.get('statements', []) if s.get('text', '').strip()]
+        if statements and evidence:
+            written = []
+            for statement in statements:
+                refs = sorted({numbers[p] for p in statement.get('parts', []) if p in numbers})
+                written.append(statement['text'].strip() + (' ' + ''.join(f'[{n}]' for n in refs) if refs else ''))
+            lines += ['', ' '.join(written)]
+        if evidence:
+            lines += ['', '근거 원문:'] + evidence
         elif STATUS_NOTES.get(status):
             lines += ['', STATUS_NOTES[status]]
-    unchecked = [r for r in shown if r.get('status') in COLLAPSED]
+    unchecked = [record for record, status, _, _ in rendered if effective(status) in COLLAPSED]
     if unchecked:
         lines += ['', f'## 아직 확인하지 못한 항목 ({len(unchecked)}개)', '',
                   '처리 시간 한도로 이번에는 확인하지 못했습니다. 다시 생성하면 이미 확인한 항목은 건너뛰고 이어서 확인합니다.', '']

@@ -26,10 +26,12 @@ def preserved_result(reports, corpus, args, error, *, existing=None, state=None,
         if owner not in authorized:continue
         for task in owned.get('tasks',{}).values():
             for hit in task.get('candidates',[])+task.get('previous_candidates',[]):retain(owner,hit['paragraph_id'])
+            critic=task.get('critic') or {}
             for part in task.get('best',{}).values():
-                review=part.get('independent_check',{})
                 row=retain(owner,part['source_id'])
-                if row and part.get('quote','').strip() and part['quote'] in row['content'] and review.get('answers_question') and review.get('context_preserved'):
+                # Only evidence the critic agent reviewed and accepted counts as verified.
+                if row and part.get('quote','').strip() and part['quote'] in row['content'] and critic.get('done') \
+                        and not critic.get('error') and part['part'] not in critic.get('rejected_parts',[]):
                     verified.append({'owner_id':owner,'title':task.get('question','확보한 근거'),'requirement':{'coverage_status':'partial'},
                         'source_hits':[{**row,'relevance_review':{'relevance':'direct' if part['status']=='supported' else 'partial','reason':part['reason'],'answer_quote':part['quote']}}]})
     def no_inference(text):raise ValueError('Incomplete output preserves existing embeddings only')
