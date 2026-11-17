@@ -7,7 +7,7 @@ from .validation import BudgetExceeded, generation_model_key, object_schema, req
 
 from .budget import BudgetLimit
 
-POLICY = 'context-screen-v2'
+POLICY = 'context-screen-v3'
 
 
 def screen_requirements(requirements, notices, owner, args, generate, progress=None):

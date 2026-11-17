@@ -195,13 +195,15 @@ class BoundedPipelineTests(unittest.TestCase):
         from unittest.mock import patch
         from app.services.company_information.screening import screen_requirements as original
         reports,corpus=fixture()
-        notices=[dict(id='n1',version_id='nv',text='Describe the proposed company activity.\nExplain the export plan.')]
+        # Separate notice paragraphs: requirements of one paragraph are merged into one.
+        notices=[dict(id='n1',version_id='nv',text='Describe the proposed company activity.'),
+                 dict(id='n2',version_id='nv',text='Explain the export plan.')]
         verdict=dict(answer_kind='applicant_response',valid=True,question='What activity does the company propose?',required_parts=['P1'],reason='Explicit demand')
         def generate(stage,payload,schema):
             if stage=='outline':
                 q=payload['quote_options']
                 return {'sections':[dict(category='applicant_requirement',title='Activity',query='Activity',notice_ids=['n1'],requirement_quote=q[0]['id']),
-                                    dict(category='applicant_requirement',title='Not inspected',query='Plan',notice_ids=['n1'],requirement_quote=q[1]['id'])]}
+                                    dict(category='applicant_requirement',title='Not inspected',query='Plan',notice_ids=['n2'],requirement_quote=q[1]['id'])]}
             if stage=='requirement_check':return verdict
             if stage=='requirement_check_batch':return {'judgments':[dict(id=i['id'],verdict=verdict) for i in payload['items']]}
             if stage=='coverage_check':
