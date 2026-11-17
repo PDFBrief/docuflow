@@ -69,18 +69,78 @@ def validate_snapshot(value):
     if pending:raise HTTPException(409,'문서 추출·임베딩을 완료한 뒤 실행해 주세요: '+', '.join(pending[:5]))
 
 
-def enqueue(db,owner,announcement):
+from app.services.company_information.rounds import VIEWER_SECONDS,max_rounds,unchecked_count,next_round
+
+
+def merge_diagnostics(db,job,changes):
+    # Atomic jsonb merge: never overwrites what the worker wrote meanwhile.
+    from sqlalchemy import update
+    db.execute(update(A).where(A.id==job.id).values(diagnostics=A.diagnostics.op('||')(changes))
+               .execution_options(synchronize_session=False))
+    db.expire(job,['diagnostics'])
+
+
+def enqueue(db,owner,announcement,*,until_complete=False):
     prep=owned_preparation(db,owner,announcement,lock=True)
     value,digest=snapshot(db,prep,verify_vectors=True);validate_snapshot(value)
     active=db.scalar(select(A).where(A.preparation_id==prep.id,A.status.in_(['queued','running'])))
-    if active and active.snapshot_hash==digest:return active
+    auto={'enabled':True,'round':1,'seen_at':now().isoformat(),'unchecked':None}
+    if active and active.snapshot_hash==digest:
+        if until_complete:
+            # The running round becomes the first round of "generate to the end".
+            current=(active.diagnostics or {}).get('auto_continue') or {}
+            merge_diagnostics(db,active,{'auto_continue':{**auto,**{k:current[k] for k in ('round','unchecked') if k in current},
+                                                          'enabled':True,'seen_at':auto['seen_at']}})
+        return active
     if active:
         active.status='superseded';active.finished_at=now();active.locked_by=None
         db.flush()
     latest=db.scalar(select(A).where(A.preparation_id==prep.id).order_by(A.version.desc()).limit(1))
     row=A(id=uuid4(),owner_id=owner,preparation_id=prep.id,announcement_id=announcement,
-        version=(latest.version if latest else 0)+1,status='queued',snapshot=value,snapshot_hash=digest)
+        version=(latest.version if latest else 0)+1,status='queued',snapshot=value,snapshot_hash=digest,
+        diagnostics={'auto_continue':auto} if until_complete else {})
     db.add(row);db.flush();return row
+
+
+def stop_auto(db,owner,announcement):
+    """Stop "generate to the end": no further round starts; the saved result stays."""
+    prep=owned_preparation(db,owner,announcement,lock=True)
+    active=db.scalar(select(A).where(A.preparation_id==prep.id,A.status.in_(['queued','running'])))
+    auto=(active.diagnostics or {}).get('auto_continue') if active else None
+    if not auto:return
+    if active.status=='queued' and active.attempts==0 and auto.get('round',1)>1:
+        db.delete(active)   # a follow-up round nobody started: the previous round stays the latest
+        db.flush()
+        previous=db.scalar(select(A).where(A.preparation_id==prep.id).order_by(A.version.desc()).limit(1))
+        if previous is not None and (previous.diagnostics or {}).get('auto_continue'):
+            merge_diagnostics(db,previous,{'auto_continue':{**previous.diagnostics['auto_continue'],'enabled':False,'stopped':'user'}})
+    else:
+        merge_diagnostics(db,active,{'auto_continue':{**auto,'enabled':False,'stopped':'user'}})
+    db.flush()
+
+
+def mark_viewing(db,owner,announcement):
+    """The preparation screen is open: "generate to the end" may start its next round."""
+    db.execute(text("UPDATE company_information_documents SET diagnostics=jsonb_set(diagnostics,'{auto_continue,seen_at}',to_jsonb(CAST(:at AS text))) "
+                    "WHERE owner_id=:owner AND announcement_id=:announcement AND status IN ('queued','running') "
+                    "AND diagnostics->'auto_continue'->>'enabled'='true'"),
+               {'at':now().isoformat(),'owner':owner,'announcement':announcement})
+
+
+def schedule_next_round(db,job,requirements,failed):
+    auto=(job.diagnostics or {}).get('auto_continue')
+    if not auto:return None
+    go,reason=next_round(auto,requirements,now(),failed=failed)
+    left=unchecked_count(requirements)
+    job.diagnostics={**job.diagnostics,'auto_continue':{**auto,'enabled':False,'stopped':reason,'unchecked_after':left}}
+    if not go or job.status!='needs_review':return None
+    db.flush()
+    latest=db.scalar(select(A.version).where(A.preparation_id==job.preparation_id).order_by(A.version.desc()).limit(1))
+    row=A(id=uuid4(),owner_id=job.owner_id,preparation_id=job.preparation_id,announcement_id=job.announcement_id,
+          version=latest+1,status='queued',snapshot=job.snapshot,snapshot_hash=job.snapshot_hash,
+          diagnostics={'auto_continue':{'enabled':True,'round':auto.get('round',1)+1,'seen_at':auto['seen_at'],'unchecked':left},
+                       'progress':{'percent':0,'label':f"끝까지 생성 {auto.get('round',1)+1}회차 대기 중"}})
+    db.add(row);return row
 
 
 def available(db,prep,digest):
@@ -104,6 +164,8 @@ def status_view(db,owner,announcement):
     latest=db.scalar(select(A).where(A.preparation_id==prep.id,A.owner_id==owner).order_by(A.version.desc()).limit(1))
     good=available(db,prep,digest)
     if not latest:return {'status':'not_created','readyForDraft':False,'stale':False,'unitCount':0}
+    auto=(latest.diagnostics or {}).get('auto_continue')
+    saved=list(good.requirements or []) if good else []
     if latest.status=='failed':
         diagnostics=latest.diagnostics or {}
         stage,error_type=failure_log_fields(diagnostics.get('generation_failure') or diagnostics)
@@ -120,6 +182,10 @@ def status_view(db,owner,announcement):
         'reviewItems':latest.missing_information if (latest.diagnostics or {}).get('selection_validation',{}).get('policy')=='bounded-v1' else (latest.diagnostics or {}).get('selection_validation',{}).get('screening_unresolved',[]),
         'error':latest.error_message,'stage':(latest.diagnostics or {}).get('stage'),
         'progress':progress if progress is not None else (latest.diagnostics or {}).get('progress', {'percent':0,'label':'처리 대기 중'} if latest.status=='queued' else {'percent':100,'label':'회사정보 준비 완료'} if latest.status=='ready' else None),
+        'untilComplete':{'enabled':bool(auto.get('enabled')) and latest.status in ('queued','running'),
+                         'round':auto.get('round',1),'maxRounds':max_rounds(),'stopped':auto.get('stopped')} if auto else None,
+        # What a draft uses right now: the newest saved round.
+        'requirementCounts':{'total':len(saved),'unchecked':unchecked_count(saved)} if saved else None,
         'createdAt':latest.created_at.isoformat(),'finishedAt':latest.finished_at.isoformat() if latest.finished_at else None}
 
 
@@ -237,6 +303,7 @@ def publish(db,identifier,token,payload,evidence):
         'incomplete':bool(payload.get('incomplete')) or failed,'incomplete_reason':payload.get('incomplete_reason'),'generation_failure':payload.get('generation_failure'),'unfinished_sources':unfinished,
         'progress':{'percent':100 if job.status=='ready' else (job.diagnostics or {}).get('progress',{}).get('percent',0) if failed else 100,
                     'label':'오류로 중단 · 미완성 결과 저장' if failed else '회사정보 준비 완료' if job.status=='ready' else '처리 종료 · 근거 확인 필요'}}
+    schedule_next_round(db,job,requirements,failed)
     db.flush()
     statuses=('supported','not_applicable','invalid_requirement','partial','missing_evidence',
               'not_found_in_uploaded_sources','budget_exhausted','validation_error','validation_incomplete','screening_unresolved')
