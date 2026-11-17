@@ -108,3 +108,17 @@ def test_common_search_preserves_review_status_and_pending_links():
     assert result["documentStatus"] == "needs_review" and result["reviewRequired"]
     assert result["missingInformation"] == ["검증 미완료"]
     assert result["items"][0]["requirementLinks"][0]["verification_status"] == "pending"
+
+
+def test_bounded_a_is_ready_only_when_every_requirement_has_a_final_verdict():
+    def payload(*records):
+        return {'units': [{}], 'selection_validation': {'policy': 'bounded-v1', 'terminal': True,
+                'rerank_complete': True, 'extraction_incomplete': False, 'requirements': list(records)}}
+    final = [{'status': 'supported'}, {'status': 'not_applicable'}, {'status': 'invalid_requirement'},
+             {'status': 'missing_evidence', 'search_complete': True}, {'status': 'partial', 'search_complete': True}]
+    assert svc.coverage_publishable(payload(*final))
+    for unfinished in [{'status': 'budget_exhausted'}, {'status': 'screening_unresolved'},
+                       {'status': 'validation_error'}, {'status': 'partial', 'search_complete': False},
+                       {'status': 'missing_evidence', 'search_complete': False}]:
+        assert not svc.coverage_publishable(payload(*final, unfinished)), unfinished
+
