@@ -9,6 +9,7 @@ import { CompanyInformationPanel } from './CompanyInformationPanel'
 import { DocumentList } from './DocumentList'
 import { DocumentUpload } from './DocumentUpload'
 import { PreparationSteps } from './PreparationSteps'
+import { useDocumentProcessing } from './useDocumentProcessing'
 import { NoticeDetails } from '../notices/NoticeDetails'
 
 type PreparationPageProps = {
@@ -43,6 +44,7 @@ export function PreparationPage({
   onRemoveDocument,
 }: PreparationPageProps) {
   const grid = useRef<HTMLDivElement>(null)
+  const processing = useDocumentProcessing(documents)
   const [detailRatio, setDetailRatio] = useState(() => {
     try {
       const saved = Number(localStorage.getItem('docuflow.detailRatio'))
@@ -99,8 +101,10 @@ export function PreparationPage({
               selectedFileId={selectedFileId}
               documents={documents}
               onRemove={onRemoveDocument}
+              processing={processing.view}
             />
-            <CompanyInformationPanel key={active.id} noticeId={active.id} documents={documents} uploading={uploading} />
+            <CompanyInformationPanel key={active.id} noticeId={active.id} documents={documents} uploading={uploading}
+              processingDocuments={processing.processing} failedDocuments={processing.failed} />
           </Panel> : <section className="notice-save-prompt" aria-label="공고 준비 시작">
             <span className="notice-save-symbol"><Icon name="folder" size={24} /></span>
             <div><h2>이 공고의 신청을 준비해 보세요</h2><p>준비 목록에 담으면 서류 업로드와 공고별 에이전트를 사용할 수 있어요.</p></div>

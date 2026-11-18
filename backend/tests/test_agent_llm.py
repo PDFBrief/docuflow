@@ -289,9 +289,26 @@ class AgentToolLoopTests(unittest.TestCase):
         from unittest.mock import Mock
 
         handler = Mock(return_value=ToolResult(status="success"))
-        with self.assertRaisesRegex(RuntimeError, "limit exceeded"):
-            self.run_chat([self.call(), self.call()], handler, limit=1)
+        answer = self.run_chat(
+            [self.call(), self.call(), {"role": "assistant", "content": "조회한 결과로 답합니다."}],
+            handler, limit=1,
+        )
         handler.assert_called_once()
+        # The over-limit call is not executed; the model answers once more without tools.
+        self.assertEqual(answer, "조회한 결과로 답합니다.")
+        final = self.requests[-1]
+        self.assertNotIn("tools", final)
+        self.assertIn("도구 조회 한도", final["messages"][-1]["content"])
+        self.assertNotIn("tool_calls", json.dumps(final["messages"][-1], ensure_ascii=False))
+
+    def test_tool_call_after_the_limit_is_never_executed_or_shown(self):
+        from unittest.mock import Mock
+
+        handler = Mock(return_value=ToolResult(status="success"))
+        answer = self.run_chat([self.call(), self.call(), self.call()], handler, limit=1)
+        handler.assert_called_once()
+        self.assertIn("다시 질문해 주세요", answer)
+        self.assertNotIn("fixture", answer)
 
     def test_needs_input_is_returned_to_model(self):
         result = ToolResult(
@@ -671,8 +688,9 @@ class AsyncAgentTests(unittest.IsolatedAsyncioTestCase):
 
         calls = self.call()
         calls["tool_calls"].extend(self.call({"value": 3})["tool_calls"])
-        with self.assertRaisesRegex(RuntimeError, "limit exceeded"):
-            await self.run_chat([calls, self.call()], handler, limit=2)
+        answer = await self.run_chat(
+            [calls, self.call(), {"role": "assistant", "content": "final"}], handler, limit=2)
+        self.assertEqual(answer, "final")
         self.assertEqual(seen, [("start", 2), ("end", 2), ("start", 3), ("end", 3)])
 
     async def test_async_failure_and_oversize_use_common_errors(self):
@@ -1108,12 +1126,23 @@ class ReadRequestRoutingTests(unittest.TestCase):
         self.assertEqual(len(self.requests), 2)
 
     def test_missing_and_status_requests_invoke_corresponding_read_tools(self):
-        for intent, tool_name in (("missing_information", "get_missing_company_information"), ("company_status", "get_company_information_status")):
+        for intent, tool_name, current in (
+            ("missing_information", "get_missing_company_information", "더 필요한 내용은?"),
+            ("company_status", "get_company_information_status", "회사정보 준비 상태 알려줘"),
+        ):
             with self.subTest(intent=intent):
-                self.run_routed_chat(intent, current="더 필요한 내용은?", plan_query=None)
+                self.run_routed_chat(intent, current=current, plan_query=None)
                 self.handler.assert_called_once()
                 self.assertEqual(self.requests[-1]["messages"][-1]["tool_name"], tool_name)
                 self.write_handler.assert_not_called()
+
+    def test_topic_labelled_as_status_searches_the_topic(self):
+        # A small model labelled an evaluation item as a status question and the
+        # agent answered from counts instead of evidence.
+        self.run_routed_chat("company_status", current="사업성 및 목표 설정 타당성", plan_query="사업성 및 목표 설정 타당성")
+        self.handler.assert_called_once()
+        self.assertEqual(self.requests[-1]["messages"][-1]["tool_name"], "search_company_information")
+        self.assertEqual(self.handler.call_args.args[1].query, "사업성 및 목표 설정 타당성")
 
     def test_correction_and_confusion_do_not_trigger_search(self):
         for current in ("그거 물어본 거 아닌데", "??", "앞선 답변을 잘못 이해한 것 같아"):

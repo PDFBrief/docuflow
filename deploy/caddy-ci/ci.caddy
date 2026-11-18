@@ -1,0 +1,15 @@
+# GitHub webhook endpoint for Jenkins. Only /github-webhook/ is public; the Jenkins
+# screens stay reachable through an SSH tunnel only. Enabled on the server with
+# CADDY_EXTRA_DIR=./deploy/caddy-ci and CI_SITE_ADDRESS=<ci domain> in .env.
+{$CI_SITE_ADDRESS} {
+	@webhook {
+		method POST
+		path /github-webhook /github-webhook/
+	}
+	handle @webhook {
+		reverse_proxy jenkins:8080
+	}
+	handle {
+		respond 404
+	}
+}

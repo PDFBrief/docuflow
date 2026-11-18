@@ -52,6 +52,7 @@ export type CompanyInformationStatus = {
   progress?: { percent: number; label: string; completed?: number; total?: number; completed_requirements?: number; processed_batches?: number; known_batches?: number } | null
   untilComplete?: { enabled: boolean; round: number; maxRounds: number; stopped?: string | null } | null
   requirementCounts?: { total: number; unchecked: number } | null
+  queue?: { ahead: number; running: number; waitMinutes: number } | null
 }
 export function fetchCompanyInformation(noticeId: string, signal: AbortSignal) {
   return request<CompanyInformationStatus>(`/api/preparations/${encodeURIComponent(noticeId)}/company-information`, { signal })
@@ -68,6 +69,7 @@ export type UploadProcessingStatus = {
   documentId: string; versionId: string
   status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
   error: string | null
+  queue?: { ahead: number | null; running: number; retrying?: boolean } | null
 }
 export function fetchUploadStatus(downloadUrl: string, signal: AbortSignal) {
   return request<UploadProcessingStatus>(downloadUrl + '/status', { signal })

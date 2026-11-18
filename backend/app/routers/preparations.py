@@ -3,7 +3,7 @@ import httpx
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse
-from sqlalchemy import select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -118,12 +118,30 @@ def file_status(
     if row is None:
         raise HTTPException(404, "파일을 찾을 수 없습니다.")
     document, version = row
+    # Background uploads from both the preparation screen and the chat share this pipeline.
     job = db.scalar(select(ProcessingJob).where(
         ProcessingJob.version_id == version.id, ProcessingJob.pipeline_version == "chat-upload-v1",
         ProcessingJob.stage == "extract"))
     return {"documentId": str(document.id), "versionId": str(version.id),
             "status": job.status if job else version.extraction_status,
+            "queue": upload_queue(db, job) if job and job.status == "queued" else None,
             "error": "파일 처리에 실패했습니다. 파일을 확인하고 다시 첨부해 주세요." if job and job.status == "failed" else None}
+
+
+def upload_queue(db, job):
+    """Place of a queued upload in the single processing worker's order (counts only)."""
+    current = datetime.now(timezone.utc)
+    shared = (ProcessingJob.pipeline_version == "chat-upload-v1", ProcessingJob.stage == "extract")
+    running = db.scalar(select(func.count()).select_from(ProcessingJob).where(*shared, ProcessingJob.status == "running"))
+    if job.available_at > current:
+        # A failed attempt waits before it rejoins the queue.
+        return {"ahead": None, "running": running, "retrying": True}
+    # The worker takes ready jobs by (created_at, id).
+    ahead = db.scalar(select(func.count()).select_from(ProcessingJob).where(
+        *shared, ProcessingJob.status == "queued", ProcessingJob.available_at <= current,
+        or_(ProcessingJob.created_at < job.created_at,
+            and_(ProcessingJob.created_at == job.created_at, ProcessingJob.id < job.id))))
+    return {"ahead": ahead, "running": running, "retrying": False}
 
 
 @router.get("/{preparation_id}/files/{document_id}")

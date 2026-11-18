@@ -1,0 +1,32 @@
+// Automatic deployment of develop to the Vultr server (docs/jenkins-deployment.md).
+// Job type: Pipeline script from SCM, branch develop, script path deploy/Jenkinsfile.
+// A GitHub push webhook starts it; Jenkins itself never touches Docker on the host.
+pipeline {
+    agent any
+    options {
+        disableConcurrentBuilds()
+        timeout(time: 60, unit: 'MINUTES')
+        skipDefaultCheckout()
+    }
+    triggers {
+        githubPush()
+    }
+    parameters {
+        booleanParam(name: 'FORCE', defaultValue: false, description: '이미 배포된 커밋도 다시 빌드합니다.')
+    }
+    stages {
+        stage('Deploy') {
+            steps {
+                script {
+                    withEnv(["DEPLOY_FLAG=${params.FORCE ? '--force' : ''}"]) {
+                        withCredentials([sshUserPrivateKey(credentialsId: 'docuflow-server-deploy',
+                                                           keyFileVariable: 'KEY', usernameVariable: 'USER')]) {
+                            // The server key runs deploy/deploy.sh only, whatever command is sent.
+                            sh 'ssh -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new "$USER@host.docker.internal" deploy $DEPLOY_FLAG'
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
