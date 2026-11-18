@@ -1030,7 +1030,7 @@ async def test_agent_adapter_uses_server_context_and_common_result():
     result = json.loads(await tools["get_company_information_status"].aexecute(
         tools["get_company_information_status"].input_model()))
     assert result["status"] == "success"
-    assert result["data"]["status"]["전체 항목 수"] == 0
+    assert result["data"]["status"]["저장된 근거 정보 수"] == 0
     received = []
     async def detail(owner_id, announcement_id):
         received.append((owner_id, announcement_id))
@@ -1455,3 +1455,34 @@ async def test_missing_diagnostic_logs_category_counts(caplog):
     assert payload["counts"]["not_found_in_uploaded_sources"] == 0
     assert payload["analysis_incomplete"]
     assert payload["items"][0]["reason_preview"].startswith("시스템 처리 시간 한도")
+
+
+def test_status_summarizes_notice_requirements_apart_from_stored_evidence():
+    """Stored evidence counts are not requirements; the agent once read 38 verified
+    evidence units as "all 38 requirements are met"."""
+    from app.services.llm.yhs.repository import summarize_requirements
+    from app.services.llm.yhs.presentation import for_model
+    records = [{"status": s, "requirement": {"title": t}} for s, t in (
+        ("supported", "인증 보유"), ("supported", "채용 계획"), ("partial", "인원 현황"),
+        ("missing_evidence", "매출 증가율"), ("missing_evidence", "청년 고용 비율"),
+        ("budget_exhausted", "사업성 및 목표"), ("not_applicable", "개인정보 동의"))]
+    summary = summarize_requirements(records)
+    assert summary["total"] == 7
+    assert (summary["supported"], summary["partial"], summary["missing_evidence"],
+            summary["unchecked"], summary["excluded"]) == (2, 1, 2, 1, 1)
+    assert summary["missing_titles"] == ["매출 증가율", "청년 고용 비율"]
+    assert summary["unchecked_titles"] == ["사업성 및 목표"]
+    assert summarize_requirements([]) is None and summarize_requirements(None) is None
+
+    shown = for_model({"verified_units": 38, "requirement_summary": summary}, "status")
+    assert shown["검증된 근거 수"] == 38
+    assert shown["공고 요구사항 판정"]["근거 있음"] == 2
+    assert shown["공고 요구사항 판정"]["근거 없음"] == 2
+    assert "확인 완료 항목 수" not in shown
+
+
+def test_status_note_forbids_judging_the_business_from_counts():
+    import inspect
+    from app.services.llm.yhs.tools import InformationRetrievalTools
+    source = inspect.getsource(InformationRetrievalTools.get_company_information_status)
+    assert "사업성" in source and "회사정보 검색" in source

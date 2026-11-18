@@ -4,7 +4,7 @@ import { Button } from '../../components/common/Button'
 import { fetchCompanyInformation, prepareCompanyInformation, stopCompanyInformation, fetchCompanyInformationResult, companyInformationResultUrl } from '../../services/preparations'
 import type { CompanyInformationStatus, CompanyInformationResult } from '../../services/preparations'
 
-type Props = { noticeId: string; documents: Doc[]; uploading: boolean }
+type Props = { noticeId: string; documents: Doc[]; uploading: boolean; processingDocuments?: number; failedDocuments?: number }
 const labels: Record<string, string> = {
   not_created: '회사정보를 준비해 주세요', queued: '회사정보 준비 대기 중', running: '회사정보를 준비하고 있습니다',
   ready: '회사정보 준비 완료', needs_review: '회사정보 준비 종료 · 근거 확인 필요', failed: '오류로 인해 완성되지 않은 문서입니다',
@@ -18,7 +18,9 @@ const stopReasons: Record<string, string> = {
   round_limit: '최대 회차에 도달해 끝까지 생성을 멈췄습니다. 다시 누르면 이어서 확인합니다.',
 }
 
-export function CompanyInformationPanel({ noticeId, documents, uploading }: Props) {
+export function CompanyInformationPanel({ noticeId, documents, uploading, processingDocuments = 0, failedDocuments = 0 }: Props) {
+  // A is built only from fully processed documents; the server checks this too.
+  const documentsNotReady = processingDocuments > 0 || failedDocuments > 0
   const [status, setStatus] = useState<CompanyInformationStatus | null>(null)
   const [error, setError] = useState('')
   const [result, setResult] = useState<CompanyInformationResult | null>(null)
@@ -118,6 +120,9 @@ export function CompanyInformationPanel({ noticeId, documents, uploading }: Prop
         <progress max={100} value={percent} aria-label="회사정보 준비 진행률"
           aria-valuetext={percent === undefined ? progressLabel : `${progressLabel}, ${percent}%`} />
         <small>{busy ? '단계 기준 진행률' : '작업 종료 상태이며, 내용 검증 완료율이 아닙니다.'}</small>
+        {status.status === 'queued' && status.queue && <small role="status">{status.queue.ahead + status.queue.running
+          ? `대기 중 · 앞에 작업 ${status.queue.ahead + status.queue.running}개${status.queue.running ? ` (${status.queue.running}개 진행 중)` : ''} · 최대 약 ${status.queue.waitMinutes}분`
+          : '대기 중 · 곧 시작합니다'}</small>}
         {status.progress?.processed_batches !== undefined && <small>원문 묶음 처리 {status.progress.processed_batches}개 · 현재 확인된 검사 대상 {status.progress.known_batches ?? 0}개</small>}
       </div>}
       {status?.verificationCounts ? <small>저장된 원문 {status.unitCount}개 · 검증된 근거 {status.verificationCounts.verified}개 · 미검증 후보 {status.verificationCounts.pending}개 · 제외 {status.verificationCounts.rejected}개</small> : status?.unitCount ? <small>저장된 정보 {status.unitCount}개</small> : null}
@@ -147,17 +152,19 @@ export function CompanyInformationPanel({ noticeId, documents, uploading }: Prop
         </div>
         {result?.id === status.resultDocumentId && <pre className="company-information-result" aria-label="미완성 회사정보 문서">{result.content}</pre>}
       </div>}
+      {processingDocuments > 0 && <p role="status">업로드한 문서 {processingDocuments}개를 분석하고 있습니다. 분석이 끝나면 회사정보를 준비할 수 있어요.</p>}
+      {failedDocuments > 0 && <p>처리에 실패한 문서가 {failedDocuments}개 있습니다. 삭제하거나 다시 올린 뒤 준비해 주세요.</p>}
       {error && <p role="alert">{error}</p>}
     </div>
     <div className="company-information-result-actions">
       <Button className="explorer-button filled" onClick={() => { void prepare() }}
-        disabled={uploading || documents.length === 0 || submitting || (busy && !status?.stale) || !status}>
+        disabled={uploading || documentsNotReady || documents.length === 0 || submitting || (busy && !status?.stale) || !status}>
         {submitting || (busy && !status?.stale) ? '회사정보 준비 중…' : status?.status === 'ready' || status?.stale ? '회사정보 다시 준비' : status?.status === 'needs_review' ? '이어서 준비 (10분)' : '회사정보 준비 (10분)'}
       </Button>
       {untilComplete
         ? <Button className="explorer-button" onClick={() => { void stop() }} disabled={submitting}>중지</Button>
         : <Button className="explorer-button" onClick={() => { void prepare(true) }}
-            disabled={uploading || documents.length === 0 || submitting || !status || (status.status === 'ready' && !status.stale)}>
+            disabled={uploading || documentsNotReady || documents.length === 0 || submitting || !status || (status.status === 'ready' && !status.stale)}>
             끝까지 생성
           </Button>}
     </div>

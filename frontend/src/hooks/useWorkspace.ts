@@ -196,10 +196,12 @@ export function useWorkspace(
       for (const file of accepted) {
         if (controller.signal.aborted) break;
         try {
+          // Saved at once; extraction and embedding run in the background worker.
           const document = await uploadDocument(
             notice.id,
             file,
             controller.signal,
+            true,
           );
           if (!alive.current || controller.signal.aborted) return;
           generation.current += 1;
@@ -232,7 +234,7 @@ export function useWorkspace(
               skipped +
               "개 제외/실패. " +
               (failure || "지원하지 않는 파일 형식입니다.")
-          : count + "개 파일을 저장했어요.",
+          : count + "개 파일을 저장했어요. 문서 분석이 끝나면 회사정보를 준비할 수 있어요.",
       );
     } finally {
       requests.current.delete(controller);

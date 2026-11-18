@@ -33,10 +33,18 @@ VALUE_LABELS = {
     "decision": {"needs_review": "추가 검토 필요"},
     "real_world_verification": {"not_checked_by_tool": "사실 여부는 확인하지 않음"},
 }
+# Stored evidence units are not notice requirements; the labels keep the two apart.
 COUNT_LABELS = {
-    "total_units": "전체 항목 수", "document_count": "문서 수",
-    "pending_units": "확인 대기 항목 수", "verified_units": "확인 완료 항목 수",
-    "rejected_units": "관련 없음 판정 항목 수",
+    "total_units": "저장된 근거 정보 수", "document_count": "문서 수",
+    "pending_units": "검증 대기 근거 수", "verified_units": "검증된 근거 수",
+    "rejected_units": "관련 없음으로 제외된 근거 수",
+    "requirement_summary": "공고 요구사항 판정",
+}
+REQUIREMENT_SUMMARY_LABELS = {
+    "total": "공고 요구사항 수", "supported": "근거 있음", "partial": "일부 근거",
+    "missing_evidence": "근거 없음", "unchecked": "아직 확인하지 못함",
+    "excluded": "회사자료로 확인할 항목 아님",
+    "missing_titles": "근거 없는 요구사항 예시", "unchecked_titles": "확인하지 못한 요구사항 예시",
 }
 
 
@@ -46,6 +54,8 @@ def for_model(value, key=None):
         if key == "counts":
             return {CATEGORY_LABELS.get(name, name): item for name, item in value.items()}
         result = {name: for_model(item, name) for name, item in value.items() if name != "category_labels"}
+        if key == "requirement_summary":
+            return {REQUIREMENT_SUMMARY_LABELS.get(name, name): item for name, item in result.items()}
         if key == "status":
             result = {COUNT_LABELS.get(name, name): item for name, item in result.items()}
         return result

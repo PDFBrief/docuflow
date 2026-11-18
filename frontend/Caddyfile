@@ -15,3 +15,7 @@
         file_server
     }
 }
+
+# Server-only sites such as the CI webhook (deploy/caddy-ci). The folder is empty in
+# local development, so nothing is imported there.
+import /etc/caddy/extra/*.caddy
