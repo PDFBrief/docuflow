@@ -262,6 +262,21 @@ class APITests(unittest.TestCase):
         with self.factory() as db:svc.publish(db,job,token,payload,evidence);db.commit()
         with self.factory() as db:self.assertEqual(db.scalar(select(func.count()).select_from(A)),2)
 
+    def test_queued_job_shows_jobs_ahead_and_running_without_their_details(self):
+        other_notice,other_prep,other_folder='TEST_'+uuid4().hex,uuid4(),uuid4()
+        with self.factory() as db:
+            prep_folder=db.get(Folder,db.get(Preparation,self.prep).folder_id)
+            db.add(Announcement(id=other_notice,title='Other'));db.flush()
+            db.add(Folder(id=other_folder,owner_id=self.owner,parent_id=prep_folder.parent_id,name='other'));db.flush()
+            db.add(Preparation(id=other_prep,owner_id=self.owner,announcement_id=other_notice,folder_id=other_folder));db.flush()
+            db.add(A(id=uuid4(),owner_id=self.owner,preparation_id=other_prep,announcement_id=other_notice,version=1,
+                     status='running',snapshot={},snapshot_hash='x'*64));db.commit()
+        queue=self.client.post(self.url).json()['queue']
+        self.assertEqual(queue['ahead'],0);self.assertEqual(queue['running'],1);self.assertGreater(queue['waitMinutes'],0)
+        self.assertEqual(set(queue),{'ahead','running','waitMinutes'})
+        job,_=self.claimed()
+        self.assertIsNone(self.client.get(self.url).json()['queue'])
+
     def test_enqueue_is_idempotent_while_active(self):
         first=self.client.post(self.url);second=self.client.post(self.url)
         self.assertEqual(first.status_code,202);self.assertEqual(first.json()['id'],second.json()['id'])
