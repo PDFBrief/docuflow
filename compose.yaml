@@ -121,12 +121,15 @@ services:
     build: ./frontend
     environment:
       SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+      CI_SITE_ADDRESS: ${CI_SITE_ADDRESS:-}
     ports:
       - "${WEB_BIND:-127.0.0.1}:${WEB_HTTP_PORT:-8080}:80"
       - "${WEB_BIND:-127.0.0.1}:${WEB_HTTPS_PORT:-8443}:443"
     volumes:
       - caddy_data:/data
       - caddy_config:/config
+      # Extra Caddy sites; the server sets CADDY_EXTRA_DIR=./deploy/caddy-ci for the CI webhook.
+      - ${CADDY_EXTRA_DIR:-./frontend/caddy-extra}:/etc/caddy/extra:ro
     depends_on:
       backend:
         condition: service_healthy

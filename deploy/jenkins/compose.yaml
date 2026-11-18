@@ -1,0 +1,28 @@
+# Jenkins for automatic deployment of develop (docs/jenkins-deployment.md).
+# Start on the server from this folder:  docker compose -p docuflow-jenkins up -d
+services:
+  jenkins:
+    image: jenkins/jenkins:lts-jdk21
+    restart: unless-stopped
+    environment:
+      JAVA_OPTS: -Xmx1g
+    ports:
+      # Jenkins screens are reachable only through an SSH tunnel (-L 8081:127.0.0.1:8081).
+      - "127.0.0.1:8081:8080"
+    volumes:
+      - jenkins_home:/var/jenkins_home
+    extra_hosts:
+      # Jenkins deploys by SSH to the host with a key that can only run deploy/deploy.sh.
+      - "host.docker.internal:host-gateway"
+    networks:
+      - default
+      # Caddy (web service) forwards only /github-webhook/ to jenkins:8080 on this network.
+      - docuflow
+
+networks:
+  docuflow:
+    external: true
+    name: docuflow_default
+
+volumes:
+  jenkins_home:
