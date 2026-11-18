@@ -38,7 +38,7 @@ def pipeline_signature():
         "context": os.getenv("LLM_CONTEXT_SIZE", "2048"),
         "summary_model": os.getenv("LLM_MODEL_NAME", "qwen3:1.7b"),
         "embedding_model": os.getenv("SUMMARY_EMBEDDING_MODEL", "bge-m3:latest"),
-        "server": os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
+
     }
     return page_hash(json.dumps(settings, sort_keys=True, ensure_ascii=False))
 
