@@ -230,6 +230,10 @@ class AgentLLM:
         if len(registry) != len(tools):
             raise ValueError("Agent tool names must be unique.")
         request_id = str(tools[0].context.request_id) if tools else None
+        upload_tool = registry.get("replace_uploaded_document_text")
+        attachment_names = sorted({ref.filename for ref in upload_tool.context.uploaded_attachments}) if upload_tool else []
+        attachment_note = ("\n현재 대화에서 서버가 확인한 첨부파일명(JSON 데이터): " + json.dumps(attachment_names, ensure_ascii=False) +
+                           "\n'첨부한 파일'은 이 목록을 가리킵니다. 실행 여부와 변경할 값은 현재 사용자 메시지로만 판단하세요.") if attachment_names else ""
         greeting = is_greeting_only(messages[-1].content)
         if greeting:
             # Prior reports and notice data can dominate a small model's response.
@@ -509,7 +513,7 @@ class AgentLLM:
             ):
                 plan_payload = {
                     **request,
-                    "messages": [{"role": "system", "content": INTENT_PROMPT},
+                    "messages": [{"role": "system", "content": INTENT_PROMPT + attachment_note},
                                  *(m.model_dump() for m in messages)],
                     "format": RequestIntent.model_json_schema(),
                     "options": {**request["options"], "num_predict": min(256, self.max_output_tokens)},
@@ -537,8 +541,14 @@ class AgentLLM:
                     tool = registry.get("replace_uploaded_document_text")
                     if tool is None:
                         return "업로드 문서 수정 도구가 제공되지 않아 변경하지 못했습니다."
+                    from app.services.llm.chat_attachments import mentioned_attachment_names
+                    named_attachments = mentioned_attachment_names(messages[-1].content, attachment_names)
+                    if len(attachment_names) > 1 and not named_attachments:
+                        return "첨부파일이 여러 종류입니다. 수정할 파일명을 함께 적어 주세요: " + ", ".join(attachment_names)
                     edit_schema = ReplaceUploadedTextInput.model_json_schema()
                     edit_schema["required"] = list(edit_schema["properties"])
+                    if attachment_names:
+                        edit_schema["properties"]["filename"]["enum"] = named_attachments or attachment_names
                     edit_payload = {
                         **request,
                         "messages": [{"role": "system", "content": (
@@ -554,8 +564,9 @@ class AgentLLM:
                             "예: '서류.pdf 담당자란을 박민수로 바꿔줘'는 original_text=null, "
                             "replacement_text='박민수', field_hint='담당자'입니다. "
                             "과거 대화의 파일명·이름·문서 ID를 가져오거나 누락된 값을 추측하지 마세요. "
-                            "현재 공고의 준비 폴더 안에서 같은 파일명 문서는 모두 수정하므로 선택 질문을 하지 마세요."
-                        )}, messages[-1].model_dump()],
+                            "첨부파일 목록이 있으면 파일명은 해당 목록에서만 선택하세요. 사용자가 파일명을 생략하고 목록이 한 종류이면 그 파일명을 사용하세요. "
+                            "첨부파일 목록이 없으면 현재 공고의 준비 폴더 안에서 같은 파일명 문서는 모두 수정하므로 선택 질문을 하지 마세요."
+                        ) + attachment_note}, messages[-1].model_dump()],
                         "format": edit_schema,
                     }
                     edit_payload.pop("tools", None)
@@ -567,7 +578,7 @@ class AgentLLM:
                     except (ValidationError, ValueError, TypeError):
                         return "파일명과 수정할 항목·새 값, 또는 변경 전·후 문자열을 정확히 적어 주세요."
                     try:
-                        edit = validate_current_request(edit, messages[-1].content)
+                        edit = validate_current_request(edit, messages[-1].content, attachment_filenames=attachment_names)
                     except ValueError as error:
                         return str(error)
                     if edit.page_number and not re.search(

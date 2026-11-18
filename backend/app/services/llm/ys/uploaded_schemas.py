@@ -85,7 +85,7 @@ class ReplaceUploadedTextInput(FindUploadedDocumentsInput):
         return self
 
 
-def validate_current_request(edit, content):
+def validate_current_request(edit, content, *, attachment_filenames=()):
     """Distinguish setting a field from replacing an explicitly supplied value."""
     reason = non_editing_reason(content)
     if reason:
@@ -102,7 +102,15 @@ def validate_current_request(edit, content):
         edit = edit.model_copy(update={"original_text": None})
     elif edit.original_text is None:
         raise ValueError("현재 요청에서 기존 값 또는 항목 값 지정 표현을 확인하지 못했습니다.")
-    values = (edit.filename, edit.original_text, edit.replacement_text, edit.field_hint)
+    if attachment_filenames:
+        from app.services.llm.chat_attachments import mentioned_attachment_names
+        mentioned = mentioned_attachment_names(content, attachment_filenames)
+        permitted = mentioned or list(attachment_filenames)
+        if edit.filename not in permitted or (not mentioned and len(set(permitted)) != 1):
+            raise ValueError("첨부한 파일 중 수정할 파일명을 정확히 적어 주세요.")
+    elif edit.filename not in content:
+        raise ValueError("현재 요청에서 수정할 파일명을 확인하지 못했습니다.")
+    values = (edit.original_text, edit.replacement_text, edit.field_hint)
     if any(value is not None and value not in content for value in values):
         raise ValueError("현재 요청에서 파일명과 변경 전·후 문자열 또는 항목명을 확인하지 못했습니다. 정확한 문구를 함께 적어 주세요.")
     if edit.original_text and not re.search(

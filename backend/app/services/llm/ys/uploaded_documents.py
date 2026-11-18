@@ -26,6 +26,8 @@ def scope(context):
 
 
 def owned(db, context, identifier, *, lock=False):
+    if context.uploaded_attachments and identifier not in {ref.document_id for ref in context.uploaded_attachments}:
+        raise ToolFailure("permission_denied", "현재 대화에서 지정한 첨부 문서가 아닙니다.")
     query = select(Document).join(Preparation, Preparation.id == Document.preparation_id).where(
         Document.id == identifier, *scope(context))
     document = db.scalar(query.with_for_update(of=Document) if lock else query)
@@ -35,13 +37,20 @@ def owned(db, context, identifier, *, lock=False):
 
 
 def targets(db, context, filename):
-    rows = db.execute(select(Document, DocumentVersion, Preparation.announcement_id, Announcement.title)
+    query = select(Document, DocumentVersion, Preparation.announcement_id, Announcement.title)
+    query = (query
         .join(Preparation, Preparation.id == Document.preparation_id)
         .join(DocumentVersion, (DocumentVersion.document_id == Document.id) & DocumentVersion.is_current.is_(True))
         .outerjoin(Announcement, Announcement.id == Preparation.announcement_id)
         .where(*scope(context), Document.name == filename)
-        .order_by(Document.id)).all()
-    return [dict(document_id=str(d.id), version_id=str(v.id), filename=d.name,
+        .order_by(Document.id))
+    attachments = {ref.document_id: ref for ref in context.uploaded_attachments if ref.filename == filename}
+    if context.uploaded_attachments:
+        query = query.where(Document.id.in_(attachments))
+    rows = db.execute(query).all()
+    if attachments and {row[0].id for row in rows} != set(attachments):
+        raise ToolFailure("revision_conflict", "첨부 문서의 이름이나 준비 폴더 상태가 변경됐습니다. 파일을 다시 확인해 주세요.")
+    return [dict(document_id=str(d.id), version_id=str(attachments[d.id].version_id if attachments else v.id), filename=d.name,
                  preparation_id=str(d.preparation_id), announcement_id=notice, announcement_title=title,
                  version_number=v.version_number) for d, v, notice, title in rows]
 
@@ -155,6 +164,7 @@ def edit_one(context, arguments, target, input_hash, factory):
 
 def batch_snapshot(context, arguments, input_hash, factory):
     key = "uploaded-text:" + str(context.request_id)
+    attachment_ids = sorted(str(ref.document_id) for ref in context.uploaded_attachments)
     with factory() as db, db.begin():
         existing = db.scalar(select(AgentRun).where(AgentRun.owner_id == context.user_id,
                                                    AgentRun.idempotency_key == key))
@@ -164,6 +174,7 @@ def batch_snapshot(context, arguments, input_hash, factory):
                 raise ToolFailure("not_found", "현재 공고의 준비 폴더에 해당 파일명이 없습니다.")
             state = dict(input_hash=input_hash, arguments=arguments.model_dump(),
                          conversation_id=str(context.conversation_id), announcement_id=context.announcement_id,
+                         attachment_document_ids=attachment_ids,
                          targets=documents, results={})
             db.execute(insert(AgentRun).values(id=uuid4(), owner_id=context.user_id, idempotency_key=key,
                 current_step=STEP, status="running", locked_by=key,
@@ -172,7 +183,8 @@ def batch_snapshot(context, arguments, input_hash, factory):
             existing = db.scalar(select(AgentRun).where(AgentRun.owner_id == context.user_id,
                                                        AgentRun.idempotency_key == key))
         if (existing.current_step != STEP or existing.state.get("input_hash") != input_hash or
-                existing.state.get("conversation_id") != str(context.conversation_id)):
+                existing.state.get("conversation_id") != str(context.conversation_id) or
+                existing.state.get("attachment_document_ids", []) != attachment_ids):
             raise ToolFailure("invalid_arguments", "같은 요청 ID의 수정 대상이나 내용이 달라졌습니다.")
         if (existing.state.get("announcement_id", context.announcement_id) != context.announcement_id or
                 any(target.get("announcement_id") != context.announcement_id for target in existing.state["targets"])):
@@ -194,8 +206,9 @@ def replace_uploaded_document_text(context, arguments, *, session_factory=None):
     factory = session_factory or get_session_factory()
     input_hash = hashlib.sha256(arguments.model_dump_json().encode()).hexdigest()
     run_id, state = batch_snapshot(context, arguments, input_hash, factory)
-    log.info("uploaded_text_targets request_id=%s run_id=%s announcement_id=%s count=%s policy=all_exact_filename_current_preparation",
-             context.request_id, run_id, context.announcement_id, len(state["targets"]))
+    policy = "chat_attachments_current_preparation" if context.uploaded_attachments else "all_exact_filename_current_preparation"
+    log.info("uploaded_text_targets request_id=%s run_id=%s announcement_id=%s count=%s policy=%s",
+             context.request_id, run_id, context.announcement_id, len(state["targets"]), policy)
     results = []
     for target in state["targets"]:
         result = state["results"].get(target["document_id"])
@@ -225,6 +238,7 @@ def replace_uploaded_document_text(context, arguments, *, session_factory=None):
                 replacement_count=sum(r.get("replacement_count", 0) for r in results),
                 documents=results[:20], results_truncated=len(results) > 20,
                 original_text=arguments.original_text, replacement_text=arguments.replacement_text)
+    data["target_scope"] = "chat_attachments" if context.uploaded_attachments else "filename"
     while len(json.dumps(data, ensure_ascii=False)) > 16000 and data["documents"]:
         data["documents"].pop()
         data["results_truncated"] = True
@@ -238,7 +252,8 @@ def format_edit_result(result):
     data = result.data
     if "total" not in data:
         return result.error.message if result.error else "수정 결과를 확인하지 못했습니다."
-    lines = [f"같은 파일명 문서 {data['total']}개 처리: 수정 {data['updated']}개, "
+    label = "첨부 문서" if data.get("target_scope") == "chat_attachments" else "같은 파일명 문서"
+    lines = [f"{label} {data['total']}개 처리: 수정 {data['updated']}개, "
              f"변경 없음 {data['unchanged']}개, 실패 {data['failed']}개."]
     for item in data["documents"]:
         name = item["filename"].replace("`", "")
