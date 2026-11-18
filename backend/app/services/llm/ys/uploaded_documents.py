@@ -1,8 +1,9 @@
-"""Edit every exact-name uploaded PDF, preserving versions and retry identity."""
+"""Edit exact-name uploaded originals, preserving versions and retry identity."""
 import hashlib
 import json
 import logging
 from datetime import datetime, timedelta, timezone
+from pathlib import PurePosixPath
 from uuid import UUID, uuid4
 
 from sqlalchemy import select, func
@@ -13,9 +14,19 @@ from app.models import AgentRun, Announcement, Document, DocumentVersion, Prepar
 from app.services.llm.contracts import ToolFailure, ToolResult
 from app.services.notice_store import storage_path
 from .uploaded_pdf import replace_pdf, assign_pdf_field
+from .uploaded_hwpx import edit_hwpx
+from .uploaded_hwp import edit_hwp
+from .uploaded_docx import edit_docx
+from .uploaded_xlsx import edit_xlsx
 
 log = logging.getLogger(__name__)
 STEP = "uploaded_text_replace"
+MIME_TYPES = {
+    ".pdf": "application/pdf", ".hwpx": "application/hwp+zip", ".hwp": "application/x-hwp",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
+NATIVE_EDITORS = {".hwpx": edit_hwpx, ".hwp": edit_hwp, ".docx": edit_docx, ".xlsx": edit_xlsx}
 
 
 def scope(context):
@@ -45,14 +56,19 @@ def targets(db, context, filename):
         .where(*scope(context), Document.name == filename)
         .order_by(Document.id))
     attachments = {ref.document_id: ref for ref in context.uploaded_attachments if ref.filename == filename}
+    frozen = {ref.document_id: ref for ref in context.resolved_edit_targets}
     if context.uploaded_attachments:
         query = query.where(Document.id.in_(attachments))
+    if frozen:
+        query = query.where(Document.id.in_(frozen))
     rows = db.execute(query).all()
     if attachments and {row[0].id for row in rows} != set(attachments):
         raise ToolFailure("revision_conflict", "첨부 문서의 이름이나 준비 폴더 상태가 변경됐습니다. 파일을 다시 확인해 주세요.")
-    return [dict(document_id=str(d.id), version_id=str(attachments[d.id].version_id if attachments else v.id), filename=d.name,
+    if frozen and {row[0].id for row in rows} != set(frozen):
+        raise ToolFailure("revision_conflict", "확정한 수정 대상의 준비 폴더 상태가 변경됐습니다.")
+    return [dict(document_id=str(d.id), version_id=str(frozen[d.id].version_id if frozen else attachments[d.id].version_id if attachments else v.id), filename=d.name,
                  preparation_id=str(d.preparation_id), announcement_id=notice, announcement_title=title,
-                 version_number=v.version_number) for d, v, notice, title in rows]
+                 version_number=v.version_number, **({"sha256": frozen[d.id].sha256, "regions": list(frozen[d.id].regions)} if frozen else {})) for d, v, notice, title in rows]
 
 
 def find_uploaded_documents(context, arguments, *, session_factory=None):
@@ -89,17 +105,42 @@ def cleanup_unpublished(path, identifier, factory):
             if db.get(DocumentVersion, identifier) is not None:
                 return
     except Exception:
-        log.exception("Could not verify PDF publication | version=%s", identifier)
+        log.exception("Could not verify document publication | version=%s", identifier)
         return
     path.unlink(missing_ok=True)
+
+
+def edit_bytes(original, suffix, arguments, target=None):
+    regions = (target or {}).get("regions", [])
+    if suffix in NATIVE_EDITORS:
+        return NATIVE_EDITORS[suffix](original, arguments)
+    if regions:
+        import pymupdf as pdf
+        edited, count, pages = original, 0, set()
+        before = []
+        for region in regions:
+            old = region["original_text"]
+            before.append({"original_text": old, "page_number": region["page_number"]})
+            if old == arguments.replacement_text:
+                continue
+            exact = arguments.model_copy(update={"original_text": old, "page_number": region["page_number"]})
+            edited, n, affected = replace_pdf(edited, exact, target_rectangles={region["page_number"]: [pdf.Rect(region["rect"])]})
+            count += n
+            pages.update(affected)
+        return edited if count else None, count, sorted(pages), before
+    if arguments.original_text is None:
+        return assign_pdf_field(original, arguments)
+    edited, count, pages = replace_pdf(original, arguments)
+    return edited, count, pages, [{"original_text": arguments.original_text}]
 
 
 def edit_one(context, arguments, target, input_hash, factory):
     identifier, expected = UUID(target["document_id"]), UUID(target["version_id"])
     with factory() as db:
         document = owned(db, context, identifier)
-        if document.name != arguments.filename or not document.name.lower().endswith(".pdf"):
-            raise ToolFailure("invalid_arguments", "현재 텍스트 PDF의 문자열 교체만 지원합니다.")
+        suffix = PurePosixPath(document.name).suffix.lower()
+        if document.name != arguments.filename or suffix not in MIME_TYPES:
+            raise ToolFailure("invalid_arguments", "현재 텍스트 PDF, HWPX, HWP5, DOCX, XLSX의 내용 수정을 지원합니다.")
         versions = list(db.scalars(select(DocumentVersion).where(DocumentVersion.document_id == identifier)))
         cached = previous_result(versions, context.request_id, input_hash)
         if cached:
@@ -108,11 +149,9 @@ def edit_one(context, arguments, target, input_hash, factory):
         if current is None or current.id != expected:
             raise ToolFailure("revision_conflict", "처리 중 최신 버전이 바뀌었습니다. 새 요청으로 다시 실행해 주세요.")
         original, checksum = read_original(current), current.sha256
-    if arguments.original_text is None:
-        edited, count, pages, before_values = assign_pdf_field(original, arguments)
-    else:
-        edited, count, pages = replace_pdf(original, arguments)
-        before_values = [{"original_text": arguments.original_text}]
+        if target.get("sha256", checksum) != checksum:
+            raise ToolFailure("revision_conflict", "질문 이후 문서 내용이 바뀌었습니다. 최신 파일에서 다시 확인해 주세요.")
+    edited, count, pages, before_values = edit_bytes(original, suffix, arguments, target)
     if edited is None:
         return dict(status="unchanged", replacement_count=0, version_id=str(expected),
                     message="항목 값이 이미 요청한 값입니다." if arguments.original_text is None else "변경 전후 문자열이 같습니다.")
@@ -131,7 +170,7 @@ def edit_one(context, arguments, target, input_hash, factory):
             if any(v.sha256 == digest for v in versions):
                 raise ToolFailure("invalid_arguments", "동일한 내용의 과거 버전이 존재합니다. 이번 수정은 적용하지 않았습니다.")
             version_id = uuid4()
-            key = f"users/{context.user_id}/{identifier}/{version_id}.pdf"
+            key = f"users/{context.user_id}/{identifier}/{version_id}{suffix}"
             published = storage_path(key)
             published.parent.mkdir(parents=True, exist_ok=True)
             with published.open("xb") as output:
@@ -142,11 +181,11 @@ def edit_one(context, arguments, target, input_hash, factory):
                 previous_version_id=str(expected), original_text=arguments.original_text,
                 replacement_text=arguments.replacement_text, field_hint=arguments.field_hint,
                 operation="set_field" if arguments.original_text is None else "replace_text", before_values=before_values,
-                replacement_count=count, pages=pages)
+                replacement_count=count, pages=pages, document_format=suffix[1:])
             version = DocumentVersion(id=version_id, document_id=identifier,
                 version_number=max(v.version_number for v in versions) + 1, sha256=digest,
-                storage_key=key, mime_type="application/pdf", byte_size=len(edited),
-                is_current=True, extraction_status="pending", page_count=old.page_count,
+                storage_key=key, mime_type=MIME_TYPES[suffix], byte_size=len(edited),
+                is_current=True, extraction_status="pending", page_count=old.page_count if suffix == ".pdf" else None,
                 artifacts={"uploaded_text_edit": meta})
             document.updated_at = func.now()
             db.add(version)
@@ -205,6 +244,9 @@ def record_result(run_id, context, target_id, result, factory):
 def replace_uploaded_document_text(context, arguments, *, session_factory=None):
     factory = session_factory or get_session_factory()
     input_hash = hashlib.sha256(arguments.model_dump_json().encode()).hexdigest()
+    if context.resolved_edit_targets:
+        input_hash = hashlib.sha256((input_hash + json.dumps(
+            [target.model_dump(mode="json") for target in context.resolved_edit_targets], sort_keys=True)).encode()).hexdigest()
     run_id, state = batch_snapshot(context, arguments, input_hash, factory)
     policy = "chat_attachments_current_preparation" if context.uploaded_attachments else "all_exact_filename_current_preparation"
     log.info("uploaded_text_targets request_id=%s run_id=%s announcement_id=%s count=%s policy=%s",
@@ -219,7 +261,7 @@ def replace_uploaded_document_text(context, arguments, *, session_factory=None):
                 result = dict(status="failed", error_code=error.result.error.code,
                               message=error.result.error.message, replacement_count=0)
             except Exception:
-                log.exception("Uploaded PDF edit failed | request=%s document=%s", context.request_id, target["document_id"])
+                log.exception("Uploaded document edit failed | request=%s document=%s", context.request_id, target["document_id"])
                 result = dict(status="failed", error_code="internal_error",
                               message="문서 수정 중 오류가 발생했습니다.", replacement_count=0)
             record_result(run_id, context, target["document_id"], result, factory)
@@ -257,7 +299,7 @@ def format_edit_result(result):
              f"변경 없음 {data['unchanged']}개, 실패 {data['failed']}개."]
     for item in data["documents"]:
         name = item["filename"].replace("`", "")
-        prefix = f"{name} · 문서 ID: {item['document_id']}"
+        prefix = name
         if item["status"] == "updated":
             lines.append(f"- {prefix}: {item['replacement_count']}곳 변경, 버전 {item['version_number']} "
                          f"[다운로드]({item['download_url']})")

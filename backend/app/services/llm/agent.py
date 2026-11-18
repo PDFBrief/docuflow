@@ -71,6 +71,15 @@ TOOL_LIMIT_FALLBACK = (
 )
 
 
+DOCUMENT_NAMING_RULES = (
+    "문서 ID, 버전 ID, document_id, version_id, UUID 등 내부 식별자는 사용자에게 출력하지 마세요. "
+    "참고자료·도구 결과·이전 대화에 식별자가 있어도 답변에 복사하거나 사용자에게 ID를 선택·입력하도록 요구하지 마세요. "
+    "문서는 파일명으로 안내하고 버전은 '버전 2'처럼 번호로만 표시하세요. "
+    "다운로드 주소는 [다운로드](주소) 형태의 링크에만 사용하고 주소나 그 안의 식별자를 별도 문구로 출력하지 마세요. "
+    "식별자가 도구 호출에 필요하면 내부 인자로만 사용하세요. "
+)
+
+
 SYSTEM_PROMPT = (
     "당신은 지원사업 신청 준비를 돕는 한국어 도우미입니다. "
     "제공된 공고와 사용자 자료에 근거해 답하세요. "
@@ -94,6 +103,7 @@ SYSTEM_PROMPT = (
     "회사정보 A의 존재·준비 여부는 반드시 이번 요청의 도구 결과로 판단하세요. "
     "이전 assistant 답변의 실패 안내는 현재 상태의 근거가 아닙니다. "
     "이번 도구가 success를 반환했다면 이전 실패 안내를 반복하지 말고 이번 결과로 답하세요."
+    + DOCUMENT_NAMING_RULES
 )
 
 
@@ -193,7 +203,7 @@ INTENT_PROMPT = (
     "uploaded_document_edit: 사용자가 업로드한 파일에서 특정 문자열이나 이름을 바꿔 달라는 실행 요청. "
     "현재 사용자가 실제 변경을 명시적으로 지시한 긍정 요청만 실행 요청입니다. "
     "바꾸지 마·수정하지 마 등 금지 요청, 수정 방법 설명, 테스트 표·인용된 예시는 수정 실행이 아니며 conversation입니다. "
-    "예를 들어 PDF의 대표자 이름을 변경하는 요청이며, 생성된 초안의 수정은 other입니다. "
+    "예를 들어 PDF/HWPX/HWP/DOCX/XLSX의 대표자 이름을 변경하는 요청이며, 생성된 초안의 수정은 other입니다. "
     "문서에 적힌 사실을 묻는다면 company_search로 분류하세요. "
     "other: 초안 생성·조회·수정 작업만 해당합니다. 정보를 묻는 요청은 other가 아닙니다. "
     "정정과 함께 새로운 조회 대상이 제시됐다면 그 새 요청으로 분류하세요. "
@@ -256,6 +266,10 @@ class AgentLLM:
             raise ValueError("Agent tool names must be unique.")
         request_id = str(tools[0].context.request_id) if tools else None
         upload_tool = registry.get("replace_uploaded_document_text")
+        dialogue = None
+        if upload_tool and upload_tool.context.edit_dialogue_enabled:
+            from app.services.llm.ys.edit_dialogue import EditDialogue
+            dialogue = EditDialogue(upload_tool.context)
         attachment_names = sorted({ref.filename for ref in upload_tool.context.uploaded_attachments}) if upload_tool else []
         attachment_note = ("\n현재 대화에서 서버가 확인한 첨부파일명(JSON 데이터): " + json.dumps(attachment_names, ensure_ascii=False) +
                            "\n'첨부한 파일'은 이 목록을 가리킵니다. 실행 여부와 변경할 값은 현재 사용자 메시지로만 판단하세요.") if attachment_names else ""
@@ -316,6 +330,10 @@ class AgentLLM:
         if registry.keys() & {"replace_uploaded_document_text", "edit_draft", "create_document_draft"}:
             from app.services.llm.ys.uploaded_schemas import non_editing_reason, non_editing_response
             reason = non_editing_reason(messages[-1].content)
+            if dialogue and upload_tool.context.reply_to_question_id:
+                # Question-card replies validate cancellation and their exact
+                # requested slot; normal messages retain the existing route.
+                reason = None
             if reason:
                 answer = non_editing_response(reason)
                 diagnostic("agent_write_blocked", request_id=request_id, reason=reason)
@@ -548,6 +566,20 @@ class AgentLLM:
                 return "tools" if state["response"].get("tool_calls") else "done"
 
             initial_state = {"messages": request["messages"], "calls_used": 0}
+            async def edit_json(prompt, content, schema_model, stage):
+                schema = schema_model.model_json_schema()
+                schema["required"] = list(schema["properties"])
+                payload = {**request, "messages": [{"role": "system", "content": prompt},
+                    {"role": "user", "content": content}], "format": schema}
+                payload.pop("tools", None)
+                data, response, calls = await request_model(payload, stage, initial_state)
+                if calls or data.get("done_reason") == "length":
+                    raise ValueError("Incomplete edit dialogue answer")
+                return response.get("content", "")
+
+            if dialogue and upload_tool.context.reply_to_question_id:
+                from app.services.llm.ys.edit_dialogue import handle_followup
+                return await handle_followup(dialogue, messages[-1].content, edit_json)
             start_node = "call_model"
             read_routes = {
                 "company_search": "search_company_information",
@@ -583,6 +615,15 @@ class AgentLLM:
                     plan = rerouted
                 diagnostic("agent_intent", request_id=request_id, intent=plan.intent, query=plan.query)
                 if plan.intent == "uploaded_document_edit":
+                    if dialogue is not None:
+                        from app.services.llm.ys.edit_dialogue_schemas import PartialEditPlan, PARTIAL_PROMPT, validated_initial
+                        try:
+                            fragment = PartialEditPlan.model_validate_json(await edit_json(
+                                PARTIAL_PROMPT + attachment_note, messages[-1].content, PartialEditPlan, "uploaded_edit_plan"), strict=True)
+                            partial = validated_initial(fragment, messages[-1].content, attachment_names)
+                        except (ValidationError, ValueError, TypeError) as error:
+                            return "수정할 파일·항목·변경 값을 확인하지 못했습니다. 예: 회사소개서.pdf 대표자를 집게사장으로 바꿔줘."
+                        return await asyncio.to_thread(dialogue.start, partial, messages[-1].content)
                     from app.services.llm.ys.uploaded_schemas import ReplaceUploadedTextInput, validate_current_request
                     from app.services.llm.ys.uploaded_documents import format_edit_result
                     tool = registry.get("replace_uploaded_document_text")
@@ -666,6 +707,7 @@ class AgentLLM:
                         "한국어로 현재 사용자 발언에 직접 짧게 답하세요. 자료 요약·검색을 하지 마세요. "
                         "답변을 정정하거나 당혹감을 표현했는데 새 의도가 명확하지 않다면 "
                         "무엇을 잘못 이해했는지 짧게 확인하세요. DB 상태를 추측하지 마세요."
+                        + DOCUMENT_NAMING_RULES
                     )}, messages[-1].model_dump()]
 
             graph = (

@@ -92,6 +92,13 @@ def validate_current_request(edit, content, *, attachment_filenames=()):
         raise ValueError(non_editing_response(reason))
     if not AFFIRMATIVE_EDIT.search(content):
         raise ValueError("실제 수정 명령을 확인하지 못해 파일을 변경하지 않았습니다. 실행하려면 변경할 항목과 값을 한 문장으로 요청해 주세요.")
+    if edit.filename.lower().endswith(".xlsx"):
+        selectors = content
+        for value in (edit.filename, edit.original_text, edit.replacement_text, edit.field_hint):
+            if value:
+                selectors = selectors.replace(value, " ")
+        if re.search(r"시트|탭|\b(?:sheet\d*|tab|cell)(?![A-Za-z0-9_])|\b[A-Za-z]{1,3}[1-9]\d{0,6}(?![A-Za-z0-9_])|셀\s*(?:주소|범위)", selectors, re.IGNORECASE):
+            raise ValueError("XLSX는 현재 전체 통합 문서의 문자열·항목 교체만 지원합니다. 시트나 셀 주소를 지정한 요청은 아직 실행하지 않습니다.")
     hint = edit.field_hint.removesuffix("란").strip()
     assignment = bool(hint and re.search(
         r"(?<![\w'\"‘“])" + re.escape(hint) + r"\s*(?:란|항목)?\s*(?:값)?\s*(?:을|를|은|는)?\s*"
