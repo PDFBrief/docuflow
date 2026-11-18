@@ -8,6 +8,7 @@ class ChatMessageInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     clientMessageId: UUID
     content: str = Field(min_length=1, max_length=20000)
+    replyToQuestionId: UUID | None = None
 
     @field_validator("content")
     @classmethod
@@ -25,6 +26,7 @@ class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str
     createdAt: datetime
+    interaction: dict | None = None
 
 
 class ChatReply(ChatMessage):
@@ -36,3 +38,4 @@ class ChatHistory(BaseModel):
     messages: list[ChatMessage]
     hasMore: bool = False
     agentAvailable: bool = True
+    activeQuestionId: UUID | None = None

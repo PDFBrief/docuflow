@@ -1354,6 +1354,16 @@ a.notice-file-chip:hover {
 .chat-markdown hr { border: 0; border-top: 1px solid #cfded4; margin: 12px 0; }
 .chat-markdown img { max-width: 100%; height: auto; }
 .chat-message time { font-size: 9px; color: #8c9b91; }
+.chat-question-choices { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.chat-question-choices button { max-width: 100%; white-space: normal; text-align: left; }
+.chat-message.is-question { padding: 12px; border: 1px solid #9fcbb5; border-radius: 12px; background: linear-gradient(135deg, #f3fbf6, #fffdf1); box-shadow: 0 0 0 3px #e9f5ed, 0 4px 18px #8cba9e26; }
+.chat-question-badge { font-size: 11px; font-weight: 700; color: #287358; }
+.is-question .chat-markdown { background: transparent; color: #245d48; padding: 5px 0; }
+.chat-question-reply { display: grid; gap: 7px; width: 100%; }
+.chat-question-reply label { font-size: 11px; color: #466454; }
+.chat-question-reply textarea { width: 100%; min-height: 64px; resize: vertical; padding: 9px; border: 1px solid #b5cfc0; border-radius: 7px; background: #fff; color: var(--ink); font: inherit; font-size: 12px; }
+.chat-question-reply textarea:focus-visible { outline: 2px solid #479d75; outline-offset: 2px; }
+.chat-question-reply small { color: #61786a; font-size: 10px; line-height: 1.6; }
 .chat-turn { display: flex; flex-direction: column; flex: none; gap: 18px; border-radius: 10px; outline: 1px solid transparent; outline-offset: 7px; }
 .chat-turn:has(.assistant:hover), .chat-turn:focus-within { outline-color: #d8e5dd; background: #fafcfb; }
 .chat-turn-delete { opacity: 0; pointer-events: none; border: 0; background: transparent; color: #aa5243; font-size: 10px; padding: 4px 0; cursor: pointer; }

@@ -212,6 +212,7 @@ class AgentConversationMessage(Base):
     client_message_id = sa.Column(UUID(as_uuid=True), nullable=False)
     role = sa.Column(sa.String(16), nullable=False)
     content = sa.Column(sa.Text, nullable=False)
+    interaction = sa.Column(JSONB)
     created_at = sa.Column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
     )

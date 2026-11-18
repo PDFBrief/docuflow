@@ -2,12 +2,17 @@ import os
 import shutil
 import subprocess
 import tempfile
+import base64
+import hashlib
 from pathlib import Path
 from pathlib import PurePosixPath
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
+from pydantic import ValidationError
+from .hwp_editing import HwpEditInput, HwpEditFailure, converter_binary, edit_native_hwp
 
 app = FastAPI()
 
@@ -130,3 +135,40 @@ async def convert(file: UploadFile = File(...)):
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.post("/edit/hwp")
+async def edit_hwp(file: UploadFile = File(...), edit: str = Form(...)):
+    work_dir = None
+    try:
+        if Path(file.filename or "").suffix.lower() != ".hwp":
+            raise HTTPException(415, "HWP 원본 파일이 필요합니다.")
+        try:
+            request = HwpEditInput.model_validate_json(edit, strict=True)
+        except ValidationError:
+            raise HTTPException(422, "수정할 항목 또는 변경 전·후 문자열을 확인해 주세요.") from None
+        work_dir = Path(tempfile.mkdtemp(prefix="df-hwp-edit-"))
+        source = work_dir / "source.hwp"
+        max_bytes = int(os.getenv("CONVERSION_MAX_FILE_BYTES", str(50 * 1024 * 1024)))
+        size = 0
+        with source.open("wb") as stream:
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if size > max_bytes:
+                    raise HTTPException(413, "수정할 HWP 파일이 업로드 크기 제한을 넘었습니다.")
+                stream.write(chunk)
+        if not size:
+            raise HTTPException(400, "비어 있는 파일은 수정할 수 없습니다.")
+        content, count, before, source_hash = await run_in_threadpool(edit_native_hwp, source, request, work_dir)
+        if content is not None and len(content) > max_bytes:
+            raise HTTPException(413, "수정된 HWP 파일이 크기 제한을 넘었습니다.")
+        return dict(format="hwp", source_sha256=source_hash,
+            output_sha256=hashlib.sha256(content).hexdigest() if content is not None else None,
+            content=base64.b64encode(content).decode("ascii") if content is not None else None,
+            replacement_count=count, before_values=before)
+    except HwpEditFailure as error:
+        raise HTTPException(error.status_code, str(error)) from None
+    finally:
+        if work_dir is not None:
+            shutil.rmtree(work_dir, ignore_errors=True)
+        await file.close()

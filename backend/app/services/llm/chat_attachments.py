@@ -44,7 +44,7 @@ def split_attachment_footer(content):
     return content, ()
 
 
-def bind_chat_attachments(context, content, *, session_factory=None):
+def bind_chat_attachments(context, content, *, session_factory=None, allow_stale=False):
     """Current attachments win; deictic follow-ups may use the same chat's last upload."""
     instruction, refs = split_attachment_footer(content)
     current = bool(refs)
@@ -88,6 +88,7 @@ def bind_chat_attachments(context, content, *, session_factory=None):
             if not refs:
                 return context, content
         verified = {}
+        stale = False
         for ref in refs:
             row = db.execute(select(Document, DocumentVersion).join(
                 Preparation, Preparation.id == Document.preparation_id).join(
@@ -106,11 +107,14 @@ def bind_chat_attachments(context, content, *, session_factory=None):
             own_retry = (previous_edit.get("request_id") == str(context.request_id) and
                          previous_edit.get("previous_version_id") == str(ref.version_id))
             if current and version.id != ref.version_id and not own_retry:
-                raise ToolFailure("revision_conflict", "첨부 후 문서 버전이 변경됐습니다. 최신 파일을 다시 첨부해 주세요.")
+                if not allow_stale:
+                    raise ToolFailure("revision_conflict", "첨부 후 문서 버전이 변경됐습니다. 최신 파일을 다시 첨부해 주세요.")
+                stale = True
             bound = ref if current else ref.model_copy(update={"version_id": version.id})
             if ref.document_id in verified and verified[ref.document_id].version_id != bound.version_id:
                 raise ToolFailure("revision_conflict", "같은 문서의 서로 다른 버전이 첨부되어 있습니다.")
             verified[ref.document_id] = bound
     log.info("chat_attachments_bound request_id=%s conversation_id=%s count=%s source=%s",
              context.request_id, context.conversation_id, len(verified), "current" if current else "history")
-    return context.model_copy(update={"uploaded_attachments": tuple(verified.values())}), instruction
+    return context.model_copy(update={"uploaded_attachments": tuple(verified.values()),
+        "stale_attachments": stale, "current_attachments": current}), instruction
