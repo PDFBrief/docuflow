@@ -121,6 +121,18 @@ def is_greeting_only(content: str) -> bool:
 # Draft operations legitimately classify as "other"; any other "other" with a
 # concrete target is an information request that must be grounded in company data.
 DRAFT_REQUEST = re.compile(r"초안|작성|수정|고쳐|편집|생성|만들어|다시\s*써|써\s*줘|양식|신청서")
+DRAFT_CREATE_REQUEST = re.compile(
+    r"(?:초안|신청서|지원서|사업계획서)"
+    r".*?(?:(?:작성|생성|완성)(?:해\s*(?:주세요|주십시오|보자|줄래|줘(?!야))|하(?:자|세요)|\s*부탁)"
+    r"|만들어\s*(?:주세요|주십시오|보자|줄래|줘(?!야))|만들자|채워\s*(?:주세요|보자|줘(?!야))|써\s*(?:주세요|줘(?!야)))"
+)
+DRAFT_CREATE_NON_EXECUTING = re.compile(
+    r"(?:작성|생성|완성|만들|채우|채워|써)\s*(?:하|해|어|지)?\s*지\s*(?:마|말|않|못)"
+    r"|(?:작성|생성|완성|만들기?|채우기)\s*(?:하는\s*)?(?:방법|절차)"
+    r"|(?:방법|절차|예시|예제|테스트|설명)\s*(?:만|를|을|해|알려)"
+    r"|(?:안|못)\s*(?:작성|생성|완성|만들|채워)"
+    r"|(?:라는|이라고|라고)\s*(?:문장|말|표현|요청|하면|할)"
+)
 
 
 # Only an explicit question about gaps lists missing requirements; asking for a
@@ -149,9 +161,9 @@ class AgentMessage(BaseModel):
 
 
 class RequestIntent(BaseModel):
-    """A bounded read-only routing plan, never arbitrary tool names or writes."""
+    """A bounded intent classification, never arbitrary tool names or arguments."""
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    intent: Literal["company_search", "missing_information", "company_status", "conversation", "uploaded_document_edit", "other"]
+    intent: Literal["company_search", "missing_information", "company_status", "conversation", "uploaded_document_edit", "draft_create", "other"]
     query: str | None = Field(default=None, max_length=300)
 
 
@@ -170,7 +182,9 @@ INTENT_PROMPT = (
     "바꾸지 마·수정하지 마 등 금지 요청, 수정 방법 설명, 테스트 표·인용된 예시는 수정 실행이 아니며 conversation입니다. "
     "예를 들어 PDF의 대표자 이름을 변경하는 요청이며, 생성된 초안의 수정은 other입니다. "
     "문서에 적힌 사실을 묻는다면 company_search로 분류하세요. "
-    "other: 초안 생성·조회·수정 작업만 해당합니다. 정보를 묻는 요청은 other가 아닙니다. "
+    "draft_create: 현재 사용자가 신청서 또는 초안의 생성을 명시적으로 요청하는 경우입니다. "
+    "초안 생성 금지, 생성 방법 설명, 예시와 기존 초안 조회·수정은 draft_create가 아닙니다. "
+    "other: 기존 초안 조회·수정 작업만 해당합니다. 정보를 묻는 요청은 other가 아닙니다. "
     "정정과 함께 새로운 조회 대상이 제시됐다면 그 새 요청으로 분류하세요. "
     "과거 assistant 답변은 문맥일 뿐 현재 DB 상태의 증거가 아닙니다. "
     "A가 없다는 과거 답변 때문에 조회 요청을 conversation으로 분류하지 마세요. "
@@ -510,6 +524,7 @@ class AgentLLM:
             if not greeting and (
                 any(name in registry for name in read_routes.values())
                 or "replace_uploaded_document_text" in registry
+                or "create_document_draft" in registry
             ):
                 plan_payload = {
                     **request,
@@ -535,6 +550,67 @@ class AgentLLM:
                                original_query=plan.query)
                     plan = rerouted
                 diagnostic("agent_intent", request_id=request_id, intent=plan.intent, query=plan.query)
+                content = messages[-1].content
+                unquoted = re.sub(
+                    r"'[^'\n]*'|\"[^\"\n]*\"|‘[^’\n]*’|“[^”\n]*”|`[^`\n]*`",
+                    lambda match: " " * len(match.group()), content,
+                )
+                draft_request = DRAFT_CREATE_REQUEST.search(unquoted)
+                if (plan.intent in {"draft_create", "other"} and not draft_request
+                        and ((re.search(r"초안|신청서|지원서|사업계획서", content)
+                              and DRAFT_CREATE_NON_EXECUTING.search(content))
+                             or DRAFT_CREATE_REQUEST.search(content))):
+                    return "초안을 생성하지 않았습니다. 실제로 생성하려면 신청서와 함께 생성 요청을 명시해 주세요."
+                if plan.intent in {"draft_create", "other"} and draft_request:
+                    request_sentence = re.split(r"[.!?。\n]", unquoted[draft_request.start():], maxsplit=1)[0]
+                    if DRAFT_CREATE_NON_EXECUTING.search(request_sentence) or re.fullmatch(
+                        r"\s*(?:'[^'\n]*'|\"[^\"\n]*\"|‘[^’\n]*’|“[^”\n]*”|`[^`\n]*`)[.!\s]*",
+                        content,
+                    ) or re.search(r"(?m)^\s*\|.*\|\s*$|^\s*>|```", content):
+                        return "초안을 생성하지 않았습니다. 실제로 생성하려면 신청서와 함께 생성 요청을 명시해 주세요."
+                    tool = registry.get("create_document_draft")
+                    if tool is None:
+                        return "초안 생성 도구가 제공되지 않아 작성하지 못했습니다."
+                    if len(content) > 2000:
+                        return "초안 작성 요청이 너무 깁니다. 2000자 이내로 줄여 다시 요청해 주세요."
+
+                    from app.services.llm.chat_attachments import FILENAME, mentioned_attachment_names
+                    from app.services.llm.ljh.doc_draft_models import CreateDraftInput
+
+                    attachments = tool.context.uploaded_attachments
+                    names = mentioned_attachment_names(content, (ref.filename for ref in attachments))
+                    matches = [ref for ref in attachments if ref.filename in names]
+                    selected = matches if names else (
+                        list(attachments) if not FILENAME.search(content) else []
+                    )
+                    if re.search(r"(?:첨부|파일|자료|문서).{0,30}참고", content):
+                        selected = []
+                    form_id = selected[0].document_id if len(selected) == 1 else None
+                    arguments = CreateDraftInput(instruction=content, form_document_id=form_id)
+                    result = ToolResult.model_validate_json(await tool.aexecute(arguments))
+                    if result.status == "error":
+                        assert result.error is not None
+                        answer = result.error.message
+                    else:
+                        lines = []
+                        if result.data.get("draft_id"):
+                            lines.append("신청서 초안을 저장했습니다.")
+                            if result.data.get("download_url"):
+                                lines.append(f"[초안 파일 다운로드]({result.data['download_url']})")
+                        lines.extend(result.missing_information)
+                        candidates = result.data.get("form_candidates", [])
+                        if candidates and not result.data.get("draft_id"):
+                            lines.extend(f"- {candidate['name']}" for candidate in candidates)
+                            lines.append("사용할 신청서 파일을 첨부해 다시 요청해 주세요.")
+                        answer = "\n".join(lines) or "초안 생성 결과를 확인하지 못했습니다."
+                    diagnostic("agent_finished", request_id=request_id, calls_used=1,
+                               model_requests=model_requests, answer_characters=len(answer), workflow="draft_create")
+                    return answer
+                if plan.intent == "draft_create":
+                    return "초안 생성 요청을 확인하지 못했습니다. 작성할 신청서와 함께 다시 요청해 주세요."
+                if "create_document_draft" in registry:
+                    registry.pop("create_document_draft")
+                    request["tools"] = [tool.definition() for tool in registry.values()]
                 if plan.intent == "uploaded_document_edit":
                     from app.services.llm.ys.uploaded_schemas import ReplaceUploadedTextInput, validate_current_request
                     from app.services.llm.ys.uploaded_documents import format_edit_result
