@@ -6,6 +6,14 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
+class AttachedUpload(BaseModel):
+    """Server-verified attachment reference; never a model-supplied selector."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    document_id: UUID
+    version_id: UUID
+    filename: str
+
+
 class AgentContext(BaseModel):
     """Server-owned scope, not proof of permission to an arbitrary resource.
 
@@ -18,6 +26,7 @@ class AgentContext(BaseModel):
     announcement_id: str = Field(min_length=1)
     conversation_id: UUID
     request_id: UUID
+    uploaded_attachments: tuple[AttachedUpload, ...] = ()
 
 
 class ToolInput(BaseModel):

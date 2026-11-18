@@ -88,7 +88,10 @@ async def convert(file: UploadFile = File(...)):
         raise HTTPException(status_code=415, detail=f"Unsupported file type: {suffix}")
 
     work_dir = Path(tempfile.mkdtemp(prefix="docuflow-convert-"))
-    input_path = work_dir / filename
+    # hwp-cli repeats the output stem in its atomic-save path. A 64-character
+    # storage hash can exceed Windows MAX_PATH during the ACL step.
+    # Keep internal paths short; FileResponse retains the client's filename.
+    input_path = work_dir / f"source{suffix}"
     output_dir = work_dir / "out"
     output_dir.mkdir()
     try:
