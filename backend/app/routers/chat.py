@@ -4,6 +4,7 @@ import json
 from sqlalchemy import select, func, text, delete
 import uuid
 import httpx
+import logging
 from anyio import from_thread
 from app.services.llm.agent import AgentMessage as ModelMessage, get_agent_llm
 from app.services.llm.tools import get_agent_tools
@@ -17,6 +18,17 @@ from app.models import Announcement, User, AgentConversation, AgentConversationM
 from app.schemas.chat import ChatHistory, ChatMessage, ChatMessageInput, ChatReply
 
 router = APIRouter(prefix="/api/notices", tags=["agent chat"])
+log = logging.getLogger("uvicorn.error")
+
+
+def reply_failure(error):
+    """User-facing reason for a failed reply; the cause itself goes to the log."""
+    if isinstance(error, httpx.TimeoutException):
+        return "답변 생성 시간이 초과되었습니다. 다른 작업이 끝난 뒤 다시 전송해 주세요."
+    if isinstance(error, httpx.HTTPError):
+        return "모델 서버(Ollama)에 연결하지 못했습니다. 잠시 후 다시 전송해 주세요."
+    return "답변을 만들지 못했습니다. 확인하고 싶은 내용을 조금 더 구체적으로 적어 다시 전송해 주세요."
+
 
 
 def message_view(message):
@@ -302,11 +314,13 @@ def send_reply(announcement_id, payload, user, db):
                         request_id=payload.clientMessageId,
                     ),
                 )
-            except (httpx.HTTPError, RuntimeError, ValueError):
-                raise HTTPException(
-                    503,
-                    "모델 응답을 받지 못했습니다. Ollama 실행 상태를 확인하고 다시 전송해 주세요.",
-                ) from None
+            except (httpx.HTTPError, RuntimeError, ValueError) as error:
+                log.warning(
+                    "agent_reply_failed request_id=%s error_type=%s error=%s",
+                    payload.clientMessageId, type(error).__name__, str(error)[:300],
+                    exc_info=not isinstance(error, httpx.TimeoutException),
+                )
+                raise HTTPException(503, reply_failure(error)) from None
             db.execute(
                 insert(AgentConversationMessage)
                 .values(

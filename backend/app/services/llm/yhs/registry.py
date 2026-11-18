@@ -80,8 +80,8 @@ TOOL_DESCRIPTIONS = {
     ),
 
     "get_company_information_status": (
-        "기업정보의 검증 상태를 조회한다. "
-        "확인 대기, 확인 완료, 관련 없음 판정 항목 수를 집계한다."
+        "회사정보 A가 얼마나 준비됐는지만 집계한다: 공고 요구사항별 판정 수와 저장된 근거 수. "
+        "사업성·계획·실적 같은 내용 질문에는 쓰지 않는다. 내용은 search_company_information으로 조회한다."
     ),
 
     "check_eligibility": (

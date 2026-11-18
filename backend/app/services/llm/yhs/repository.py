@@ -18,6 +18,7 @@
 
 import math
 import re
+from collections import Counter
 
 from typing import Any, Awaitable, Callable
 
@@ -25,6 +26,37 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.llm.contracts import AgentContext
+
+
+REQUIREMENT_GROUPS = {
+    "supported": ("supported",),
+    "partial": ("partial",),
+    "missing_evidence": ("missing_evidence", "not_found_in_uploaded_sources", "not_found_in_selected_sources"),
+    "unchecked": ("budget_exhausted", "validation_error", "validation_incomplete", "screening_unresolved"),
+    "excluded": ("not_applicable", "invalid_requirement"),
+}
+
+
+def summarize_requirements(records) -> dict | None:
+    """How the notice requirements of the current A were judged.
+
+    This is the readiness of A per requirement, not a judgement of the business:
+    "missing_evidence" means the uploads did not answer it.
+    """
+    records = [r for r in records or [] if isinstance(r, dict)]
+    if not records:
+        return None
+    counts = Counter(r.get("status") for r in records)
+
+    def titles(group):
+        return [str((r.get("requirement") or {}).get("title") or "")[:80]
+                for r in records if r.get("status") in REQUIREMENT_GROUPS[group]][:5]
+
+    summary = {"total": len(records)}
+    summary.update({group: sum(counts[s] for s in statuses) for group, statuses in REQUIREMENT_GROUPS.items()})
+    summary["missing_titles"] = titles("missing_evidence")
+    summary["unchecked_titles"] = titles("unchecked")
+    return summary
 
 
 class CompanyInformationUnavailable(Exception):
@@ -579,6 +611,8 @@ class CompanyUnitRepository:
                 :document_id AS document_id,
                 (SELECT a.status FROM company_information_documents a
                  WHERE CAST(a.id AS TEXT) = :document_id) AS document_status,
+                (SELECT a.requirements FROM company_information_documents a
+                 WHERE CAST(a.id AS TEXT) = :document_id) AS requirements,
                 COUNT(*) AS total_units,
 
                 COUNT(DISTINCT document_id)
@@ -628,8 +662,10 @@ class CompanyUnitRepository:
             params,
         )
 
-        # 3. 집계 결과 반환.
-        return dict(result.mappings().one())
+        # 3. 집계 결과 반환. 요구사항별 판정은 원본 대신 요약만 넘긴다.
+        status = dict(result.mappings().one())
+        status["requirement_summary"] = summarize_requirements(status.pop("requirements", None))
+        return status
 
 
     async def get_missing_information(self, owner_id: str) -> dict:
