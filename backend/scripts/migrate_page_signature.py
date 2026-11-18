@@ -1,5 +1,8 @@
 """One-time: mark page summaries made while the Ollama address was part of the signature."""
 import json, os, sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sqlalchemy import text
 from app.database import get_engine
 from app.services.document_page_diff import page_hash, pipeline_signature
