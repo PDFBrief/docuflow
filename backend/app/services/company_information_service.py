@@ -186,7 +186,19 @@ def status_view(db,owner,announcement):
                          'round':auto.get('round',1),'maxRounds':max_rounds(),'stopped':auto.get('stopped')} if auto else None,
         # What a draft uses right now: the newest saved round.
         'requirementCounts':{'total':len(saved),'unchecked':unchecked_count(saved)} if saved else None,
+        'queue':queue_view(db,latest) if latest.status=='queued' else None,
         'createdAt':latest.created_at.isoformat(),'finishedAt':latest.finished_at.isoformat() if latest.finished_at else None}
+
+
+def queue_view(db,job):
+    """Place of a queued A job in the single worker's order; counts only, never other users' work."""
+    from sqlalchemy import and_,or_
+    ahead=db.scalar(select(func.count()).select_from(A).where(A.status=='queued',
+        or_(A.created_at<job.created_at,and_(A.created_at==job.created_at,A.id<job.id))))
+    running=db.scalar(select(func.count()).select_from(A).where(A.status=='running'))
+    # Each job ahead runs one round of at most the job time target.
+    minutes=math.ceil(float(os.getenv('COMPANY_INFORMATION_MAX_WAIT_SECONDS','600'))/60)
+    return {'ahead':ahead,'running':running,'waitMinutes':(ahead+running)*minutes}
 
 
 def claim(db):
@@ -196,7 +208,7 @@ def claim(db):
         job.status='queued' if job.attempts<3 else 'failed'
         job.locked_by=None;job.error_message='작업이 중단되어 재시도합니다.' if job.status=='queued' else '반복 중단으로 실패했습니다. 다시 준비해 주세요.'
     db.flush()
-    row=db.scalar(select(A).where(A.status=='queued').order_by(A.created_at).with_for_update(skip_locked=True).limit(1))
+    row=db.scalar(select(A).where(A.status=='queued').order_by(A.created_at,A.id).with_for_update(skip_locked=True).limit(1))
     if not row:return None
     row.status='running';row.locked_by=uuid4().hex;row.lease_expires_at=now()+timedelta(seconds=90);row.attempts+=1
     row.error_message=None

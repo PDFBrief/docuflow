@@ -1,17 +1,29 @@
 import type { Doc } from '../../types/workspace'
 import { Button } from '../../components/common/Button'
 import { Icon } from '../../components/common/Icon'
+import { queueText } from './useDocumentProcessing'
+import type { ProcessingView } from './useDocumentProcessing'
 
 type DocumentListProps = {
   selectedFileId?: string | null
   documents: Doc[]
   onRemove: (id: string) => void
+  processing?: (doc: Doc) => ProcessingView
+}
+
+function processingLabel(view: ProcessingView | undefined) {
+  if (!view || view.state === 'ready') return ''
+  if (view.state === 'running') return '분석·임베딩 중'
+  if (view.state === 'failed') return '처리 실패 · 삭제 후 다시 올려 주세요'
+  const queue = queueText(view.queue)
+  return '분석 대기' + (queue ? ' · ' + queue : '')
 }
 
 export function DocumentList({
   documents,
   selectedFileId,
   onRemove,
+  processing,
 }: DocumentListProps) {
   return (
     <>
@@ -29,7 +41,9 @@ export function DocumentList({
         </div>
       ) : (
         <div className="file-list">
-          {documents.map((doc) => (
+          {documents.map((doc) => {
+            const label = processingLabel(processing?.(doc))
+            return (
             <div
               className={
                 'file-row' + (selectedFileId === doc.id ? ' selected' : '')
@@ -41,7 +55,7 @@ export function DocumentList({
               </span>
               <div className="file-name">
                 <a className="document-download" href={doc.downloadUrl} title="원본 다운로드"><strong>{doc.name}</strong></a>
-                <small>{doc.size}{doc.versionNumber > 1 ? ' · 버전 ' + doc.versionNumber : ''}</small>
+                <small>{doc.size}{doc.versionNumber > 1 ? ' · 버전 ' + doc.versionNumber : ''}{label ? ' · ' + label : ''}</small>
               </div>
               <span className="document-category-label">{doc.category}</span>
               <Button
@@ -52,7 +66,8 @@ export function DocumentList({
                 <Icon name="close" size={16} />
               </Button>
             </div>
-          ))}
+            )
+          })}
         </div>
       )}
     </>

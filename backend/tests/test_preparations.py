@@ -132,11 +132,11 @@ class PreparationStorageTests(unittest.TestCase):
             data={"relative_path": relative or name},
         )
 
-    def background_upload(self):
+    def background_upload(self, name="application.pdf", body=b"%PDF-background"):
         self.client.put("/api/preparations/" + self.notices[0])
         response = self.client.post(
             "/api/preparations/" + self.notices[0] + "/documents",
-            files={"file": ("application.pdf", b"%PDF-background", "application/pdf")},
+            files={"file": (name, body, "application/pdf")},
             data={"background_processing": "true"},
         )
         self.assertEqual(response.status_code, 200, response.text)
@@ -158,6 +158,19 @@ class PreparationStorageTests(unittest.TestCase):
         self.assertFalse(work_once(self.worker_factory))
         self.owner = self.users[1]
         self.assertEqual(self.client.get(status_url).status_code, 404)
+
+    def test_queued_upload_reports_its_place_in_the_processing_queue(self):
+        from app.services.chat_upload_worker import work_once
+        first = self.background_upload("first.pdf", b"%PDF-first")
+        second = self.background_upload("second.pdf", b"%PDF-second")
+        self.assertEqual(self.client.get(first["downloadUrl"] + "/status").json()["queue"],
+                         {"ahead": 0, "running": 0, "retrying": False})
+        self.assertEqual(self.client.get(second["downloadUrl"] + "/status").json()["queue"]["ahead"], 1)
+        with patch("app.services.preparations.process_uploaded_version"):
+            self.assertTrue(work_once(self.worker_factory))
+        state = self.client.get(second["downloadUrl"] + "/status").json()
+        self.assertEqual(state["queue"]["ahead"], 0)
+        self.assertIsNone(self.client.get(first["downloadUrl"] + "/status").json()["queue"])
 
     def test_background_worker_retries_are_bounded(self):
         from app.services.chat_upload_worker import work_once, now
