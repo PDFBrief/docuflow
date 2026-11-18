@@ -14,6 +14,15 @@ class AttachedUpload(BaseModel):
     filename: str
 
 
+class ResolvedEditTarget(BaseModel):
+    """Immutable server-selected source and optional PDF value rectangles."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    document_id: UUID
+    version_id: UUID
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    regions: tuple[dict[str, Any], ...] = ()
+
+
 class AgentContext(BaseModel):
     """Server-owned scope, not proof of permission to an arbitrary resource.
 
@@ -27,6 +36,11 @@ class AgentContext(BaseModel):
     conversation_id: UUID
     request_id: UUID
     uploaded_attachments: tuple[AttachedUpload, ...] = ()
+    resolved_edit_targets: tuple[ResolvedEditTarget, ...] = ()
+    edit_dialogue_enabled: bool = False
+    reply_to_question_id: UUID | None = None
+    stale_attachments: bool = False
+    current_attachments: bool = False
 
 
 class ToolInput(BaseModel):

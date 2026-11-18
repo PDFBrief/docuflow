@@ -16,6 +16,8 @@ type Attachment = {
 
 export function AgentChatPanel({ notice }: { notice: Notice }) {
   const [messages, setMessages] = useState<ChatMessage[]>([])
+  const [activeQuestionId, setActiveQuestionId] = useState<string | null>(null)
+  const [questionDraft, setQuestionDraft] = useState({ id: '', text: '' })
   const [draft, setDraft] = useState('')
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [uploading, setUploading] = useState(false)
@@ -31,15 +33,18 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
   const [revision, setRevision] = useState(0)
   const list = useRef<HTMLDivElement>(null)
   const preserveHeight = useRef<number | null>(null)
-  const pending = useRef<{ content: string; id: string } | null>(null)
+  const pending = useRef<{ content: string; id: string; questionId?: string } | null>(null)
   const sendController = useRef<AbortController | null>(null)
   const olderController = useRef<AbortController | null>(null)
+  const questionMessage = [...messages].reverse().find((message) => message.role === 'assistant' &&
+    message.interaction?.type === 'edit_question' && message.interaction.questionId === activeQuestionId)
   useEffect(() => {
     const controller = new AbortController()
     fetchChat(notice.id, controller.signal)
       .then((history) => {
         if (controller.signal.aborted) return
         setMessages(history.messages)
+        setActiveQuestionId(history.activeQuestionId ?? null)
         setHasMore(history.hasMore)
       })
       .catch((reason) => {
@@ -121,30 +126,41 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
       if (!controller.signal.aborted) setUploading(false)
     }
   }
-  const submit = async () => {
-    const sendable = attachments.filter((item) => item.document && !item.sent && item.status !== 'failed')
+  const submit = async (choiceAnswer?: string, questionId?: string) => {
+    const acceptsAttachments = !questionId || ['reattach', 'filename'].includes(questionMessage?.interaction?.kind ?? '')
+    const sendable = acceptsAttachments ? attachments.filter((item) => item.document && !item.sent && item.status !== 'failed') : []
     const attachmentText = sendable.map((item) => {
       const file = item.document!
       return `첨부파일: ${file.name}\n문서 ID: ${file.id} / 버전 ID: ${file.versionId}\n처리 상태: ${item.status === 'ready' ? '완료' : '처리 중 — 완료 후 초안 작성에 사용 가능'}`
     }).join('\n\n')
-    const content = [draft.trim() || (sendable.length ? '첨부한 신청서 양식을 확인해 주세요.' : ''), attachmentText].filter(Boolean).join('\n\n')
+    const content = [choiceAnswer ?? (draft.trim() || (sendable.length ? '첨부한 신청서 양식을 확인해 주세요.' : '')), attachmentText].filter(Boolean).join('\n\n')
     if (!content || loading || sending || deleting) return
     if (content.length > 20000) {
       setError('첨부파일 정보를 포함한 메시지가 너무 깁니다. 내용을 줄이거나 파일을 나누어 전송해 주세요.')
       return
     }
-    if (!pending.current || pending.current.content !== content)
-      pending.current = { content, id: crypto.randomUUID() }
+    if (!pending.current || pending.current.content !== content || pending.current.questionId !== questionId)
+      pending.current = { content, id: crypto.randomUUID(), questionId }
     const controller = new AbortController()
     sendController.current = controller
     setSending(true)
     setError('')
     try {
-      const message = await sendChat(notice.id, content, pending.current.id, controller.signal)
+      const message = await sendChat(notice.id, content, pending.current.id, controller.signal, pending.current.questionId)
       if (controller.signal.aborted) return
       setMessages((previous) => [...previous, ...[message, message.assistantMessage]
         .filter((item) => !previous.some((m) => m.id === item.id))])
-      setDraft('')
+      const interaction = message.assistantMessage.interaction
+      if (interaction?.type === 'edit_question') setActiveQuestionId(interaction.questionId ?? null)
+      if (interaction?.type === 'edit_result') {
+        setActiveQuestionId(null)
+        if (interaction.status === 'stale') {
+          const history = await fetchChat(notice.id, controller.signal)
+          if (!controller.signal.aborted) setActiveQuestionId(history.activeQuestionId ?? null)
+        }
+      }
+      if (questionId) setQuestionDraft({ id: '', text: '' })
+      else setDraft('')
       setAttachments((previous) => previous.map((item) => sendable.some((sent) => sent.key === item.key) ? { ...item, sent: true } : item))
       pending.current = null
     } catch (reason) {
@@ -182,6 +198,8 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
       if (controller.signal.aborted) return
       if (list.current) preserveHeight.current = list.current.scrollHeight - list.current.scrollTop
       setMessages((previous) => previous.filter((message) => message.turnId !== turnId))
+      const history = await fetchChat(notice.id, controller.signal)
+      if (!controller.signal.aborted) setActiveQuestionId(history.activeQuestionId ?? null)
     } catch (reason) {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : '대화를 삭제하지 못했습니다.')
     } finally {
@@ -212,13 +230,33 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
               <p>신청 준비에 필요한 질문과 요청을 적어두세요.<br />대화는 이 공고에만 저장돼요.</p>
             </div>}
             {turns.map(([turnId, items]) => <div className="chat-turn" key={turnId}>
-            {items.map((message) => <article className={'chat-message ' + message.role} key={message.id} tabIndex={message.role === 'assistant' ? 0 : undefined}>
+            {items.map((message) => <article className={'chat-message ' + message.role + (message.id === questionMessage?.id ? ' is-question' : '')} key={message.id} tabIndex={message.role === 'assistant' ? 0 : undefined}>
               <span className="chat-message-author">{message.role === 'user' ? '나' : '공고 에이전트'}</span>
+              {message.id === questionMessage?.id && <span className="chat-question-badge">✦ 답변을 기다리고 있어요</span>}
               {message.role === 'assistant'
                 ? <div className="chat-markdown"><Markdown remarkPlugins={[remarkGfm]} skipHtml
                     components={{ a: ({ children, href }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> }}
                   >{message.content}</Markdown></div>
                 : <p>{message.content}</p>}
+              {message.interaction?.type === 'edit_question' && message.id === questionMessage?.id &&
+                <div className="chat-question-reply" aria-label="업로드 문서 수정 질문에 답변">
+                  <label htmlFor={'question-reply-' + message.id}>이 질문에 답변</label>
+                  <textarea id={'question-reply-' + message.id} rows={2} maxLength={2000}
+                    placeholder="질문에 필요한 답변을 입력해 주세요"
+                    value={questionDraft.id === message.interaction.questionId ? questionDraft.text : ''}
+                    disabled={sending || loading || deleting !== null}
+                    onChange={(event) => setQuestionDraft({ id: message.interaction?.questionId ?? '', text: event.target.value })} />
+                  <div className="chat-question-choices">
+                  {message.interaction.choices?.map((choice) => <Button key={choice.answer}
+                    disabled={sending || loading || deleting !== null}
+                    onClick={() => { void submit(choice.answer, message.interaction?.questionId) }}>{choice.label}</Button>)}
+                  <Button disabled={sending || loading || deleting !== null || questionDraft.id !== message.interaction.questionId || !questionDraft.text.trim()}
+                    onClick={() => { void submit(questionDraft.text.trim(), message.interaction?.questionId) }}>답변 보내기</Button>
+                  <Button disabled={sending || loading || deleting !== null}
+                    onClick={() => { void submit('취소', message.interaction?.questionId) }}>수정 취소</Button>
+                  </div>
+                  <small>다른 질문이나 초안 요청은 아래 일반 채팅창에서 보내 주세요.</small>
+                </div>}
               <time dateTime={message.createdAt} title={new Date(message.createdAt).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' })}>
                 {new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', hour: 'numeric', minute: '2-digit' }).format(new Date(message.createdAt))}
               </time>

@@ -8,6 +8,7 @@ from anyio import from_thread
 from app.services.llm.agent import AgentMessage as ModelMessage, get_agent_llm
 from app.services.llm.tools import get_agent_tools
 from app.services.llm.contracts import AgentContext
+from app.services.llm.ys.edit_dialogue_store import EditDialogueUnavailable, latest_question_state, cancel_question_turn
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -26,6 +27,7 @@ def message_view(message):
         role=message.role,
         content=message.content,
         createdAt=message.created_at,
+        interaction=message.interaction if message.role == "assistant" else None,
         turnId=(
             uuid.uuid5(message.conversation_id, str(message.client_message_id))
             if message.role == "user"
@@ -71,10 +73,13 @@ def history(
     messages = db.scalars(
         query.order_by(AgentConversationMessage.id.desc()).limit(limit + 1)
     ).all()
+    edit_state = latest_question_state(db, conversation.id)
+    pending_question = edit_state.get("question") if edit_state and edit_state.get("phase") == "ask" else None
     return ChatHistory(
         conversationId=conversation.id,
         messages=[message_view(m) for m in reversed(messages[:limit])],
         hasMore=len(messages) > limit,
+        activeQuestionId=pending_question["id"] if pending_question else None,
     )
 
 
@@ -162,6 +167,7 @@ def delete_turn(
             )
             if request is None:
                 raise HTTPException(404, "대화를 찾을 수 없습니다.")
+            cancel_question_turn(db, conversation.id, request.client_message_id)
             db.execute(
                 delete(AgentConversationMessage).where(
                     AgentConversationMessage.conversation_id == conversation.id,
@@ -211,7 +217,7 @@ async def generate_agent_reply(model_messages, reference, agent_context):
     from app.services.llm.contracts import ToolFailure
     try:
         agent_context, instruction = await asyncio.to_thread(
-            bind_chat_attachments, agent_context, model_messages[-1].content)
+            bind_chat_attachments, agent_context, model_messages[-1].content, allow_stale=True)
     except ToolFailure as error:
         return error.result.error.message
     if instruction != model_messages[-1].content:
@@ -246,6 +252,7 @@ def send_reply(announcement_id, payload, user, db):
                 client_message_id=payload.clientMessageId,
                 role="user",
                 content=payload.content,
+                interaction={"reply_to_question_id": str(payload.replyToQuestionId)} if payload.replyToQuestionId else None,
             )
             .on_conflict_do_nothing(
                 index_elements=["conversation_id", "client_message_id"]
@@ -257,7 +264,9 @@ def send_reply(announcement_id, payload, user, db):
                 AgentConversationMessage.client_message_id == payload.clientMessageId,
             )
         )
-        if message.role != "user" or message.content != payload.content:
+        supplied_question = str(payload.replyToQuestionId) if payload.replyToQuestionId else None
+        if (message.role != "user" or message.content != payload.content or
+                (message.interaction or {}).get("reply_to_question_id") != supplied_question):
             raise HTTPException(
                 409, "메시지 내용이 변경되었습니다. 다시 전송해 주세요."
             )
@@ -300,8 +309,12 @@ def send_reply(announcement_id, payload, user, db):
                         announcement_id=announcement_id,
                         conversation_id=conversation_id,
                         request_id=payload.clientMessageId,
+                        reply_to_question_id=payload.replyToQuestionId,
+                        edit_dialogue_enabled=True,
                     ),
                 )
+            except EditDialogueUnavailable:
+                raise HTTPException(503, "문서 수정 작업의 대기 상태를 저장하거나 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.") from None
             except (httpx.HTTPError, RuntimeError, ValueError):
                 raise HTTPException(
                     503,
@@ -314,6 +327,7 @@ def send_reply(announcement_id, payload, user, db):
                     client_message_id=reply_key,
                     role="assistant",
                     content=answer[:20000],
+                    interaction=getattr(answer, "interaction", None),
                 )
                 .on_conflict_do_nothing(
                     index_elements=["conversation_id", "client_message_id"]
