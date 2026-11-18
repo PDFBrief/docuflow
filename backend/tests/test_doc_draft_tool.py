@@ -891,7 +891,7 @@ class FormFieldExtractionTests(unittest.TestCase):
 
                 with self.assertLogs(
                     "app.services.llm.ljh.doc_draft_workflow", level="WARNING"
-                ), patch(
+                ) as captured, patch(
                     "app.services.llm.ljh.doc_draft_workflow.get_agent_llm",
                     return_value=self.llm,
                 ), patch(
@@ -903,6 +903,54 @@ class FormFieldExtractionTests(unittest.TestCase):
 
                 self.assertEqual(raised.exception.result.error.code, "unavailable")
                 self.assertIn("표 셀", raised.exception.result.error.message)
+                output = "\n".join(captured.output)
+                self.assertIn("draft_form_structure_target_mismatch", output)
+                self.assertIn("target_kind=column", output)
+                self.assertNotIn("대표자", output)
+
+    def test_table_row_outside_refined_chunk_logs_safe_target_diagnostics(self):
+        self.state["form_blocks"][0].update(
+            block_type="table",
+            table_data={"rows": [[f"PRIVATE-CELL-{index}", ""] for index in range(7)]},
+        )
+        self.state["context"] = AgentContext(
+            user_id=uuid4(),
+            announcement_id="test-announcement",
+            conversation_id=uuid4(),
+            request_id=uuid4(),
+        )
+
+        with self.assertLogs(
+            "app.services.llm.ljh.doc_draft_workflow", level="ERROR"
+        ) as captured, patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm",
+            return_value=self.llm,
+        ):
+            with self.assertRaises(ToolFailure) as raised:
+                self.run_extraction(
+                    [
+                        {
+                            "label": "PRIVATE-LABEL",
+                            "writing_rules": [],
+                            "required": None,
+                            "value_status": "blank",
+                            "existing_value": None,
+                            "source_block_indexes": [0],
+                            "target_block_index": 0,
+                            "target_row": 6,
+                            "target_column": 1,
+                        }
+                    ]
+                )
+
+        self.assertEqual(raised.exception.result.error.code, "unavailable")
+        output = "\n".join(captured.output)
+        self.assertIn("draft_form_structure_target_mismatch", output)
+        self.assertIn("target_kind=row", output)
+        self.assertIn("target_row=6", output)
+        self.assertIn('"start": 0, "end": 3', output)
+        self.assertNotIn("PRIVATE-CELL", output)
+        self.assertNotIn("PRIVATE-LABEL", output)
 
     def test_output_limited_logs_when_refinement_limit_is_reached(self):
         self.state["form_blocks"] = [

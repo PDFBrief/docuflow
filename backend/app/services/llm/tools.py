@@ -147,8 +147,15 @@ class AgentTool:
         result = json.loads(content) if content is not None else {}
         status = "cancelled" if cancelled else result.get("status", "internal_error")
         error = result.get("error") or {}
+        error_message = None
+        retryable = None
+        if self.name == "create_document_draft" and status == "error":
+            message = error.get("message")
+            if isinstance(message, str):
+                error_message = " ".join(message.split())[:300]
+            retryable = error.get("retryable")
         log.info(
-            "agent_tool_finished request_id=%s tool=%s status=%s error_code=%s elapsed_ms=%d result_characters=%d reason=%s",
+            "agent_tool_finished request_id=%s tool=%s status=%s error_code=%s elapsed_ms=%d result_characters=%d reason=%s error_message=%s retryable=%s",
             self.context.request_id,
             self.name,
             status,
@@ -156,6 +163,8 @@ class AgentTool:
             int((time.perf_counter() - started_at) * 1000),
             len(content or ""),
             (result.get("data") or {}).get("reason"),
+            error_message,
+            retryable,
         )
 
     def execute(self, arguments: BaseModel) -> str:

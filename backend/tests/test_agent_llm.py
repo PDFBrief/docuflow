@@ -425,6 +425,38 @@ class AgentToolLoopTests(unittest.TestCase):
         self.assertIn("elapsed_ms=", output)
         self.assertNotIn("7319", output)
 
+    def test_document_draft_failure_log_includes_safe_error_details(self):
+        context = self.context()
+
+        def fail(_context, _arguments):
+            raise ToolFailure(
+                "unavailable",
+                "신청서 항목이 현재 분석 구간에 없는 표 행을 입력 위치로 지정했습니다.",
+                retryable=True,
+            )
+
+        tool = AgentTool(
+            "create_document_draft",
+            "Create a document draft",
+            self.Input,
+            fail,
+            context,
+        )
+
+        with self.assertLogs("app.services.llm.tools", level="INFO") as captured:
+            response = json.loads(tool.execute(self.Input(value=7319)))
+
+        self.assertEqual(response["error"]["code"], "unavailable")
+        finished = next(
+            record.getMessage()
+            for record in captured.records
+            if "agent_tool_finished" in record.getMessage()
+        )
+        self.assertIn("error_code=unavailable", finished)
+        self.assertIn("error_message=신청서 항목이 현재 분석 구간에 없는 표 행을 입력 위치로 지정했습니다.", finished)
+        self.assertIn("retryable=True", finished)
+        self.assertNotIn("7319", finished)
+
     def test_input_schema_cannot_accept_server_owned_identity(self):
         class ForgedInput(ToolInput):
             user_id: str

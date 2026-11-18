@@ -892,6 +892,21 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
                     < column_fragment["column_end"]
                 )
             ):
+                log.error(
+                    "draft_form_structure_target_mismatch request_id=%s model=%s chunk=%s target_kind=column block_indexes=%s target_block_index=%s target_row=%s target_column=%s target_acro_field_present=%s allowed_block_index=%s allowed_row=%s allowed_column_start=%d allowed_column_end=%d",
+                    state["context"].request_id,
+                    llm.model,
+                    chunk_label,
+                    json.dumps(sorted(chunk_indexes)),
+                    field.target_block_index,
+                    field.target_row,
+                    field.target_column,
+                    field.target_acro_field is not None,
+                    column_fragment["block_index"],
+                    column_fragment["row_offset"],
+                    column_fragment["column_start"],
+                    column_fragment["column_end"],
+                )
                 raise ToolFailure(
                     "unavailable",
                     "신청서 항목이 현재 분석 구간에 없는 표 셀을 입력 위치로 지정했습니다.",
@@ -909,6 +924,27 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
                 < block.get("row_offset", 0) + len(block.get("rows", []))
                 for block in table_fragments
             ):
+                allowed_row_ranges = [
+                    {
+                        "block_index": block["block_index"],
+                        "start": block.get("row_offset", 0),
+                        "end": block.get("row_offset", 0)
+                        + len(block.get("rows", [])),
+                    }
+                    for block in chunk
+                    if block["block_type"] == "table"
+                ]
+                log.error(
+                    "draft_form_structure_target_mismatch request_id=%s model=%s chunk=%s target_kind=row block_indexes=%s target_block_index=%s target_row=%s target_column=%s allowed_row_ranges=%s",
+                    state["context"].request_id,
+                    llm.model,
+                    chunk_label,
+                    json.dumps(sorted(chunk_indexes)),
+                    field.target_block_index,
+                    field.target_row,
+                    field.target_column,
+                    json.dumps(allowed_row_ranges, ensure_ascii=False),
+                )
                 raise ToolFailure(
                     "unavailable",
                     "신청서 항목이 현재 분석 구간에 없는 표 행을 입력 위치로 지정했습니다.",
@@ -931,6 +967,19 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
         cited_indexes = dict.fromkeys(field.source_block_indexes)
         cited_blocks = [source_by_index.get(index) for index in cited_indexes]
         if any(block is None for block in cited_blocks):
+            missing_indexes = [
+                index
+                for index, block in zip(cited_indexes, cited_blocks)
+                if block is None
+            ]
+            log.error(
+                "draft_form_structure_source_missing request_id=%s model=%s field_index=%d source_block_indexes=%s missing_source_indexes=%s",
+                state["context"].request_id,
+                llm.model,
+                position,
+                json.dumps(list(cited_indexes)),
+                json.dumps(missing_indexes),
+            )
             raise ToolFailure(
                 "unavailable",
                 "신청서 항목의 출처를 확인하지 못했습니다.",

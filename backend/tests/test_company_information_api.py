@@ -72,6 +72,50 @@ class PreparationLoggingTests(unittest.TestCase):
         self.assertIn('failure_stage=assembly error_type=InvalidSourceOrEmbedding units=122',output)
         self.assertNotIn('PRIVATE-ERROR',output)
 
+    def test_job_permission_failure_is_logged_before_partial_recovery(self):
+        identifier=uuid4()
+        error=PermissionError(13,'PRIVATE-ERROR','C:\\storage\\retrieval-inputs.json')
+        error.winerror=32
+        job=SimpleNamespace(status='running',locked_by='token',owner_id=uuid4(),
+                            preparation_id=uuid4(),snapshot_hash='hash',
+                            diagnostics={'stage':'loading'})
+        db=Mock();db.get.return_value=job
+        factory=Mock();factory.return_value.__enter__=Mock(return_value=db)
+        factory.return_value.__exit__=Mock(return_value=False)
+        with tempfile.TemporaryDirectory() as directory:
+            output=Path(directory)/'company-information'/str(job.owner_id)/str(job.preparation_id)/str(identifier)
+            output.mkdir(parents=True)
+            (output/'evidence.json').write_text('{"sources": {}}',encoding='utf-8')
+            with self.assertLogs('uvicorn.error',level='ERROR') as captured, \
+                 patch.object(svc,'_process_job',side_effect=error), \
+                 patch('app.services.notice_store.storage_root',return_value=Path(directory)), \
+                 patch('app.services.company_information.partial.failed_result',return_value={}) as failed, \
+                 patch.object(svc,'publish',return_value=True) as publish:
+                svc.process_job(identifier,'token',factory)
+        record=next(record for record in captured.records if 'company_information_job_exception' in record.getMessage())
+        details=json.loads(record.getMessage().split(' ',1)[1])
+        self.assertEqual(details['job_id'],str(identifier))
+        self.assertEqual(details['error_type'],'PermissionError')
+        self.assertEqual(details['errno'],13)
+        self.assertEqual(details['winerror'],32)
+        self.assertEqual(details['filename'],'C:\\storage\\retrieval-inputs.json')
+        self.assertIsNone(details['filename2'])
+        self.assertTrue(details['traceback'])
+        self.assertNotIn('PRIVATE-ERROR',record.getMessage())
+        self.assertEqual(error.company_stage,'loading')
+        failed.assert_called_once()
+        publish.assert_called_once()
+        db.commit.assert_called_once()
+
+    def test_job_exception_is_logged_even_if_recovery_session_fails(self):
+        identifier=uuid4()
+        with self.assertLogs('uvicorn.error',level='ERROR') as captured, \
+             patch.object(svc,'_process_job',side_effect=PermissionError(13,'denied','locked.tmp')):
+            with self.assertRaises(RuntimeError):
+                svc.process_job(identifier,'token',Mock(side_effect=RuntimeError('db unavailable')))
+        self.assertIn(str(identifier),captured.output[0])
+        self.assertIn('locked.tmp',captured.output[0])
+
     def test_published_result_logs_unverified_reason_without_source_text(self):
         owner,prep_id,doc_id,version_id,paragraph_id,job_id=[uuid4() for _ in range(6)]
         body='PRIVATE-COMPANY-SOURCE'
