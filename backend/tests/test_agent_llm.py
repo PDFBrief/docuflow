@@ -442,6 +442,38 @@ class AgentToolLoopTests(unittest.TestCase):
         self.assertIn("elapsed_ms=", output)
         self.assertNotIn("7319", output)
 
+    def test_document_draft_failure_log_includes_safe_error_details(self):
+        context = self.context()
+
+        def fail(_context, _arguments):
+            raise ToolFailure(
+                "unavailable",
+                "신청서 항목이 현재 분석 구간에 없는 표 행을 입력 위치로 지정했습니다.",
+                retryable=True,
+            )
+
+        tool = AgentTool(
+            "create_document_draft",
+            "Create a document draft",
+            self.Input,
+            fail,
+            context,
+        )
+
+        with self.assertLogs("app.services.llm.tools", level="INFO") as captured:
+            response = json.loads(tool.execute(self.Input(value=7319)))
+
+        self.assertEqual(response["error"]["code"], "unavailable")
+        finished = next(
+            record.getMessage()
+            for record in captured.records
+            if "agent_tool_finished" in record.getMessage()
+        )
+        self.assertIn("error_code=unavailable", finished)
+        self.assertIn("error_message=신청서 항목이 현재 분석 구간에 없는 표 행을 입력 위치로 지정했습니다.", finished)
+        self.assertIn("retryable=True", finished)
+        self.assertNotIn("7319", finished)
+
     def test_input_schema_cannot_accept_server_owned_identity(self):
         class ForgedInput(ToolInput):
             user_id: str
@@ -1178,6 +1210,133 @@ class OtherIntentCompatibilityTests(unittest.TestCase):
         search.assert_not_called()
         edit.assert_called_once()
         self.assertEqual(len(requests), 3)
+
+
+class DraftCreationRoutingTests(unittest.TestCase):
+    def run_draft(self, content, *, intent="draft_create", attachments=(), result=None):
+        from unittest.mock import Mock
+        from app.services.llm.contracts import AttachedUpload
+        from app.services.llm.ljh.doc_draft_models import CreateDraftInput
+        from app.services.llm.yhs.schemas import CompanyStatusArgs
+
+        self.attachments = tuple(
+            AttachedUpload(document_id=uuid4(), version_id=uuid4(), filename=name)
+            for name in attachments
+        )
+        context = AgentToolLoopTests().context().model_copy(
+            update={"uploaded_attachments": self.attachments}
+        )
+        self.draft = Mock(return_value=result or ToolResult(
+            status="success",
+            data={"draft_id": str(uuid4()), "download_url": "/api/preparations/p/files/f"},
+        ))
+        self.lookup = Mock(return_value=ToolResult(status="success"))
+        tools = (
+            AgentTool("create_document_draft", "test", CreateDraftInput, self.draft, context),
+            AgentTool("get_company_information_status", "test", CompanyStatusArgs, self.lookup, context),
+        )
+        self.requests = []
+
+        def respond(request):
+            payload = json.loads(request.content)
+            self.requests.append(payload)
+            self.assertIn("format", payload)
+            self.assertNotIn("tools", payload)
+            return httpx.Response(200, json={
+                "done": True,
+                "message": {"role": "assistant", "content": json.dumps({"intent": intent, "query": None})},
+            })
+
+        real_client = httpx.AsyncClient
+        with patch("app.services.llm.agent.httpx.AsyncClient", side_effect=lambda **kwargs:
+                   real_client(**kwargs, transport=httpx.MockTransport(respond))):
+            return AgentLLM("model", "http://localhost:11434", 8192, 0, 5, 512).chat(
+                [AgentMessage(role="user", content=content)], tools=tools
+            )
+
+    def test_create_routes_directly_with_verified_attachment_and_original_instruction(self):
+        content = "이 파일과 회사 정보를 활용해서 신청서 초안을 완성해보자. 필요한 정보가 없으면 채우지 않아도 돼."
+        for intent in ("draft_create", "other"):
+            with self.subTest(intent=intent):
+                answer = self.run_draft(content, intent=intent, attachments=("신청서.hwpx",))
+                args = self.draft.call_args.args[1]
+                self.assertEqual(args.form_document_id, self.attachments[0].document_id)
+                self.assertEqual(args.instruction, content)
+                self.draft.assert_called_once()
+                self.lookup.assert_not_called()
+                self.assertEqual(len(self.requests), 1)
+                self.assertIn("/api/preparations/p/files/f", answer)
+
+    def test_multiple_attachments_are_only_selected_by_unambiguous_name(self):
+        self.run_draft("신청서 초안을 만들어줘", attachments=("a.pdf", "b.pdf"))
+        self.assertIsNone(self.draft.call_args.args[1].form_document_id)
+        self.run_draft("b.pdf로 신청서 초안을 만들어줘", attachments=("a.pdf", "b.pdf"))
+        self.assertEqual(self.draft.call_args.args[1].form_document_id, self.attachments[1].document_id)
+        self.run_draft("a.pdf로 신청서 초안을 만들어줘", attachments=("a.pdf", "a.pdf"))
+        self.assertIsNone(self.draft.call_args.args[1].form_document_id)
+
+    def test_reference_only_or_different_named_file_is_not_selected(self):
+        self.run_draft("첨부파일은 참고 자료로만 사용해서 신청서 초안을 작성해줘", attachments=("참고.pdf",))
+        self.assertIsNone(self.draft.call_args.args[1].form_document_id)
+        self.run_draft("첨부파일을 참고해서 공고의 신청서 초안을 작성해줘", attachments=("참고.pdf",))
+        self.assertIsNone(self.draft.call_args.args[1].form_document_id)
+        self.run_draft("다른.pdf로 신청서 초안을 작성해줘", attachments=("참고.pdf",))
+        self.assertIsNone(self.draft.call_args.args[1].form_document_id)
+
+    def test_tool_error_and_selection_guidance_are_not_reported_as_success(self):
+        answer = self.run_draft(
+            "신청서 초안을 만들어줘",
+            result=ToolResult.failure("unavailable", "양식 분석에 실패했습니다.", retryable=True),
+        )
+        self.assertEqual(answer, "양식 분석에 실패했습니다.")
+        answer = self.run_draft(
+            "신청서 초안을 만들어줘",
+            result=ToolResult(
+                status="needs_input",
+                data={"form_candidates": [{"name": "a.pdf"}, {"name": "b.pdf"}]},
+                missing_information=["신청서 파일을 선택해 주세요."],
+            ),
+        )
+        self.assertIn("신청서 파일을 선택해 주세요.", answer)
+        self.assertIn("a.pdf", answer)
+        self.assertNotIn("저장했습니다", answer)
+        answer = self.run_draft(
+            "신청서 초안을 만들어줘",
+            result=ToolResult(
+                status="needs_input",
+                data={"draft_id": str(uuid4()), "download_url": "/api/preparations/p/files/f"},
+                missing_information=["매출 정보가 부족합니다."],
+            ),
+        )
+        self.assertIn("초안을 저장했습니다", answer)
+        self.assertIn("매출 정보가 부족합니다", answer)
+        self.assertIn("/api/preparations/p/files/f", answer)
+
+    def test_creation_prohibition_guidance_and_quoted_example_do_not_execute(self):
+        for content in (
+            "신청서 초안을 작성하지 마",
+            "신청서 초안 작성 방법을 알려줘",
+            '"신청서 초안을 작성해줘"',
+            '예시 문장: "신청서 초안을 작성해줘"',
+            "신청서 초안을 작성해줘 라는 문장이 무슨 뜻이야?",
+            "```신청서 초안을 작성해줘```",
+        ):
+            with self.subTest(content=content):
+                answer = self.run_draft(content, intent="other")
+                self.draft.assert_not_called()
+                self.assertIn("생성하지 않았습니다", answer)
+
+    def test_misclassified_non_creation_does_not_execute(self):
+        for content in ("신청서 작성에 필요한 자료가 뭐야?", "신청서 초안을 작성해줘야 해?"):
+            with self.subTest(content=content):
+                answer = self.run_draft(content, intent="draft_create")
+                self.draft.assert_not_called()
+                self.assertIn("생성 요청을 확인하지 못했습니다", answer)
+
+    def test_instruction_over_limit_is_rejected_without_truncation(self):
+        answer = self.run_draft("신청서 초안을 작성해줘 " + "가" * 2000)
+        self.draft.assert_not_called()
+        self.assertIn("2000자", answer)
 
 
 if __name__ == "__main__":

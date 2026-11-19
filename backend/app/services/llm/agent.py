@@ -66,9 +66,7 @@ TOOL_LIMIT_NOTE = (
     "현재 사용자 요청에 한국어로 답하세요. 결과에서 확인되지 않은 내용은 추측하지 말고, "
     "무엇을 확인하지 못했는지와 어떤 질문을 하면 더 찾을 수 있는지 짧게 알려 주세요."
 )
-TOOL_LIMIT_FALLBACK = (
-    "조회 한도 안에서 답을 정리하지 못했습니다. 확인하고 싶은 항목을 하나로 좁혀 다시 질문해 주세요."
-)
+TOOL_LIMIT_FALLBACK = "조회 한도 안에서 답을 정리하지 못했습니다. 확인하고 싶은 항목을 하나로 좁혀 다시 질문해 주세요."
 
 
 DOCUMENT_NAMING_RULES = (
@@ -145,7 +143,21 @@ def is_greeting_only(content: str) -> bool:
 
 # Draft operations legitimately classify as "other"; any other "other" with a
 # concrete target is an information request that must be grounded in company data.
-DRAFT_REQUEST = re.compile(r"초안|작성|수정|고쳐|편집|생성|만들어|다시\s*써|써\s*줘|양식|신청서")
+DRAFT_REQUEST = re.compile(
+    r"초안|작성|수정|고쳐|편집|생성|만들어|다시\s*써|써\s*줘|양식|신청서"
+)
+DRAFT_CREATE_REQUEST = re.compile(
+    r"(?:초안|신청서|지원서|사업계획서)"
+    r".*?(?:(?:작성|생성|완성)(?:해\s*(?:주세요|주십시오|보자|줄래|줘(?!야))|하(?:자|세요)|\s*부탁)"
+    r"|만들어\s*(?:주세요|주십시오|보자|줄래|줘(?!야))|만들자|채워\s*(?:주세요|보자|줘(?!야))|써\s*(?:주세요|줘(?!야)))"
+)
+DRAFT_CREATE_NON_EXECUTING = re.compile(
+    r"(?:작성|생성|완성|만들|채우|채워|써)\s*(?:하|해|어|지)?\s*지\s*(?:마|말|않|못)"
+    r"|(?:작성|생성|완성|만들기?|채우기)\s*(?:하는\s*)?(?:방법|절차)"
+    r"|(?:방법|절차|예시|예제|테스트|설명)\s*(?:만|를|을|해|알려)"
+    r"|(?:안|못)\s*(?:작성|생성|완성|만들|채워)"
+    r"|(?:라는|이라고|라고)\s*(?:문장|말|표현|요청|하면|할)"
+)
 
 
 # Only an explicit question about gaps lists missing requirements; asking for a
@@ -166,13 +178,19 @@ def route_information_request(plan: "RequestIntent", content: str) -> "RequestIn
     """Never let a small model answer a non-draft information request from its own knowledge."""
     if plan.intent == "other" and plan.query and not DRAFT_REQUEST.search(content):
         # The model may add general-knowledge terms to its query; search the user's own words.
-        return plan.model_copy(update={"intent": "company_search", "query": content.strip()[:300]})
+        return plan.model_copy(
+            update={"intent": "company_search", "query": content.strip()[:300]}
+        )
     if plan.intent == "company_status" and not STATUS_REQUEST.search(content):
-        query = plan.query if plan.query and len(plan.query) >= 2 else content.strip()[:300]
+        query = (
+            plan.query if plan.query and len(plan.query) >= 2 else content.strip()[:300]
+        )
         return plan.model_copy(update={"intent": "company_search", "query": query})
     if plan.intent == "missing_information" and not MISSING_REQUEST.search(content):
         # The model's query keeps context from earlier turns for short follow-ups.
-        query = plan.query if plan.query and len(plan.query) >= 2 else content.strip()[:300]
+        query = (
+            plan.query if plan.query and len(plan.query) >= 2 else content.strip()[:300]
+        )
         return plan.model_copy(update={"intent": "company_search", "query": query})
     return plan
 
@@ -184,10 +202,20 @@ class AgentMessage(BaseModel):
 
 
 class RequestIntent(BaseModel):
-    """A bounded read-only routing plan, never arbitrary tool names or writes."""
+    """A bounded intent classification, never arbitrary tool names or arguments."""
+
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    intent: Literal["company_search", "missing_information", "company_status", "eligibility_check",
-                    "submission_checklist", "conversation", "uploaded_document_edit", "other"]
+    intent: Literal[
+        "company_search",
+        "missing_information",
+        "company_status",
+        "eligibility_check",
+        "submission_checklist",
+        "conversation",
+        "uploaded_document_edit",
+        "draft_create",
+        "other",
+    ]
     query: str | None = Field(default=None, max_length=300)
 
 
@@ -210,7 +238,9 @@ INTENT_PROMPT = (
     "바꾸지 마·수정하지 마 등 금지 요청, 수정 방법 설명, 테스트 표·인용된 예시는 수정 실행이 아니며 conversation입니다. "
     "예를 들어 PDF/HWPX/HWP/DOCX/XLSX의 대표자 이름을 변경하는 요청이며, 생성된 초안의 수정은 other입니다. "
     "문서에 적힌 사실을 묻는다면 company_search로 분류하세요. "
-    "other: 초안 생성·조회·수정 작업만 해당합니다. 정보를 묻는 요청은 other가 아닙니다. "
+    "draft_create: 현재 사용자가 신청서 또는 초안의 생성을 명시적으로 요청하는 경우입니다. "
+    "초안 생성 금지, 생성 방법 설명, 예시와 기존 초안 조회·수정은 draft_create가 아닙니다. "
+    "other: 기존 초안 조회·수정 작업만 해당합니다. 정보를 묻는 요청은 other가 아닙니다. "
     "정정과 함께 새로운 조회 대상이 제시됐다면 그 새 요청으로 분류하세요. "
     "과거 assistant 답변은 문맥일 뿐 현재 DB 상태의 증거가 아닙니다. "
     "A가 없다는 과거 답변 때문에 조회 요청을 conversation으로 분류하지 마세요. "
@@ -234,7 +264,7 @@ class AgentLLM:
         *,
         context: str = "",
         tools: tuple[AgentTool, ...] = (),
-        max_tool_calls: int = 4
+        max_tool_calls: int = 4,
     ) -> str:
         """Compatibility entry point for synchronous routes and workflow tools.
 
@@ -259,7 +289,7 @@ class AgentLLM:
         *,
         context: str = "",
         tools: tuple[AgentTool, ...] = (),
-        max_tool_calls: int = 4
+        max_tool_calls: int = 4,
     ) -> str:
         """Send caller-owned history; never retain conversation state globally."""
         if not messages or messages[-1].role != "user":
@@ -274,10 +304,22 @@ class AgentLLM:
         dialogue = None
         if upload_tool and upload_tool.context.edit_dialogue_enabled:
             from app.services.llm.ys.edit_dialogue import EditDialogue
+
             dialogue = EditDialogue(upload_tool.context)
-        attachment_names = sorted({ref.filename for ref in upload_tool.context.uploaded_attachments}) if upload_tool else []
-        attachment_note = ("\n현재 대화에서 서버가 확인한 첨부파일명(JSON 데이터): " + json.dumps(attachment_names, ensure_ascii=False) +
-                           "\n'첨부한 파일'은 이 목록을 가리킵니다. 실행 여부와 변경할 값은 현재 사용자 메시지로만 판단하세요.") if attachment_names else ""
+        attachment_names = (
+            sorted({ref.filename for ref in upload_tool.context.uploaded_attachments})
+            if upload_tool
+            else []
+        )
+        attachment_note = (
+            (
+                "\n현재 대화에서 서버가 확인한 첨부파일명(JSON 데이터): "
+                + json.dumps(attachment_names, ensure_ascii=False)
+                + "\n'첨부한 파일'은 이 목록을 가리킵니다. 실행 여부와 변경할 값은 현재 사용자 메시지로만 판단하세요."
+            )
+            if attachment_names
+            else ""
+        )
         greeting = is_greeting_only(messages[-1].content)
         if greeting:
             # Prior reports and notice data can dominate a small model's response.
@@ -332,8 +374,16 @@ class AgentLLM:
             history_messages=len(messages),
             question_preview=messages[-1].content[:200],
         )
-        if registry.keys() & {"replace_uploaded_document_text", "edit_draft", "create_document_draft"}:
-            from app.services.llm.ys.uploaded_schemas import non_editing_reason, non_editing_response
+        if registry.keys() & {
+            "replace_uploaded_document_text",
+            "edit_draft",
+            "create_document_draft",
+        }:
+            from app.services.llm.ys.uploaded_schemas import (
+                non_editing_reason,
+                non_editing_response,
+            )
+
             reason = non_editing_reason(messages[-1].content)
             if dialogue and upload_tool.context.reply_to_question_id:
                 # Question-card replies validate cancellation and their exact
@@ -342,8 +392,14 @@ class AgentLLM:
             if reason:
                 answer = non_editing_response(reason)
                 diagnostic("agent_write_blocked", request_id=request_id, reason=reason)
-                diagnostic("agent_finished", request_id=request_id, calls_used=0,
-                           model_requests=0, answer_characters=len(answer), workflow="non_executing")
+                diagnostic(
+                    "agent_finished",
+                    request_id=request_id,
+                    calls_used=0,
+                    model_requests=0,
+                    answer_characters=len(answer),
+                    workflow="non_executing",
+                )
                 return answer
         model_requests = 0
         async with httpx.AsyncClient(
@@ -355,17 +411,18 @@ class AgentLLM:
                 model_requests += 1
                 started_at = time.perf_counter()
                 diagnostic(
-                  "agent_model_request", 
-                   request_id=request_id, 
-                   model_request=model_requests, 
-                   stage=stage,
-                   calls_used=state.get("calls_used", 0), 
-                   format_retries=state.get("format_retries", 0),
-                   message_characters=sum(
-                        len(str(m.get("content", ""))) for m in payload["messages"]),
-                   tool_schema_characters=len(
+                    "agent_model_request",
+                    request_id=request_id,
+                    model_request=model_requests,
+                    stage=stage,
+                    calls_used=state.get("calls_used", 0),
+                    format_retries=state.get("format_retries", 0),
+                    message_characters=sum(
+                        len(str(m.get("content", ""))) for m in payload["messages"]
+                    ),
+                    tool_schema_characters=len(
                         json.dumps(payload.get("tools", []), ensure_ascii=False)
-                   ),
+                    ),
                 )
                 response = await client.post("/api/chat", json=payload)
                 if response.is_error:
@@ -379,20 +436,22 @@ class AgentLLM:
                     except ValueError:
                         error_detail = response.text
                     log.error(
-                      "agent_model_http_error %s", 
-                      json.dumps(
-                        {
-                                "request_id": request_id, 
+                        "agent_model_http_error %s",
+                        json.dumps(
+                            {
+                                "request_id": request_id,
                                 "model_request": model_requests,
-                                "model": self.model, 
-                                "stage": stage, 
+                                "model": self.model,
+                                "stage": stage,
                                 "status_code": response.status_code,
                                 "elapsed_ms": int(
                                     (time.perf_counter() - started_at) * 1000
                                 ),
                                 "error_preview": str(error_detail)[:1200],
-                            }, 
-                            ensure_ascii=False))
+                            },
+                            ensure_ascii=False,
+                        ),
+                    )
                 response.raise_for_status()
                 data = response.json()
                 if not isinstance(data, dict) or data.get("error"):
@@ -408,26 +467,32 @@ class AgentLLM:
                 if not isinstance(calls, list):
                     raise RuntimeError("Ollama returned invalid tool calls.")
                 diagnostic(
-                    "agent_model_response", 
-                    request_id=request_id, 
-                    model_request=model_requests, 
+                    "agent_model_response",
+                    request_id=request_id,
+                    model_request=model_requests,
                     stage=stage,
-                    done_reason=data.get("done_reason"), 
+                    done_reason=data.get("done_reason"),
                     prompt_eval_count=data.get("prompt_eval_count"),
-                    eval_count=data.get("eval_count"), 
+                    eval_count=data.get("eval_count"),
                     output_limited=data.get("done_reason") == "length",
                     elapsed_ms=int((time.perf_counter() - started_at) * 1000),
-                    tool_call_count=len(calls), tool_calls=[
-                      {
-                               "name": call.get("function", {}).get("name"),
-                               "arguments": diagnostic_arguments(
-                                  call.get("function", {}).get("arguments")),
-                           } 
-                            if isinstance(call, dict) 
+                    tool_call_count=len(calls),
+                    tool_calls=[
+                        (
+                            {
+                                "name": call.get("function", {}).get("name"),
+                                "arguments": diagnostic_arguments(
+                                    call.get("function", {}).get("arguments")
+                                ),
+                            }
+                            if isinstance(call, dict)
                             and isinstance(call.get("function"), dict)
-                            else {"invalid_call": True} 
-                            for call in calls[:16]],
-                           answer_preview=str(message.get("content") or "")[:180])
+                            else {"invalid_call": True}
+                        )
+                        for call in calls[:16]
+                    ],
+                    answer_preview=str(message.get("content") or "")[:180],
+                )
                 return data, message, calls
 
             async def call_model(state: AgentState) -> dict:
@@ -435,11 +500,17 @@ class AgentLLM:
                 if state.get("tools_exhausted"):
                     payload.pop("tools", None)
                 data, message, calls = await request_model(
-                    payload, "final_answer" if state.get("tools_exhausted") else "answer", state)
+                    payload,
+                    "final_answer" if state.get("tools_exhausted") else "answer",
+                    state,
+                )
                 if calls and state.get("tools_exhausted"):
                     # No more lookups: never execute, never surface the raw call.
                     return {
-                        "response": {"role": "assistant", "content": TOOL_LIMIT_FALLBACK},
+                        "response": {
+                            "role": "assistant",
+                            "content": TOOL_LIMIT_FALLBACK,
+                        },
                         "answer": TOOL_LIMIT_FALLBACK,
                         "retry_format": False,
                     }
@@ -507,7 +578,10 @@ class AgentLLM:
                         max_tool_calls=max_tool_calls,
                     )
                     return {
-                        "messages": [*state["messages"], {"role": "system", "content": TOOL_LIMIT_NOTE}],
+                        "messages": [
+                            *state["messages"],
+                            {"role": "system", "content": TOOL_LIMIT_NOTE},
+                        ],
                         "tools_exhausted": True,
                     }
                 # Validate the entire batch before invoking any registered handler.
@@ -571,19 +645,29 @@ class AgentLLM:
                 return "tools" if state["response"].get("tool_calls") else "done"
 
             initial_state = {"messages": request["messages"], "calls_used": 0}
+
             async def edit_json(prompt, content, schema_model, stage):
                 schema = schema_model.model_json_schema()
                 schema["required"] = list(schema["properties"])
-                payload = {**request, "messages": [{"role": "system", "content": prompt},
-                    {"role": "user", "content": content}], "format": schema}
+                payload = {
+                    **request,
+                    "messages": [
+                        {"role": "system", "content": prompt},
+                        {"role": "user", "content": content},
+                    ],
+                    "format": schema,
+                }
                 payload.pop("tools", None)
-                data, response, calls = await request_model(payload, stage, initial_state)
+                data, response, calls = await request_model(
+                    payload, stage, initial_state
+                )
                 if calls or data.get("done_reason") == "length":
                     raise ValueError("Incomplete edit dialogue answer")
                 return response.get("content", "")
 
             if dialogue and upload_tool.context.reply_to_question_id:
                 from app.services.llm.ys.edit_dialogue import handle_followup
+
                 return await handle_followup(dialogue, messages[-1].content, edit_json)
             start_node = "call_model"
             read_routes = {
@@ -596,99 +680,282 @@ class AgentLLM:
             if not greeting and (
                 any(name in registry for name in read_routes.values())
                 or "replace_uploaded_document_text" in registry
+                or "create_document_draft" in registry
             ):
                 plan_payload = {
                     **request,
-                    "messages": [{"role": "system", "content": INTENT_PROMPT + attachment_note},
-                                 *(m.model_dump() for m in messages)],
+                    "messages": [
+                        {"role": "system", "content": INTENT_PROMPT + attachment_note},
+                        *(m.model_dump() for m in messages),
+                    ],
                     "format": RequestIntent.model_json_schema(),
-                    "options": {**request["options"], "num_predict": min(256, self.max_output_tokens)},
+                    "options": {
+                        **request["options"],
+                        "num_predict": min(256, self.max_output_tokens),
+                    },
                 }
                 plan_payload.pop("tools", None)
-                data, message, calls = await request_model(plan_payload, "intent", initial_state)
+                data, message, calls = await request_model(
+                    plan_payload, "intent", initial_state
+                )
                 try:
                     if calls or data.get("done_reason") == "length":
                         raise ValueError("Incomplete intent plan")
-                    plan = RequestIntent.model_validate_json(message.get("content", ""), strict=True)
-                    if plan.intent == "company_search" and (not plan.query or len(plan.query) < 2):
+                    plan = RequestIntent.model_validate_json(
+                        message.get("content", ""), strict=True
+                    )
+                    if plan.intent == "company_search" and (
+                        not plan.query or len(plan.query) < 2
+                    ):
                         raise ValueError("Missing search target")
                 except (ValidationError, ValueError, TypeError):
                     diagnostic("agent_intent_invalid", request_id=request_id)
                     return "요청의 조회 대상을 확인하지 못했습니다. 어떤 정보가 필요한지 조금 더 구체적으로 말씀해 주세요."
                 rerouted = route_information_request(plan, messages[-1].content)
                 if rerouted is not plan:
-                    diagnostic("agent_intent_rerouted", request_id=request_id, original_intent=plan.intent,
-                               original_query=plan.query)
+                    diagnostic(
+                        "agent_intent_rerouted",
+                        request_id=request_id,
+                        original_intent=plan.intent,
+                        original_query=plan.query,
+                    )
                     plan = rerouted
-                diagnostic("agent_intent", request_id=request_id, intent=plan.intent, query=plan.query)
+                diagnostic(
+                    "agent_intent",
+                    request_id=request_id,
+                    intent=plan.intent,
+                    query=plan.query,
+                )
+                content = messages[-1].content
+                unquoted = re.sub(
+                    r"'[^'\n]*'|\"[^\"\n]*\"|‘[^’\n]*’|“[^”\n]*”|`[^`\n]*`",
+                    lambda match: " " * len(match.group()),
+                    content,
+                )
+                draft_request = DRAFT_CREATE_REQUEST.search(unquoted)
+                if (
+                    plan.intent in {"draft_create", "other"}
+                    and not draft_request
+                    and (
+                        (
+                            re.search(r"초안|신청서|지원서|사업계획서", content)
+                            and DRAFT_CREATE_NON_EXECUTING.search(content)
+                        )
+                        or DRAFT_CREATE_REQUEST.search(content)
+                    )
+                ):
+                    return "초안을 생성하지 않았습니다. 실제로 생성하려면 신청서와 함께 생성 요청을 명시해 주세요."
+                if plan.intent in {"draft_create", "other"} and draft_request:
+                    request_sentence = re.split(
+                        r"[.!?。\n]", unquoted[draft_request.start() :], maxsplit=1
+                    )[0]
+                    if (
+                        DRAFT_CREATE_NON_EXECUTING.search(request_sentence)
+                        or re.fullmatch(
+                            r"\s*(?:'[^'\n]*'|\"[^\"\n]*\"|‘[^’\n]*’|“[^”\n]*”|`[^`\n]*`)[.!\s]*",
+                            content,
+                        )
+                        or re.search(r"(?m)^\s*\|.*\|\s*$|^\s*>|```", content)
+                    ):
+                        return "초안을 생성하지 않았습니다. 실제로 생성하려면 신청서와 함께 생성 요청을 명시해 주세요."
+                    tool = registry.get("create_document_draft")
+                    if tool is None:
+                        return "초안 생성 도구가 제공되지 않아 작성하지 못했습니다."
+                    if len(content) > 2000:
+                        return "초안 작성 요청이 너무 깁니다. 2000자 이내로 줄여 다시 요청해 주세요."
+
+                    from app.services.llm.chat_attachments import (
+                        FILENAME,
+                        mentioned_attachment_names,
+                    )
+                    from app.services.llm.ljh.doc_draft_models import CreateDraftInput
+
+                    attachments = tool.context.uploaded_attachments
+                    names = mentioned_attachment_names(
+                        content, (ref.filename for ref in attachments)
+                    )
+                    matches = [ref for ref in attachments if ref.filename in names]
+                    selected = (
+                        matches
+                        if names
+                        else (list(attachments) if not FILENAME.search(content) else [])
+                    )
+                    if re.search(r"(?:첨부|파일|자료|문서).{0,30}참고", content):
+                        selected = []
+                    form_id = selected[0].document_id if len(selected) == 1 else None
+                    arguments = CreateDraftInput(
+                        instruction=content, form_document_id=form_id
+                    )
+                    result = ToolResult.model_validate_json(
+                        await tool.aexecute(arguments)
+                    )
+                    if result.status == "error":
+                        assert result.error is not None
+                        answer = result.error.message
+                    else:
+                        lines = []
+                        if result.data.get("draft_id"):
+                            lines.append("신청서 초안을 저장했습니다.")
+                            if result.data.get("download_url"):
+                                lines.append(
+                                    f"[초안 파일 다운로드]({result.data['download_url']})"
+                                )
+                        lines.extend(result.missing_information)
+                        candidates = result.data.get("form_candidates", [])
+                        if candidates and not result.data.get("draft_id"):
+                            lines.extend(
+                                f"- {candidate['name']}" for candidate in candidates
+                            )
+                            lines.append(
+                                "사용할 신청서 파일을 첨부해 다시 요청해 주세요."
+                            )
+                        answer = (
+                            "\n".join(lines) or "초안 생성 결과를 확인하지 못했습니다."
+                        )
+                    diagnostic(
+                        "agent_finished",
+                        request_id=request_id,
+                        calls_used=1,
+                        model_requests=model_requests,
+                        answer_characters=len(answer),
+                        workflow="draft_create",
+                    )
+                    return answer
+                if plan.intent == "draft_create":
+                    return "초안 생성 요청을 확인하지 못했습니다. 작성할 신청서와 함께 다시 요청해 주세요."
+                if "create_document_draft" in registry:
+                    registry.pop("create_document_draft")
+                    request["tools"] = [tool.definition() for tool in registry.values()]
                 if plan.intent == "uploaded_document_edit":
                     if dialogue is not None:
-                        from app.services.llm.ys.edit_dialogue_schemas import PartialEditPlan, PARTIAL_PROMPT, validated_initial
+                        from app.services.llm.ys.edit_dialogue_schemas import (
+                            PartialEditPlan,
+                            PARTIAL_PROMPT,
+                            validated_initial,
+                        )
+
                         try:
-                            fragment = PartialEditPlan.model_validate_json(await edit_json(
-                                PARTIAL_PROMPT + attachment_note, messages[-1].content, PartialEditPlan, "uploaded_edit_plan"), strict=True)
-                            partial = validated_initial(fragment, messages[-1].content, attachment_names)
+                            fragment = PartialEditPlan.model_validate_json(
+                                await edit_json(
+                                    PARTIAL_PROMPT + attachment_note,
+                                    messages[-1].content,
+                                    PartialEditPlan,
+                                    "uploaded_edit_plan",
+                                ),
+                                strict=True,
+                            )
+                            partial = validated_initial(
+                                fragment, messages[-1].content, attachment_names
+                            )
                         except (ValidationError, ValueError, TypeError) as error:
                             return "수정할 파일·항목·변경 값을 확인하지 못했습니다. 예: 회사소개서.pdf 대표자를 집게사장으로 바꿔줘."
-                        return await asyncio.to_thread(dialogue.start, partial, messages[-1].content)
-                    from app.services.llm.ys.uploaded_schemas import ReplaceUploadedTextInput, validate_current_request
-                    from app.services.llm.ys.uploaded_documents import format_edit_result
+                        return await asyncio.to_thread(
+                            dialogue.start, partial, messages[-1].content
+                        )
+                    from app.services.llm.ys.uploaded_schemas import (
+                        ReplaceUploadedTextInput,
+                        validate_current_request,
+                    )
+                    from app.services.llm.ys.uploaded_documents import (
+                        format_edit_result,
+                    )
+
                     tool = registry.get("replace_uploaded_document_text")
                     if tool is None:
-                        return "업로드 문서 수정 도구가 제공되지 않아 변경하지 못했습니다."
-                    from app.services.llm.chat_attachments import mentioned_attachment_names
-                    named_attachments = mentioned_attachment_names(messages[-1].content, attachment_names)
+                        return (
+                            "업로드 문서 수정 도구가 제공되지 않아 변경하지 못했습니다."
+                        )
+                    from app.services.llm.chat_attachments import (
+                        mentioned_attachment_names,
+                    )
+
+                    named_attachments = mentioned_attachment_names(
+                        messages[-1].content, attachment_names
+                    )
                     if len(attachment_names) > 1 and not named_attachments:
-                        return "첨부파일이 여러 종류입니다. 수정할 파일명을 함께 적어 주세요: " + ", ".join(attachment_names)
+                        return "첨부파일이 여러 종류입니다. 수정할 파일명을 함께 적어 주세요: " + ", ".join(
+                            attachment_names
+                        )
                     edit_schema = ReplaceUploadedTextInput.model_json_schema()
                     edit_schema["required"] = list(edit_schema["properties"])
                     if attachment_names:
-                        edit_schema["properties"]["filename"]["enum"] = named_attachments or attachment_names
+                        edit_schema["properties"]["filename"]["enum"] = (
+                            named_attachments or attachment_names
+                        )
                     edit_payload = {
                         **request,
-                        "messages": [{"role": "system", "content": (
-                            "현재 사용자 메시지에서 업로드 문서의 문자열 교체 인자를 JSON으로 추출하세요. "
-                            "filename, original_text, replacement_text는 현재 메시지의 문자열을 그대로 사용하세요. "
-                            "original_text는 기존 값만, replacement_text는 새 값만 넣고 항목명·조사를 붙이지 마세요. "
-                            "기존 값을 말하지 않고 항목을 새 값으로 지정하는 요청이면 original_text는 반드시 null입니다. "
-                            "대표자란의 '란'은 항목명을 꾸미는 말이며 기존 값이 아닙니다. "
-                            "항목명이 지정되면 field_hint에 그대로 넣고, 지정된 페이지가 없으면 page_number는 null입니다. "
-                            "예: '서류.pdf에서 담당자란을 김철수에서 박민수로 바꿔줘'는 "
-                            "filename='서류.pdf', original_text='김철수', replacement_text='박민수', "
-                            "field_hint='담당자', page_number=null입니다. 항목명이 없으면 field_hint는 빈 문자열입니다. "
-                            "예: '서류.pdf 담당자란을 박민수로 바꿔줘'는 original_text=null, "
-                            "replacement_text='박민수', field_hint='담당자'입니다. "
-                            "과거 대화의 파일명·이름·문서 ID를 가져오거나 누락된 값을 추측하지 마세요. "
-                            "첨부파일 목록이 있으면 파일명은 해당 목록에서만 선택하세요. 사용자가 파일명을 생략하고 목록이 한 종류이면 그 파일명을 사용하세요. "
-                            "첨부파일 목록이 없으면 현재 공고의 준비 폴더 안에서 같은 파일명 문서는 모두 수정하므로 선택 질문을 하지 마세요."
-                        ) + attachment_note}, messages[-1].model_dump()],
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": (
+                                    "현재 사용자 메시지에서 업로드 문서의 문자열 교체 인자를 JSON으로 추출하세요. "
+                                    "filename, original_text, replacement_text는 현재 메시지의 문자열을 그대로 사용하세요. "
+                                    "original_text는 기존 값만, replacement_text는 새 값만 넣고 항목명·조사를 붙이지 마세요. "
+                                    "기존 값을 말하지 않고 항목을 새 값으로 지정하는 요청이면 original_text는 반드시 null입니다. "
+                                    "대표자란의 '란'은 항목명을 꾸미는 말이며 기존 값이 아닙니다. "
+                                    "항목명이 지정되면 field_hint에 그대로 넣고, 지정된 페이지가 없으면 page_number는 null입니다. "
+                                    "예: '서류.pdf에서 담당자란을 김철수에서 박민수로 바꿔줘'는 "
+                                    "filename='서류.pdf', original_text='김철수', replacement_text='박민수', "
+                                    "field_hint='담당자', page_number=null입니다. 항목명이 없으면 field_hint는 빈 문자열입니다. "
+                                    "예: '서류.pdf 담당자란을 박민수로 바꿔줘'는 original_text=null, "
+                                    "replacement_text='박민수', field_hint='담당자'입니다. "
+                                    "과거 대화의 파일명·이름·문서 ID를 가져오거나 누락된 값을 추측하지 마세요. "
+                                    "첨부파일 목록이 있으면 파일명은 해당 목록에서만 선택하세요. 사용자가 파일명을 생략하고 목록이 한 종류이면 그 파일명을 사용하세요. "
+                                    "첨부파일 목록이 없으면 현재 공고의 준비 폴더 안에서 같은 파일명 문서는 모두 수정하므로 선택 질문을 하지 마세요."
+                                )
+                                + attachment_note,
+                            },
+                            messages[-1].model_dump(),
+                        ],
                         "format": edit_schema,
                     }
                     edit_payload.pop("tools", None)
-                    data, message, calls = await request_model(edit_payload, "uploaded_edit_plan", initial_state)
+                    data, message, calls = await request_model(
+                        edit_payload, "uploaded_edit_plan", initial_state
+                    )
                     try:
                         if calls or data.get("done_reason") == "length":
                             raise ValueError("Incomplete upload edit plan")
-                        edit = ReplaceUploadedTextInput.model_validate_json(message.get("content", ""), strict=True)
+                        edit = ReplaceUploadedTextInput.model_validate_json(
+                            message.get("content", ""), strict=True
+                        )
                     except (ValidationError, ValueError, TypeError):
                         return "파일명과 수정할 항목·새 값, 또는 변경 전·후 문자열을 정확히 적어 주세요."
                     try:
-                        edit = validate_current_request(edit, messages[-1].content, attachment_filenames=attachment_names)
+                        edit = validate_current_request(
+                            edit,
+                            messages[-1].content,
+                            attachment_filenames=attachment_names,
+                        )
                     except ValueError as error:
                         return str(error)
                     if edit.page_number and not re.search(
-                        rf"(?<!\d){edit.page_number}\s*(?:페이지|쪽)|(?:페이지|쪽)\s*{edit.page_number}(?!\d)", messages[-1].content
+                        rf"(?<!\d){edit.page_number}\s*(?:페이지|쪽)|(?:페이지|쪽)\s*{edit.page_number}(?!\d)",
+                        messages[-1].content,
                     ):
                         return "수정할 페이지 번호를 현재 요청에서 확인하지 못했습니다. 페이지를 지정하거나 전체 페이지로 요청해 주세요."
                     # Execute on the server; the model cannot skip lookup, invent IDs,
                     # or substitute a selection question for this batch operation.
-                    diagnostic("uploaded_edit_validated", request_id=request_id,
-                               operation="set_field" if edit.original_text is None else "replace_text",
-                               arguments=diagnostic_arguments(edit.model_dump()))
+                    diagnostic(
+                        "uploaded_edit_validated",
+                        request_id=request_id,
+                        operation=(
+                            "set_field"
+                            if edit.original_text is None
+                            else "replace_text"
+                        ),
+                        arguments=diagnostic_arguments(edit.model_dump()),
+                    )
                     result = ToolResult.model_validate_json(await tool.aexecute(edit))
                     answer = format_edit_result(result)
-                    diagnostic("agent_finished", request_id=request_id, calls_used=1,
-                               model_requests=model_requests, answer_characters=len(answer), workflow="uploaded_document_edit")
+                    diagnostic(
+                        "agent_finished",
+                        request_id=request_id,
+                        calls_used=1,
+                        model_requests=model_requests,
+                        answer_characters=len(answer),
+                        workflow="uploaded_document_edit",
+                    )
                     return answer
                 # Upload writes are available only on the explicit edit route.
                 if "replace_uploaded_document_text" in registry:
@@ -699,23 +966,43 @@ class AgentLLM:
                     if name not in registry:
                         return "해당 정보를 조회할 도구가 제공되지 않아 확인하지 못했습니다."
                     # Exclude stale assistant claims from the evidence-bearing turn.
-                    initial_state["messages"] = [request["messages"][0], messages[-1].model_dump()]
+                    initial_state["messages"] = [
+                        request["messages"][0],
+                        messages[-1].model_dump(),
+                    ]
                     initial_state["response"] = {
-                        "role": "assistant", "content": "", "tool_calls": [{"function": {
-                            "name": name, "arguments": {"query": plan.query} if plan.intent == "company_search" else {},
-                        }}],
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "function": {
+                                    "name": name,
+                                    "arguments": (
+                                        {"query": plan.query}
+                                        if plan.intent == "company_search"
+                                        else {}
+                                    ),
+                                }
+                            }
+                        ],
                     }
                     start_node = "execute_tools"
                 elif plan.intent == "conversation":
                     # Corrections/confusion are conversation, not fresh document searches.
                     registry = {}
                     request.pop("tools", None)
-                    initial_state["messages"] = [{"role": "system", "content": (
-                        "한국어로 현재 사용자 발언에 직접 짧게 답하세요. 자료 요약·검색을 하지 마세요. "
-                        "답변을 정정하거나 당혹감을 표현했는데 새 의도가 명확하지 않다면 "
-                        "무엇을 잘못 이해했는지 짧게 확인하세요. DB 상태를 추측하지 마세요."
-                        + DOCUMENT_NAMING_RULES
-                    )}, messages[-1].model_dump()]
+                    initial_state["messages"] = [
+                        {
+                            "role": "system",
+                            "content": (
+                                "한국어로 현재 사용자 발언에 직접 짧게 답하세요. 자료 요약·검색을 하지 마세요. "
+                                "답변을 정정하거나 당혹감을 표현했는데 새 의도가 명확하지 않다면 "
+                                "무엇을 잘못 이해했는지 짧게 확인하세요. DB 상태를 추측하지 마세요."
+                                + DOCUMENT_NAMING_RULES
+                            ),
+                        },
+                        messages[-1].model_dump(),
+                    ]
 
             graph = (
                 StateGraph(AgentState)

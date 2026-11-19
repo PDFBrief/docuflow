@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import traceback
 from datetime import datetime,timedelta,timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -347,6 +348,14 @@ def process_job(identifier,token,session_factory,*,builder=None):
     except ValidationPending:
         raise
     except Exception as error:
+        stage,_=failure_log_fields({'stage':getattr(error,'company_stage',None)})
+        frames=[{'file':frame.filename,'line':frame.lineno,'function':frame.name}
+                for frame in traceback.extract_tb(error.__traceback__)[-12:]]
+        details={'job_id':str(identifier),'reported_stage':stage,'error_type':type(error).__name__,'traceback':frames}
+        if isinstance(error,PermissionError):
+            details.update(errno=error.errno,winerror=getattr(error,'winerror',None),
+                           filename=error.filename,filename2=error.filename2)
+        log.error('company_information_job_exception %s',json.dumps(details,ensure_ascii=False,default=str))
         # Use a fresh session after failed SQL/ORM transactions; never resume inference here.
         from app.services.company_information.partial import failed_result
         from app.services.notice_store import storage_root
