@@ -1087,6 +1087,8 @@ class ReadRequestRoutingTests(unittest.TestCase):
             ("search_company_information", SearchCompanyArgs),
             ("get_missing_company_information", MissingCompanyInformationArgs),
             ("get_company_information_status", CompanyStatusArgs),
+            ("get_eligibility_table", CompanyStatusArgs),
+            ("get_submission_checklist", CompanyStatusArgs),
         )) + (AgentTool("edit_draft", "test", HealthCheckInput, self.write_handler, self.context),)
         def respond(request):
             payload = json.loads(request.content)
@@ -1135,6 +1137,16 @@ class ReadRequestRoutingTests(unittest.TestCase):
                 self.handler.assert_called_once()
                 self.assertEqual(self.requests[-1]["messages"][-1]["tool_name"], tool_name)
                 self.write_handler.assert_not_called()
+
+    def test_eligibility_and_submission_requests_read_their_tables(self):
+        for intent, tool_name, current in (
+            ("eligibility_check", "get_eligibility_table", "우리 회사 이 공고 지원 자격 돼?"),
+            ("submission_checklist", "get_submission_checklist", "제출서류 다 올렸어?"),
+        ):
+            with self.subTest(intent=intent):
+                self.run_routed_chat(intent, current=current, plan_query=None)
+                self.handler.assert_called_once()
+                self.assertEqual(self.requests[-1]["messages"][-1]["tool_name"], tool_name)
 
     def test_topic_labelled_as_status_searches_the_topic(self):
         # A small model labelled an evaluation item as a status question and the

@@ -26,6 +26,8 @@ from .schemas import (
     AnnouncementDetailArgs,
     CompanyStatusArgs,
     EligibilityArgs,
+    EligibilityTableArgs,
+    SubmissionChecklistArgs,
     CurrentAnnouncementArgs,
     CurrentEligibilityArgs,
 )
@@ -50,6 +52,8 @@ TOOL_MODELS = {
     "get_announcement_detail": AnnouncementDetailArgs,
     "get_company_information_status": CompanyStatusArgs,
     "check_eligibility": EligibilityArgs,
+    "get_eligibility_table": EligibilityTableArgs,
+    "get_submission_checklist": SubmissionChecklistArgs,
 }
 
 
@@ -88,6 +92,16 @@ TOOL_DESCRIPTIONS = {
         "지원사업의 지원자격과 관련 기업정보를 "
         "검색하여 검토 자료를 수집한다. "
         "지원 가능 여부를 확정하지 않는다."
+    ),
+
+    "get_eligibility_table": (
+        "현재 공고 원문의 지원 자격 조건마다 회사정보 근거로 충족·미충족·확인 필요를 판정한 표를 조회한다. "
+        "'지원 자격이 되는지', '자격 요건을 충족하는지' 질문에 쓴다."
+    ),
+
+    "get_submission_checklist": (
+        "현재 공고가 요구하는 제출서류 목록과 업로드한 파일을 맞춰 업로드됨·확인 필요·없음을 조회한다. "
+        "'제출서류를 다 냈는지', '빠진 서류가 있는지' 질문에 쓴다."
     ),
 }
 
@@ -137,6 +151,12 @@ class InformationToolRegistry:
 
             "check_eligibility":
                 information_tools.check_eligibility,
+
+            "get_eligibility_table":
+                information_tools.get_eligibility_table,
+
+            "get_submission_checklist":
+                information_tools.get_submission_checklist,
         }
 
     def as_agent_tools(self, context, *, names=None):

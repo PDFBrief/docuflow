@@ -86,4 +86,7 @@ class CompanyActionTests(unittest.TestCase):
 class PromptTests(unittest.TestCase):
     def test_answers_do_not_end_with_offers_that_cannot_be_followed(self):
         from app.services.llm.agent import SYSTEM_PROMPT
-        self.assertIn("막연한 후속 제안", SYSTEM_PROMPT)
+        self.assertIn("후속 제안", SYSTEM_PROMPT)
+        # Quoting the phrase to avoid makes a small model copy it.
+        self.assertNotIn("알려 주세요", SYSTEM_PROMPT)
+        self.assertNotIn("추가 정보를 요청", SYSTEM_PROMPT)

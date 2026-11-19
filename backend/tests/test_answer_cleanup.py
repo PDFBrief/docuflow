@@ -44,9 +44,24 @@ def test_tool_results_show_labels_to_the_model():
         "items": [{"category": "verification_incomplete", "saved_status": "budget_exhausted", "reason": "pending"}],
         "results": [{"verification_status": "pending", "unit_id": "u"}], "document_status": "new_code",
     })
-    assert data["status"] == {"document_status": "검토 필요", "전체 항목 수": 5, "확인 대기 항목 수": 3}
+    assert data["status"] == {"document_status": "검토 필요", "저장된 근거 정보 수": 5, "검증 대기 근거 수": 3}
     assert data["counts"] == {"검증 미완료": 2} and "category_labels" not in data
     # Free text and identifiers are untouched; unknown codes pass through.
     assert data["items"] == [{"category": "검증 미완료", "saved_status": "시간 한도로 미확인", "reason": "pending"}]
     assert data["results"] == [{"verification_status": "확인 대기", "unit_id": "u"}]
     assert data["document_status"] == "new_code"
+
+
+def test_closing_offer_is_dropped_but_requests_and_greetings_are_kept():
+    assert clean_answer("자격 조건 5개 중 충족 2개입니다.\n\n필요하면 알려 주세요.") == "자격 조건 5개 중 충족 2개입니다."
+    assert clean_answer("업로드됨 3개입니다. 추가로 확인을 원하시면 말씀해 주세요.") == "업로드됨 3개입니다."
+    assert clean_answer("- 신청서\n- 사업자등록증\n궁금한 점이 있으시면 언제든지 문의해 주세요!") == "- 신청서\n- 사업자등록증"
+    assert clean_answer("없음 2개입니다. 더 도와드릴까요?") == "없음 2개입니다."
+    assert clean_answer("없음 8개입니다.\n\n필요하면 각 서류의 준비 방법이나 양식을 안내해 드릴 수 있습니다.") == "없음 8개입니다."
+    # A request for a specific fact, a greeting and an answer that is only an offer stay.
+    for answer in ("확인하려면 매출액을 알고 계시면 알려 주세요.", "안녕하세요. 무엇을 도와드릴까요?",
+                   "필요하면 알려 주세요.", "근거 3개입니다. 사업자등록번호를 알려 주세요.",
+                   "서류 3개입니다. 업로드하면 다시 확인해 드릴 수 있습니다."):
+        assert clean_answer(answer) == answer
+    # The truncation notice is added after the offer is dropped.
+    assert clean_answer("첫째입니다.\n필요하시면 말씀해 주세요.", truncated=True) == "첫째입니다.\n\n" + TRUNCATION_NOTICE

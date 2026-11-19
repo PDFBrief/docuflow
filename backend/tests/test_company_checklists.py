@@ -1,0 +1,212 @@
+"""Eligibility table and submission checklist: generic rules over any notice."""
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from app.services.llm.yhs import checklists
+from app.services.llm.yhs.presentation import for_model
+
+
+NOTICE = [
+    {"id": "n1", "document": "공고.hwp", "page": 2, "distance": 0.1,
+     "text": "신청자격 | ○○시에 본사를 둔 창업 3년 이상 중소기업"},
+    {"id": "n2", "document": "공고.hwp", "page": 2, "distance": 0.2,
+     "text": "신청 제외 대상 : 국세·지방세 체납 기업, 휴·폐업 중인 기업"},
+]
+CRITERIA = [
+    {"title": "소재지 요건", "criterion": "○○시에 본사를 둔", "condition_type": "required", "notice_document": "공고.hwp", "notice_page": 2},
+    {"title": "체납 제외", "criterion": "국세·지방세 체납 기업", "condition_type": "exclusion", "notice_document": "공고.hwp", "notice_page": 2},
+    {"title": "업력 요건", "criterion": "창업 3년 이상", "condition_type": "required", "notice_document": "공고.hwp", "notice_page": 2},
+]
+EVIDENCE = [
+    [{"text": "본사 소재지 ○○시 △△구", "document": "회사소개서.pdf", "page": 1}],
+    [],
+    [{"text": "설립일 2018년", "document": "등기부.pdf", "page": 2}],
+]
+
+
+def run(coroutine):
+    return asyncio.run(coroutine)
+
+
+def answering(*answers):
+    calls = []
+    async def ask(system, payload, schema, **kw):
+        calls.append(payload)
+        return answers[len(calls) - 1](payload)
+    ask.calls = calls
+    return ask
+
+
+class EligibilityTests(unittest.TestCase):
+    def test_criteria_must_quote_the_notice(self):
+        def extract(payload):
+            return {"criteria": [
+                {"title": "소재지", "condition_type": "required", "paragraph_id": "P1", "quote": "○○시에 본사를 둔"},
+                {"title": "체납", "condition_type": "exclusion", "paragraph_id": "P2", "quote": "국세·지방세 체납 기업"},
+                {"title": "체납 중복", "condition_type": "exclusion", "paragraph_id": "P2", "quote": "국세·지방세 체납 기업"},
+                # Not in the notice text: invented by the model.
+                {"title": "매출", "condition_type": "required", "paragraph_id": "P1", "quote": "매출 10억 이상"}]}
+        criteria = run(checklists.extract_eligibility_criteria(NOTICE, ask=answering(extract)))
+        self.assertEqual([c["title"] for c in criteria], ["소재지", "체납"])
+        self.assertEqual(criteria[1]["condition_type"], "exclusion")
+        self.assertEqual(criteria[0]["notice_page"], 2)
+        self.assertEqual(run(checklists.extract_eligibility_criteria([], ask=answering())), [])
+
+    def test_company_evidence_prefers_original_text_and_skips_rejected(self):
+        rows = [{"content": "요약", "verification_status": "verified",
+                 "source_refs": [{"text": "본사 소재지 ○○시", "document_name": "소개서.pdf", "page_number": 1}]},
+                {"content": "관련 없음", "verification_status": "rejected", "source_refs": []},
+                {"content": "설립 2018년", "verification_status": "pending", "source_refs": []},
+                {"content": "x", "verification_status": "verified",
+                 "source_refs": [{"text": "본사 소재지 ○○시", "document_name": "소개서.pdf", "page_number": 1}]}]
+        self.assertEqual(checklists.company_evidence(rows), [
+            {"text": "본사 소재지 ○○시", "document": "소개서.pdf", "page": 1},
+            {"text": "설립 2018년", "document": None, "page": None}])
+
+    def test_verdicts_need_cited_evidence_whatever_the_model_says(self):
+        items = checklists.eligibility_items(CRITERIA, EVIDENCE)
+        self.assertEqual(items[0]["evidence"][0]["id"], "Q1-1")
+        def judge(payload):
+            return {"judgments": [
+                {"item_id": "Q1", "verdict": "met", "evidence_ids": ["Q1-1"], "reason": "소재지 일치"},
+                # Silence in the uploads is not proof that an exclusion does not apply.
+                {"item_id": "Q2", "verdict": "met", "evidence_ids": [], "reason": "체납 언급 없음"},
+                # Another item's evidence cannot support this item.
+                {"item_id": "Q3", "verdict": "met", "evidence_ids": ["Q1-1"], "reason": "x"}]}
+        rows = run(checklists.judge_eligibility(items, ask=answering(judge)))
+        self.assertEqual([r["verdict"] for r in rows], ["met", "unknown", "unknown"])
+        self.assertEqual(rows[0]["evidence"][0]["document"], "회사소개서.pdf")
+        self.assertEqual(rows[1]["condition_type"], "exclusion")
+        summary = checklists.eligibility_summary(rows)
+        self.assertEqual(summary, {"total": 3, "met": 1, "not_met": 0, "unknown": 2})
+        self.assertIn("충족 1개", checklists.eligibility_sentence(summary))
+
+    def test_missing_or_repeated_judgment_is_unknown(self):
+        items = checklists.eligibility_items(CRITERIA, EVIDENCE)
+        judged = {"item_id": "Q1", "verdict": "not_met", "evidence_ids": ["Q1-1"], "reason": "r"}
+        rows = run(checklists.judge_eligibility(items, ask=answering(lambda p: {"judgments": [judged, judged]})))
+        self.assertEqual([r["verdict"] for r in rows], ["unknown"] * 3)
+        self.assertTrue(all(r["reason"] for r in rows))
+
+    def test_empty_results_come_with_a_finished_sentence(self):
+        self.assertIn("찾지 못해", checklists.eligibility_sentence(checklists.eligibility_summary([])))
+        self.assertIn("찾지 못해", checklists.submission_sentence(checklists.submission_summary([])))
+
+    def test_labels_shown_to_the_model_are_korean(self):
+        shown = for_model({"items": [{"verdict": "unknown", "condition_type": "exclusion"}],
+                           "eligibility_summary": {"total": 1, "met": 0, "not_met": 0, "unknown": 1}})
+        self.assertEqual(shown["items"][0]["verdict"], "확인 필요")
+        self.assertEqual(shown["eligibility_summary"]["확인 필요"], 1)
+
+
+PARAGRAPHS = [
+    {"id": "a", "document": "공고.hwp", "page": 3, "distance": 0.2, "text": "제출서류 | 1 | 신청서 [서식 1] | 2 | 사업자등록증 사본"},
+    {"id": "b", "document": "공고.pdf", "page": 3, "distance": 0.21, "text": "제출서류 | 1 | 신청서 [서식 1] | 2 | 사업자등록증 사본"},
+    {"id": "c", "document": "공고.pdf", "page": 4, "distance": 0.4, "text": "※ 국세·지방세 완납증명서 (홈택스 발급)"},
+]
+
+
+class SubmissionTests(unittest.TestCase):
+    def test_same_text_in_two_attachments_is_read_once(self):
+        self.assertEqual([r["id"] for r in checklists.notice_selection(PARAGRAPHS)], ["a", "c"])
+
+    def test_documents_must_quote_the_notice(self):
+        selected = checklists.notice_selection(PARAGRAPHS)
+        def extract(payload):
+            return {"documents": [
+                {"name": "신청서", "form": "서식 1", "requirement": "required", "issuer": "", "paragraph_id": "P1", "quote": "신청서 [서식 1]"},
+                {"name": "신청서", "form": "", "requirement": "required", "issuer": "", "paragraph_id": "P1", "quote": "신청서"},
+                {"name": "완납증명서", "form": "", "requirement": "required", "issuer": "홈택스", "paragraph_id": "P2", "quote": "국세·지방세 완납증명서"},
+                {"name": "재무제표", "form": "", "requirement": "required", "issuer": "", "paragraph_id": "P2", "quote": "표준재무제표"}]}
+        documents = run(checklists.extract_submission_documents(selected, ask=answering(extract)))
+        self.assertEqual([d["name"] for d in documents], ["신청서", "완납증명서"])
+        self.assertEqual(documents[1]["notice_page"], 4)
+
+    def test_upload_status_from_matches(self):
+        documents = [{"name": "신청서", "form": "서식 1", "necessity": "required"},
+                     {"name": "사업자등록증", "form": "", "necessity": "required"},
+                     {"name": "완납증명서", "form": "", "necessity": "required"}]
+        files = [{"id": "f1", "name": "신청서_우리회사.hwp", "preview": "지원신청서"},
+                 {"id": "f2", "name": "scan001.pdf", "preview": "등록번호"}]
+        def match(payload):
+            return {"matches": [{"doc_id": "D1", "file_ids": ["F1"], "confidence": "high"},
+                                {"doc_id": "D2", "file_ids": ["F2"], "confidence": "low"},
+                                {"doc_id": "D3", "file_ids": [], "confidence": "high"}]}
+        rows = run(checklists.match_uploads(documents, files, ask=answering(match)))
+        self.assertEqual([r["submission_status"] for r in rows], ["uploaded", "check", "missing"])
+        self.assertEqual(rows[0]["files"], ["신청서_우리회사.hwp"])
+        self.assertEqual(checklists.submission_summary(rows), {"total": 3, "uploaded": 1, "check": 1, "missing": 1})
+        sentence = checklists.submission_sentence(checklists.submission_summary(rows), rows)
+        self.assertIn("없는 서류: 완납증명서.", sentence)
+        self.assertIn("확인 필요 서류: 사업자등록증.", sentence)
+
+    def test_no_uploads_means_every_document_is_missing_without_asking(self):
+        ask = answering()
+        rows = run(checklists.match_uploads([{"name": "신청서", "form": "", "necessity": "required"}], [], ask=ask))
+        self.assertEqual(rows[0]["submission_status"], "missing")
+        self.assertEqual(ask.calls, [])
+
+
+class FakeRepository:
+    def __init__(self, notice=NOTICE):
+        self.notice = notice
+        self.searches = []
+        async def embed(text):
+            return {"embedding": [0.1, 0.2], "model": "bge-m3", "dimensions": 2}
+        self.embed_query = embed
+    async def get_check_inputs(self, owner_id):
+        return {"document_id": "doc-1", "preparation_id": "prep-1", "document_status": "ready", "requirements": []}
+    async def get_notice_paragraphs(self, vector, model, dimensions, limit):
+        return list(self.notice)
+    async def search(self, owner_id, query, limit=5, include_pending=True):
+        self.searches.append(query)
+        return [{"content": "본사 소재지 ○○시", "verification_status": "verified", "source_refs": []}]
+
+
+class ToolTests(unittest.TestCase):
+    def test_eligibility_comes_from_the_notice_once_and_is_judged_once_per_A(self):
+        from app.services.llm.yhs.tools import InformationRetrievalTools
+        repository = FakeRepository()
+        tools = InformationRetrievalTools(company_repository=repository, announcement_gateway=None)
+        extracted, judged = [], []
+        async def extract(paragraphs, ask=None):
+            extracted.append(len(paragraphs))
+            return CRITERIA
+        async def judge(items, ask=None):
+            judged.append(len(items))
+            return [checklists.settle_eligibility(item, None) for item in items]
+        with tempfile.TemporaryDirectory() as root, \
+                patch("app.services.llm.yhs.tools._storage", return_value=Path(root)), \
+                patch.object(checklists, "extract_eligibility_criteria", extract), \
+                patch.object(checklists, "judge_eligibility", judge):
+            first = run(tools.get_eligibility_table("owner-1"))
+            second = run(tools.get_eligibility_table("owner-1"))
+            notice = list((Path(root) / "company-information" / "_notice" / "eligibility").glob("*.json"))
+            cached = list((Path(root) / "company-information" / "owner-1" / "prep-1" / "doc-1").glob("eligibility-*.json"))
+        self.assertEqual(extracted, [2])
+        self.assertEqual(judged, [3])
+        self.assertEqual((len(notice), len(cached)), (1, 1))
+        self.assertEqual(len(repository.searches), 6)   # every criterion searched in A, both calls
+        self.assertEqual(first["eligibility_summary"], second["eligibility_summary"])
+        self.assertIn("조건 3개 중", first["summary_for_user"])
+
+    def test_no_criteria_in_the_notice_gives_a_sentence_not_an_empty_table(self):
+        from app.services.llm.yhs.tools import InformationRetrievalTools
+        tools = InformationRetrievalTools(company_repository=FakeRepository(notice=[]), announcement_gateway=None)
+        with tempfile.TemporaryDirectory() as root, \
+                patch("app.services.llm.yhs.tools._storage", return_value=Path(root)):
+            result = run(tools.get_eligibility_table("owner-1"))
+        self.assertEqual(result["items"], [])
+        self.assertIn("찾지 못해 판정하지 못했습니다", result["summary_for_user"])
+
+    def test_registered_for_the_agent(self):
+        from app.services.llm.yhs.registry import TOOL_MODELS, TOOL_DESCRIPTIONS
+        from app.services.llm.yhs.runtime import COMPANY_TOOL_NAMES
+        for name in ("get_eligibility_table", "get_submission_checklist"):
+            self.assertIn(name, TOOL_MODELS)
+            self.assertIn(name, TOOL_DESCRIPTIONS)
+            self.assertIn(name, COMPANY_TOOL_NAMES)

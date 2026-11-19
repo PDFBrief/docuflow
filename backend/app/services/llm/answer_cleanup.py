@@ -2,7 +2,8 @@
 
 Small local models repeat internal vocabulary from tool results (tool names, status
 codes, field names) however the prompt forbids it. This pass removes that vocabulary
-from the finished answer and trims a sentence cut off by the output-token limit.
+from the finished answer, drops a contentless closing offer ("…하시면 알려 주세요"),
+and trims a sentence cut off by the output-token limit.
 It only removes or relabels text; it never adds facts.
 """
 import re
@@ -43,6 +44,12 @@ PARENTHESIS = re.compile(r"[ \t]*[(（]([^()（）\n]*)[)）]")
 BACKTICKED_NAME = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*)`")
 NAMED_TOOL = re.compile(SNAKE + r"\s*(?:도구|함수|툴)")
 LINE = re.compile(r"^(\s*(?:[-*•]|\d+[.)]|#{1,6})\s+)?(.*)$")
+# A closing offer: a vague condition ("필요하시면", "궁금한 점이 있으면") with a request to
+# talk back, or an offer to help more. A request for a specific fact has no vague condition.
+OFFER_CONDITION = re.compile(r"(?:필요|원하|궁금|추가|더\s|다른\s)[^.!?]*?(?:면|다면)\s")
+OFFER_ASK = re.compile(r"(?:알려|말씀해|말해|문의해|요청해|질문해)\s*주(?:세요|십시오|시기 바랍니다)[.!~]?$")
+OFFER_QUESTION = re.compile(r"(?:더|추가로|다른)\s[^.!?]*(?:도와|안내해|알려|확인해|찾아)\s*드릴(?:까요|게요)[?.!]?$")
+OFFER_CAN = re.compile(r"(?:안내해|알려|도와|확인해|찾아|설명해|정리해|작성해)\s*(?:드릴\s*수\s*있습니다|드리겠습니다|드릴게요)[.!]?$")
 SENTENCE_END = re.compile(r"[.!?][\"'”’)\]*_]*(?=\s|$)")
 
 
@@ -73,6 +80,37 @@ def trim_cut_sentence(text):
     return "\n".join(lines)
 
 
+def is_offer(sentence):
+    sentence = sentence.strip()
+    if not sentence or len(sentence) > 90 or re.search(r"\d", sentence):
+        return False
+    if OFFER_QUESTION.search(sentence):
+        return True
+    return bool(OFFER_CONDITION.search(sentence) and (OFFER_ASK.search(sentence) or OFFER_CAN.search(sentence)))
+
+
+def drop_closing_offer(text):
+    """Remove offer sentences at the very end, never the whole answer."""
+    lines = text.rstrip().split("\n")
+    while lines:
+        if not lines[-1].strip():
+            lines.pop()
+            continue
+        marker, body = LINE.match(lines[-1]).groups()
+        sentences = re.split(r"(?<=[.!?])\s+", body.strip())
+        if not is_offer(sentences[-1]):
+            break
+        rest = sentences[:-1]
+        remaining = [line for line in lines[:-1] if line.strip()]
+        if not rest and not remaining:
+            break
+        if rest:
+            lines[-1] = (marker or "") + " ".join(rest)
+        else:
+            lines.pop()
+    return "\n".join(lines)
+
+
 def clean_answer(answer, tool_names=(), truncated=False):
     """Return the answer without internal vocabulary. `truncated`: done_reason == length."""
     internal = whole_word([*tool_names, *INTERNAL_FIELDS])
@@ -100,6 +138,8 @@ def clean_answer(answer, tool_names=(), truncated=False):
 
     for code in sorted(CODE_LABELS, key=len, reverse=True):
         text = whole_word([code]).sub(CODE_LABELS[code], text)
+
+    text = drop_closing_offer(text)
 
     if truncated:
         trimmed = trim_cut_sentence(text) if text.strip() else ""
