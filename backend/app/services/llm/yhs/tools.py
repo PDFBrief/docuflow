@@ -558,44 +558,61 @@ class InformationRetrievalTools:
             ),
         }
 
-    async def get_eligibility_table(self, owner_id: str) -> dict:
-        """Tool 7. 지원 자격 판정표: 공고의 자격 항목마다 충족 / 미충족 / 확인 필요."""
-        from . import checklists
-        inputs = await self.company_repository.get_check_inputs(owner_id)
-        requirements = _records(inputs.get("requirements"))
-        part_ids = [part.get("source_id") for record in requirements for part in (record.get("parts") or [])
-                    if isinstance(part, dict)]
-        sources = await self.company_repository.get_paragraph_sources(owner_id, part_ids)
-        items = checklists.eligibility_items(requirements, sources)
-        payload = {"ok": True, "document_id": inputs["document_id"], "document_status": inputs["document_status"],
-                   "review_required": inputs["document_status"] == "needs_review"}
-        if not items:
-            return {**payload, "items": [], "eligibility_summary": checklists.eligibility_summary([]),
-                    "note": "이 공고에서 지원 자격으로 분류된 항목을 찾지 못했습니다. 공고 원문의 지원 자격을 직접 확인해야 합니다."}
-        path = _check_cache(owner_id, inputs, "eligibility", checklists.fingerprint(items, _model()))
-        rows = _load(path)
-        if rows is None:
-            rows = await checklists.judge_eligibility(items)
-            _save(path, rows)
-        payload.update(items=rows, eligibility_summary=checklists.eligibility_summary(rows), note=(
-            f"공고에서 뽑은 지원 자격 {len(rows)}개 기준입니다. 확인 필요는 자격이 없다는 뜻이 아니라 회사 자료로 판정할 근거가 없다는 뜻입니다. "
-            "최종 자격은 공고 원문과 운영기관 확인이 필요합니다."))
-        return _fit(payload)
-
-    async def get_submission_checklist(self, owner_id: str) -> dict:
-        """Tool 8. 제출서류 체크리스트: 공고가 요구한 서류마다 업로드됨 / 확인 필요 / 없음."""
+    async def _notice_paragraphs(self, probes):
+        """Paragraphs of the current notice's attachments closest to generic probes."""
         from . import checklists
         embed = self.company_repository.embed_query
         if embed is None:
-            return {"ok": False, "error": "announcement_gateway_not_connected"}
+            return None
         paragraphs = []
-        for probe in checklists.SUBMISSION_PROBES:
+        for probe in probes:
             embedded = await embed(probe)
             vector = embedded.get("embedding") or embedded.get("vector")
             model = embedded.get("model") or embedded.get("model_name")
             paragraphs += await self.company_repository.get_notice_paragraphs(
                 vector, model, int(embedded.get("dimensions") or len(vector)), 12)
-        selected = checklists.notice_selection(paragraphs)
+        return checklists.notice_selection(paragraphs)
+
+    async def get_eligibility_table(self, owner_id: str) -> dict:
+        """Tool 7. 지원 자격 판정표: 공고의 자격 조건마다 충족 / 미충족 / 확인 필요."""
+        from . import checklists
+        inputs = await self.company_repository.get_check_inputs(owner_id)
+        selected = await self._notice_paragraphs(checklists.ELIGIBILITY_PROBES)
+        if selected is None:
+            return {"ok": False, "error": "announcement_gateway_not_connected"}
+        notice_path = _notice_cache("eligibility", checklists.fingerprint([r["text"] for r in selected], _model()))
+        criteria = _load(notice_path)
+        if criteria is None:
+            # Shared by every user of this notice: it depends on the notice text only.
+            criteria = await checklists.extract_eligibility_criteria(selected)
+            _save(notice_path, criteria)
+        evidence = []
+        for criterion in criteria:
+            rows = await self.company_repository.search(
+                owner_id=owner_id, query=checklists.criterion_query(criterion), limit=3, include_pending=True)
+            evidence.append(checklists.company_evidence(rows))
+        items = checklists.eligibility_items(criteria, evidence)
+        payload = {"ok": True, "document_id": inputs["document_id"], "document_status": inputs["document_status"],
+                   "review_required": inputs["document_status"] == "needs_review"}
+        rows = []
+        if items:
+            path = _check_cache(owner_id, inputs, "eligibility", checklists.fingerprint(items, _model()))
+            rows = _load(path)
+            if rows is None:
+                rows = await checklists.judge_eligibility(items)
+                _save(path, rows)
+        summary = checklists.eligibility_summary(rows)
+        payload.update(items=rows, eligibility_summary=summary,
+                       summary_for_user=checklists.eligibility_sentence(summary, rows),
+                       note="공고 원문에서 뽑은 자격 조건을 회사 자료와 비교한 결과입니다. 최종 자격은 운영기관 확인이 필요합니다.")
+        return _fit(payload)
+
+    async def get_submission_checklist(self, owner_id: str) -> dict:
+        """Tool 8. 제출서류 체크리스트: 공고가 요구한 서류마다 업로드됨 / 확인 필요 / 없음."""
+        from . import checklists
+        selected = await self._notice_paragraphs(checklists.SUBMISSION_PROBES)
+        if selected is None:
+            return {"ok": False, "error": "announcement_gateway_not_connected"}
         notice_path = _notice_cache("submission", checklists.fingerprint([r["text"] for r in selected], _model()))
         documents = _load(notice_path)
         if documents is None:
@@ -611,10 +628,10 @@ class InformationRetrievalTools:
             rows = await checklists.match_uploads(documents, files)
             if path:
                 _save(path, rows)
-        payload = {"ok": True, "items": rows, "submission_summary": checklists.submission_summary(rows),
-                   "uploaded_files": len(files), "note": (
-                       f"공고 첨부에서 찾은 제출서류 {len(rows)}개 기준입니다. 서식·발급 서류는 공고 원문의 최신 안내를 함께 확인하세요."
-                       if rows else "공고 첨부에서 제출서류 목록을 찾지 못했습니다. 공고 원문의 제출서류 안내를 직접 확인해야 합니다.")}
+        summary = checklists.submission_summary(rows)
+        payload = {"ok": True, "items": rows, "submission_summary": summary, "uploaded_files": len(files),
+                   "summary_for_user": checklists.submission_sentence(summary, rows),
+                   "note": "공고 첨부에서 찾은 제출서류 기준입니다. 서식·발급 서류는 공고 원문의 최신 안내를 함께 확인하세요."}
         return _fit(payload)
 
     async def check_eligibility(
