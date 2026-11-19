@@ -1497,4 +1497,6 @@ a.notice-file-chip:hover {
 .company-information-incomplete { margin-top: 12px; padding: 12px; border: 1px solid #e7c3a3; border-radius: 10px; background: #fff9f1; }
 .company-information-result-actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; font-size: 12px; }
 .company-information-result-actions a { color: #845932; text-underline-offset: 3px; }
+.company-information-panel { flex-wrap: wrap; }
+.company-information-panel > .company-information-result { flex: 1 0 100%; max-height: 70vh; margin: 0; border: 1px solid var(--border, #dce4e5); }
 .company-information-result { max-height: 420px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px; border-radius: 8px; background: #fff; color: #3c3934; font: inherit; font-size: 12px; line-height: 1.8; }
