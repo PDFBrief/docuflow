@@ -10,19 +10,22 @@ from app.services.llm.yhs import checklists
 from app.services.llm.yhs.presentation import for_model
 
 
-def record(title, quote, category="eligibility", parts=()):
-    return {"status": "supported" if parts else "missing_evidence",
-            "requirement": {"category": category, "title": title, "requirement_quote": quote},
-            "parts": [{"quote": q, "source_id": sid, "status": "supported"} for q, sid in parts]}
-
-
-REQUIREMENTS = [
-    record("소재지 요건", "○○시에 본사를 둔 기업", parts=[("본사 소재지 ○○시 △△구", "p1")]),
-    record("체납 제외", "국세·지방세 체납 기업 제외"),
-    record("고용 현황", "근로자 수 기재", category="applicant_requirement", parts=[("근로자 47명", "p2")]),
-    record("업력 요건", "창업 3년 이상", parts=[("설립일 2018년", "p3"), ("설립일 2018년", "p3")]),
+NOTICE = [
+    {"id": "n1", "document": "공고.hwp", "page": 2, "distance": 0.1,
+     "text": "신청자격 | ○○시에 본사를 둔 창업 3년 이상 중소기업"},
+    {"id": "n2", "document": "공고.hwp", "page": 2, "distance": 0.2,
+     "text": "신청 제외 대상 : 국세·지방세 체납 기업, 휴·폐업 중인 기업"},
 ]
-SOURCES = {"p1": {"document": "회사소개서.pdf", "page": 1}, "p3": {"document": "등기부.pdf", "page": 2}}
+CRITERIA = [
+    {"title": "소재지 요건", "criterion": "○○시에 본사를 둔", "condition_type": "required", "notice_document": "공고.hwp", "notice_page": 2},
+    {"title": "체납 제외", "criterion": "국세·지방세 체납 기업", "condition_type": "exclusion", "notice_document": "공고.hwp", "notice_page": 2},
+    {"title": "업력 요건", "criterion": "창업 3년 이상", "condition_type": "required", "notice_document": "공고.hwp", "notice_page": 2},
+]
+EVIDENCE = [
+    [{"text": "본사 소재지 ○○시 △△구", "document": "회사소개서.pdf", "page": 1}],
+    [],
+    [{"text": "설립일 2018년", "document": "등기부.pdf", "page": 2}],
+]
 
 
 def run(coroutine):
@@ -39,35 +42,59 @@ def answering(*answers):
 
 
 class EligibilityTests(unittest.TestCase):
-    def test_only_eligibility_items_with_their_own_evidence(self):
-        items = checklists.eligibility_items(REQUIREMENTS, SOURCES)
-        self.assertEqual([i["title"] for i in items], ["소재지 요건", "체납 제외", "업력 요건"])
-        self.assertEqual(items[0]["evidence"][0], {"id": "Q1-1", "text": "본사 소재지 ○○시 △△구",
-                                                    "document": "회사소개서.pdf", "page": 1})
-        self.assertEqual(items[1]["evidence"], [])
-        self.assertEqual(len(items[2]["evidence"]), 1)   # repeated quote kept once
+    def test_criteria_must_quote_the_notice(self):
+        def extract(payload):
+            return {"criteria": [
+                {"title": "소재지", "condition_type": "required", "paragraph_id": "P1", "quote": "○○시에 본사를 둔"},
+                {"title": "체납", "condition_type": "exclusion", "paragraph_id": "P2", "quote": "국세·지방세 체납 기업"},
+                {"title": "체납 중복", "condition_type": "exclusion", "paragraph_id": "P2", "quote": "국세·지방세 체납 기업"},
+                # Not in the notice text: invented by the model.
+                {"title": "매출", "condition_type": "required", "paragraph_id": "P1", "quote": "매출 10억 이상"}]}
+        criteria = run(checklists.extract_eligibility_criteria(NOTICE, ask=answering(extract)))
+        self.assertEqual([c["title"] for c in criteria], ["소재지", "체납"])
+        self.assertEqual(criteria[1]["condition_type"], "exclusion")
+        self.assertEqual(criteria[0]["notice_page"], 2)
+        self.assertEqual(run(checklists.extract_eligibility_criteria([], ask=answering())), [])
+
+    def test_company_evidence_prefers_original_text_and_skips_rejected(self):
+        rows = [{"content": "요약", "verification_status": "verified",
+                 "source_refs": [{"text": "본사 소재지 ○○시", "document_name": "소개서.pdf", "page_number": 1}]},
+                {"content": "관련 없음", "verification_status": "rejected", "source_refs": []},
+                {"content": "설립 2018년", "verification_status": "pending", "source_refs": []},
+                {"content": "x", "verification_status": "verified",
+                 "source_refs": [{"text": "본사 소재지 ○○시", "document_name": "소개서.pdf", "page_number": 1}]}]
+        self.assertEqual(checklists.company_evidence(rows), [
+            {"text": "본사 소재지 ○○시", "document": "소개서.pdf", "page": 1},
+            {"text": "설립 2018년", "document": None, "page": None}])
 
     def test_verdicts_need_cited_evidence_whatever_the_model_says(self):
-        items = checklists.eligibility_items(REQUIREMENTS, SOURCES)
+        items = checklists.eligibility_items(CRITERIA, EVIDENCE)
+        self.assertEqual(items[0]["evidence"][0]["id"], "Q1-1")
         def judge(payload):
             return {"judgments": [
-                {"item_id": "Q1", "condition_type": "required", "verdict": "met", "evidence_ids": ["Q1-1"], "reason": "소재지 일치"},
+                {"item_id": "Q1", "verdict": "met", "evidence_ids": ["Q1-1"], "reason": "소재지 일치"},
                 # Silence in the uploads is not proof that an exclusion does not apply.
-                {"item_id": "Q2", "condition_type": "exclusion", "verdict": "met", "evidence_ids": [], "reason": "체납 언급 없음"},
+                {"item_id": "Q2", "verdict": "met", "evidence_ids": [], "reason": "체납 언급 없음"},
                 # Another item's evidence cannot support this item.
-                {"item_id": "Q3", "condition_type": "required", "verdict": "met", "evidence_ids": ["Q1-1"], "reason": "x"}]}
+                {"item_id": "Q3", "verdict": "met", "evidence_ids": ["Q1-1"], "reason": "x"}]}
         rows = run(checklists.judge_eligibility(items, ask=answering(judge)))
         self.assertEqual([r["verdict"] for r in rows], ["met", "unknown", "unknown"])
         self.assertEqual(rows[0]["evidence"][0]["document"], "회사소개서.pdf")
         self.assertEqual(rows[1]["condition_type"], "exclusion")
-        self.assertEqual(checklists.eligibility_summary(rows), {"total": 3, "met": 1, "not_met": 0, "unknown": 2})
+        summary = checklists.eligibility_summary(rows)
+        self.assertEqual(summary, {"total": 3, "met": 1, "not_met": 0, "unknown": 2})
+        self.assertIn("충족 1개", checklists.eligibility_sentence(summary))
 
     def test_missing_or_repeated_judgment_is_unknown(self):
-        items = checklists.eligibility_items(REQUIREMENTS, SOURCES)
-        judged = {"item_id": "Q1", "condition_type": "required", "verdict": "not_met", "evidence_ids": ["Q1-1"], "reason": "r"}
+        items = checklists.eligibility_items(CRITERIA, EVIDENCE)
+        judged = {"item_id": "Q1", "verdict": "not_met", "evidence_ids": ["Q1-1"], "reason": "r"}
         rows = run(checklists.judge_eligibility(items, ask=answering(lambda p: {"judgments": [judged, judged]})))
         self.assertEqual([r["verdict"] for r in rows], ["unknown"] * 3)
         self.assertTrue(all(r["reason"] for r in rows))
+
+    def test_empty_results_come_with_a_finished_sentence(self):
+        self.assertIn("찾지 못해", checklists.eligibility_sentence(checklists.eligibility_summary([])))
+        self.assertIn("찾지 못해", checklists.submission_sentence(checklists.submission_summary([])))
 
     def test_labels_shown_to_the_model_are_korean(self):
         shown = for_model({"items": [{"verdict": "unknown", "condition_type": "exclusion"}],
@@ -113,6 +140,9 @@ class SubmissionTests(unittest.TestCase):
         self.assertEqual([r["submission_status"] for r in rows], ["uploaded", "check", "missing"])
         self.assertEqual(rows[0]["files"], ["신청서_우리회사.hwp"])
         self.assertEqual(checklists.submission_summary(rows), {"total": 3, "uploaded": 1, "check": 1, "missing": 1})
+        sentence = checklists.submission_sentence(checklists.submission_summary(rows), rows)
+        self.assertIn("없는 서류: 완납증명서.", sentence)
+        self.assertIn("확인 필요 서류: 사업자등록증.", sentence)
 
     def test_no_uploads_means_every_document_is_missing_without_asking(self):
         ask = answering()
@@ -122,32 +152,56 @@ class SubmissionTests(unittest.TestCase):
 
 
 class FakeRepository:
-    def __init__(self):
-        self.embed_query = None
+    def __init__(self, notice=NOTICE):
+        self.notice = notice
+        self.searches = []
+        async def embed(text):
+            return {"embedding": [0.1, 0.2], "model": "bge-m3", "dimensions": 2}
+        self.embed_query = embed
     async def get_check_inputs(self, owner_id):
-        return {"document_id": "doc-1", "preparation_id": "prep-1", "document_status": "ready", "requirements": REQUIREMENTS}
-    async def get_paragraph_sources(self, owner_id, ids):
-        return SOURCES
+        return {"document_id": "doc-1", "preparation_id": "prep-1", "document_status": "ready", "requirements": []}
+    async def get_notice_paragraphs(self, vector, model, dimensions, limit):
+        return list(self.notice)
+    async def search(self, owner_id, query, limit=5, include_pending=True):
+        self.searches.append(query)
+        return [{"content": "본사 소재지 ○○시", "verification_status": "verified", "source_refs": []}]
 
 
 class ToolTests(unittest.TestCase):
-    def test_eligibility_table_is_judged_once_per_A_and_then_reused(self):
+    def test_eligibility_comes_from_the_notice_once_and_is_judged_once_per_A(self):
         from app.services.llm.yhs.tools import InformationRetrievalTools
-        tools = InformationRetrievalTools(company_repository=FakeRepository(), announcement_gateway=None)
-        judged = []
+        repository = FakeRepository()
+        tools = InformationRetrievalTools(company_repository=repository, announcement_gateway=None)
+        extracted, judged = [], []
+        async def extract(paragraphs, ask=None):
+            extracted.append(len(paragraphs))
+            return CRITERIA
         async def judge(items, ask=None):
             judged.append(len(items))
             return [checklists.settle_eligibility(item, None) for item in items]
         with tempfile.TemporaryDirectory() as root, \
                 patch("app.services.llm.yhs.tools._storage", return_value=Path(root)), \
+                patch.object(checklists, "extract_eligibility_criteria", extract), \
                 patch.object(checklists, "judge_eligibility", judge):
             first = run(tools.get_eligibility_table("owner-1"))
             second = run(tools.get_eligibility_table("owner-1"))
+            notice = list((Path(root) / "company-information" / "_notice" / "eligibility").glob("*.json"))
             cached = list((Path(root) / "company-information" / "owner-1" / "prep-1" / "doc-1").glob("eligibility-*.json"))
+        self.assertEqual(extracted, [2])
         self.assertEqual(judged, [3])
-        self.assertEqual(len(cached), 1)
+        self.assertEqual((len(notice), len(cached)), (1, 1))
+        self.assertEqual(len(repository.searches), 6)   # every criterion searched in A, both calls
         self.assertEqual(first["eligibility_summary"], second["eligibility_summary"])
-        self.assertIn("공고에서 뽑은 지원 자격 3개", first["note"])
+        self.assertIn("조건 3개 중", first["summary_for_user"])
+
+    def test_no_criteria_in_the_notice_gives_a_sentence_not_an_empty_table(self):
+        from app.services.llm.yhs.tools import InformationRetrievalTools
+        tools = InformationRetrievalTools(company_repository=FakeRepository(notice=[]), announcement_gateway=None)
+        with tempfile.TemporaryDirectory() as root, \
+                patch("app.services.llm.yhs.tools._storage", return_value=Path(root)):
+            result = run(tools.get_eligibility_table("owner-1"))
+        self.assertEqual(result["items"], [])
+        self.assertIn("찾지 못해 판정하지 못했습니다", result["summary_for_user"])
 
     def test_registered_for_the_agent(self):
         from app.services.llm.yhs.registry import TOOL_MODELS, TOOL_DESCRIPTIONS
