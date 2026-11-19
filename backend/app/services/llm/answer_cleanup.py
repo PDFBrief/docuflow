@@ -43,6 +43,8 @@ UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-
 PARENTHESIS = re.compile(r"[ \t]*[(（]([^()（）\n]*)[)）]")
 BACKTICKED_NAME = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*)`")
 NAMED_TOOL = re.compile(SNAKE + r"\s*(?:도구|함수|툴)")
+# The user only asks; telling them to "use a tool" points at internals they cannot reach.
+TOOL_ADVICE = re.compile(r"(?:툴|도구|기능)(?:을|를)?\s*(?:활용|사용|이용|실행|호출)(?:하|해)")
 LINE = re.compile(r"^(\s*(?:[-*•]|\d+[.)]|#{1,6})\s+)?(.*)$")
 # A closing offer: a vague condition ("필요하시면", "궁금한 점이 있으면") with a request to
 # talk back, or an offer to help more. A request for a specific fact has no vague condition.
@@ -129,7 +131,8 @@ def clean_answer(answer, tool_names=(), truncated=False):
     for line in text.split("\n"):
         marker, body = LINE.match(line).groups()
         sentences = re.split(r"(?<=[.!?])\s+", body)
-        kept = [s for s in sentences if not (internal.search(s) or NAMED_TOOL.search(s) or UUID.search(s))]
+        kept = [s for s in sentences
+                if not (internal.search(s) or NAMED_TOOL.search(s) or UUID.search(s) or TOOL_ADVICE.search(s))]
         if len(kept) == len(sentences):
             lines.append(line)
         elif kept:

@@ -13,7 +13,7 @@ CATEGORY_LABELS = {
 }
 VALUE_LABELS = {
     "verification_status": {
-        "verified": "확인 완료", "pending": "확인 대기", "rejected": "관련 없음으로 판정",
+        "verified": "공고 요구사항 관련 근거로 확인됨", "pending": "확인 대기", "rejected": "관련 없음으로 판정",
         "mixed": "항목마다 다름", "unknown": "상태 정보 없음",
     },
     "document_status": {
@@ -59,12 +59,21 @@ REQUIREMENT_SUMMARY_LABELS = {
 }
 
 
+# Rows of the checklists name two different places; Korean keys keep them apart.
+ROW_KEY_LABELS = {
+    "notice_document": "공고 안내 문서", "notice_page": "공고 안내 쪽", "quote": "공고 원문",
+    "files": "올린 파일 중 해당 후보", "criterion": "공고 조건 원문", "evidence": "회사 자료 근거",
+}
+
+
 def for_model(value, key=None):
     """Copy a tool result with internal codes replaced by labels. Unknown codes pass through."""
     if isinstance(value, dict):
         if key == "counts":
             return {CATEGORY_LABELS.get(name, name): item for name, item in value.items()}
         result = {name: for_model(item, name) for name, item in value.items() if name != "category_labels"}
+        if "submission_status" in value or "verdict" in value:
+            result = {ROW_KEY_LABELS.get(name, name): item for name, item in result.items()}
         if key in CHECK_SUMMARY_LABELS:
             return {CHECK_SUMMARY_LABELS[key].get(name, name): item for name, item in result.items()}
         if key == "requirement_summary":

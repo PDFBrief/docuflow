@@ -183,6 +183,37 @@ class SubmissionTests(unittest.TestCase):
         self.assertIn("없는 서류: 완납증명서.", sentence)
         self.assertIn("확인 필요 서류: 사업자등록증.", sentence)
 
+    def test_a_similar_file_name_alone_is_not_an_upload(self):
+        documents = [{"name": "지원신청서", "form": "별첨 1", "necessity": "required"}]
+        files = [{"id": "f1", "name": "05_신청서입력_제출관리_대응계획.pdf", "preview": "신청서 입력 항목별 대응 계획"},
+                 {"id": "f2", "name": "scan.pdf", "preview": "[별첨 1] 지원 신청서 기업명 대표자"}]
+        high = lambda file_id: (lambda p: {"matches": [{"doc_id": "D1", "file_ids": [file_id], "confidence": "high"}]})
+        rows = run(checklists.match_uploads(documents, files, ask=answering(high("F1"))))
+        self.assertEqual(rows[0]["submission_status"], "check")
+        rows = run(checklists.match_uploads(documents, files, ask=answering(high("F2"))))
+        self.assertEqual(rows[0]["submission_status"], "uploaded")
+
+    def test_answers_are_written_from_the_rows(self):
+        rows = [{"name": "지원신청서", "form": "별첨 1", "necessity": "required", "submission_status": "check",
+                 "files": ["05_계획.pdf"], "notice_document": "공고.hwpx", "notice_page": 3},
+                {"name": "사업자등록증", "form": "", "necessity": "required", "submission_status": "missing", "files": []}]
+        text = checklists.submission_answer(rows, checklists.submission_summary(rows))
+        self.assertIn("2개 중 업로드됨 0개, 확인 필요 1개, 없음 1개", text)
+        self.assertIn("- 지원신청서 (별첨 1): 올린 파일 05_계획.pdf", text)
+        self.assertIn("[없음]\n- 사업자등록증", text)
+        self.assertNotIn("공고.hwpx", text)
+        verdicts = [{"title": "청년 대표자", "condition_type": "required", "verdict": "met", "reason": "",
+                     "evidence": [{"text": "대표자 1990년생", "document": "소개서.pdf", "page": 1}]},
+                    {"title": "체납 제외", "condition_type": "exclusion", "verdict": "unknown", "reason": "", "evidence": []}]
+        text = checklists.eligibility_answer(verdicts, checklists.eligibility_summary(verdicts))
+        self.assertIn("[충족]\n- 청년 대표자 (갖춰야 하는 조건): 근거 소개서.pdf 1쪽 \"대표자 1990년생\"", text)
+        self.assertIn("[확인 필요]\n- 체납 제외 (해당하면 지원할 수 없는 조건)", text)
+
+    def test_row_fields_shown_to_the_model_name_their_place(self):
+        shown = for_model({"items": [{"submission_status": "check", "notice_document": "공고.hwpx", "files": ["a.pdf"]}]})
+        self.assertEqual(shown["items"][0], {"submission_status": "확인 필요", "공고 안내 문서": "공고.hwpx",
+                                             "올린 파일 중 해당 후보": ["a.pdf"]})
+
     def test_no_uploads_means_every_document_is_missing_without_asking(self):
         ask = answering()
         rows = run(checklists.match_uploads([{"name": "신청서", "form": "", "necessity": "required"}], [], ask=ask))

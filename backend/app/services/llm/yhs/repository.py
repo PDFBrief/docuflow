@@ -711,8 +711,9 @@ class CompanyUnitRepository:
         """The owner's current uploads for this preparation: name and the start of its text."""
         result = await self.session.execute(text("""
             SELECT CAST(d.id AS TEXT) AS id, d.name,
-                   (SELECT left(p.content, 400) FROM document_paragraphs p
-                    WHERE p.version_id = v.id ORDER BY p.paragraph_index LIMIT 1) AS preview
+                   (SELECT left(string_agg(f.content, ' ' ORDER BY f.paragraph_index), 800)
+                    FROM (SELECT p.content, p.paragraph_index FROM document_paragraphs p
+                          WHERE p.version_id = v.id ORDER BY p.paragraph_index LIMIT 3) f) AS preview
             FROM documents d
             JOIN document_versions v ON v.document_id = d.id AND v.is_current
             WHERE d.source_type = 'user_upload' AND d.deleted_at IS NULL
