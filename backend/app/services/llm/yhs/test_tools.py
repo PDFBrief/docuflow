@@ -1032,7 +1032,8 @@ async def test_agent_adapter_uses_server_context_and_common_result():
     result = json.loads(await tools["get_company_information_status"].aexecute(
         tools["get_company_information_status"].input_model()))
     assert result["status"] == "success"
-    assert result["data"]["status"]["저장된 근거 정보 수"] == 0
+    assert "저장된 근거 정보 수" not in result["data"]["status"]
+    assert result["data"]["summary_for_user"].startswith("회사정보는")
     received = []
     async def detail(owner_id, announcement_id):
         received.append((owner_id, announcement_id))
@@ -1476,8 +1477,9 @@ def test_status_summarizes_notice_requirements_apart_from_stored_evidence():
     assert summary["unchecked_titles"] == ["사업성 및 목표"]
     assert summarize_requirements([]) is None and summarize_requirements(None) is None
 
-    shown = for_model({"verified_units": 38, "requirement_summary": summary}, "status")
-    assert shown["검증된 근거 수"] == 38
+    shown = for_model({"verified_units": 38, "pending_units": 4, "requirement_summary": summary}, "status")
+    # Stored-evidence counts never reach the model, so they never reach the user.
+    assert "검증된 근거 수" not in shown and "검증 대기 근거 수" not in shown
     assert shown["공고 요구사항 판정"]["근거 있음"] == 2
     assert shown["공고 요구사항 판정"]["근거 없음"] == 2
     assert "확인 완료 항목 수" not in shown
@@ -1488,3 +1490,12 @@ def test_status_note_forbids_judging_the_business_from_counts():
     from app.services.llm.yhs.tools import InformationRetrievalTools
     source = inspect.getsource(InformationRetrievalTools.get_company_information_status)
     assert "사업성" in source and "회사정보 검색" in source
+
+
+def test_status_sentence_says_what_the_user_can_do_without_evidence_counts():
+    from app.services.llm.yhs.tools import status_sentence
+    text = status_sentence({"document_status": "needs_review", "pending_units": 12,
+                            "requirement_summary": {"total": 10, "unchecked": 3}})
+    assert "10개 중 7개를 확인" in text and "3개는 시스템이 아직 확인하지 못했으며" in text
+    assert "다시 실행하면 이어서 확인" in text and "12" not in text
+    assert status_sentence({"document_status": "ready"}) == "회사정보는 준비가 끝났습니다."

@@ -39,7 +39,7 @@ export function CompanyInformationPanel({ noticeId, documents, uploading, proces
       const value = await fetchCompanyInformationResult(noticeId, documentId, controller.signal)
       if (!controller.signal.aborted) setResult(value)
     } catch (reason) {
-      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : '미완성 결과를 불러오지 못했습니다.')
+      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : '회사정보 문서를 불러오지 못했습니다.')
     } finally {
       if (!controller.signal.aborted) setLoadingResultId(null)
     }
@@ -152,6 +152,13 @@ export function CompanyInformationPanel({ noticeId, documents, uploading, proces
         </div>
         {result?.id === status.resultDocumentId && <pre className="company-information-result" aria-label="미완성 회사정보 문서">{result.content}</pre>}
       </div>}
+      {status?.status === 'ready' && status.resultDocumentId && <div className="company-information-result-actions">
+        <Button className="explorer-button" onClick={() => { void showResult(status.resultDocumentId) }} disabled={loadingResult}>
+          {loadingResult ? '불러오는 중…' : '문서 내용 보기'}
+        </Button>
+        <a href={companyInformationResultUrl(noticeId, status.resultDocumentId) + '.md'}>문서 다운로드</a>
+      </div>}
+      {status?.status === 'ready' && status.resultDocumentId && result?.id === status.resultDocumentId && <pre className="company-information-result" aria-label="회사정보 문서">{result.content}</pre>}
       {processingDocuments > 0 && <p role="status">업로드한 문서 {processingDocuments}개를 분석하고 있습니다. 분석이 끝나면 회사정보를 준비할 수 있어요.</p>}
       {failedDocuments > 0 && <p>처리에 실패한 문서가 {failedDocuments}개 있습니다. 삭제하거나 다시 올린 뒤 준비해 주세요.</p>}
       {error && <p role="alert">{error}</p>}

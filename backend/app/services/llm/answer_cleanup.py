@@ -46,10 +46,10 @@ NAMED_TOOL = re.compile(SNAKE + r"\s*(?:도구|함수|툴)")
 LINE = re.compile(r"^(\s*(?:[-*•]|\d+[.)]|#{1,6})\s+)?(.*)$")
 # A closing offer: a vague condition ("필요하시면", "궁금한 점이 있으면") with a request to
 # talk back, or an offer to help more. A request for a specific fact has no vague condition.
-OFFER_CONDITION = re.compile(r"(?:필요|원하|궁금|추가|더\s|다른\s)[^.!?]*?(?:면|다면)\s")
+OFFER_CONDITION = re.compile(r"(?:필요|원하|궁금|추가|더\s|다른\s|(?:이|위|해당|이러한)\s*(?:정보|자료|내용))[^.!?]*?(?:면|다면)[,\s]")
 OFFER_ASK = re.compile(r"(?:알려|말씀해|말해|문의해|요청해|질문해)\s*주(?:세요|십시오|시기 바랍니다)[.!~]?$")
 OFFER_QUESTION = re.compile(r"(?:더|추가로|다른)\s[^.!?]*(?:도와|안내해|알려|확인해|찾아)\s*드릴(?:까요|게요)[?.!]?$")
-OFFER_CAN = re.compile(r"(?:안내해|알려|도와|확인해|찾아|설명해|정리해|작성해)\s*(?:드릴\s*수\s*있습니다|드리겠습니다|드릴게요)[.!]?$")
+OFFER_CAN = re.compile(r"(?:(?:안내해|알려|도와|확인해|찾아|설명해|정리해|작성해)\s*(?:드릴\s*수\s*있습니다|드리겠습니다|드릴게요)|(?:할|볼|드릴)\s*수\s*있습니다)[.!]?$")
 SENTENCE_END = re.compile(r"[.!?][\"'”’)\]*_]*(?=\s|$)")
 
 

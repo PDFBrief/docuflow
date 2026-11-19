@@ -92,6 +92,45 @@ class EligibilityTests(unittest.TestCase):
         self.assertEqual([r["verdict"] for r in rows], ["unknown"] * 3)
         self.assertTrue(all(r["reason"] for r in rows))
 
+    def test_quote_check_ignores_spacing_and_symbols_but_not_words(self):
+        self.assertTrue(checklists.quoted_in("제품·서비스를 보유한", "2) 제품•서비스를  보유한 창업기업"))
+        self.assertFalse(checklists.quoted_in("매출 10억 이상", "2) 제품•서비스를 보유한 창업기업"))
+
+    def test_conditions_are_chosen_among_the_requirements_of_A(self):
+        requirements = [
+            {"status": "partial", "requirement": {"title": "작성 항목", "requirement_quote": "2) 조건 B를 갖춘 기업"},
+             "parts": [{"quote": "B 보유", "source_id": "p1", "status": "partial"}]},
+            {"status": "missing_evidence", "requirement": {"title": "x", "requirement_quote": "지원금 100만원"}},
+            {"status": "missing_evidence", "requirement": {"title": "y", "requirement_quote": "지원금  100만원"}},
+            {"status": "invalid_requirement", "requirement": {"title": "z", "requirement_quote": "무효"}},
+            {"status": "budget_exhausted", "requirement": {"title": "w", "requirement_quote": "C에 해당하는 기업 제외"}},
+        ]
+        candidates = checklists.requirement_candidates(requirements, {"p1": {"document": "a.pdf", "page": 2}})
+        # The same quote twice is one candidate; an invalid requirement is none.
+        self.assertEqual([c["quote"] for c in candidates], ["2) 조건 B를 갖춘 기업", "지원금 100만원", "C에 해당하는 기업 제외"])
+        self.assertEqual(candidates[0]["evidence"], [{"text": "B 보유", "document": "a.pdf", "page": 2}])
+        def classify(payload):
+            return {"classifications": [
+                {"item_id": "R1", "role": "required", "title": "B 보유 기업"},
+                {"item_id": "R2", "role": "other", "title": "지원금"},
+                {"item_id": "R3", "role": "exclusion", "title": "C 해당 제외"}]}
+        criteria = run(checklists.classify_requirements(candidates, ask=answering(classify)))
+        self.assertEqual(criteria, [
+            {"title": "B 보유 기업", "criterion": "2) 조건 B를 갖춘 기업", "condition_type": "required"},
+            {"title": "C 해당 제외", "criterion": "C에 해당하는 기업 제외", "condition_type": "exclusion"}])
+
+    def test_repeated_classification_leaves_the_requirement_out(self):
+        candidates = [{"id": "R1", "quote": "조건 A", "title": "", "evidence": []}]
+        twice = {"item_id": "R1", "role": "required", "title": "A"}
+        self.assertEqual(run(checklists.classify_requirements(candidates, ask=answering(lambda p: {"classifications": [twice, twice]}))), [])
+
+    def test_neighbouring_paragraphs_are_read_in_order(self):
+        hit = {"id": "n2", "document": "공고.hwp", "page": 2, "distance": 0.1, "text": "* 각주", "paragraph_index": 5}
+        around = [{"anchor": "n2", "id": i, "text": t, "paragraph_index": k, "document": "공고.hwp", "page": 2}
+                  for i, t, k in (("n3", "2) 조건 B", 6), ("n1", "1) 조건 A*", 4), ("n2", "* 각주", 5))]
+        rows = checklists.with_neighbors([hit], around)
+        self.assertEqual([r["text"] for r in rows], ["1) 조건 A*", "* 각주", "2) 조건 B"])
+
     def test_empty_results_come_with_a_finished_sentence(self):
         self.assertIn("찾지 못해", checklists.eligibility_sentence(checklists.eligibility_summary([])))
         self.assertIn("찾지 못해", checklists.submission_sentence(checklists.submission_summary([])))
@@ -193,6 +232,40 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(len(repository.searches), 6)   # every criterion searched in A, both calls
         self.assertEqual(first["eligibility_summary"], second["eligibility_summary"])
         self.assertIn("조건 3개 중", first["summary_for_user"])
+
+    def test_conditions_of_A_are_used_with_the_evidence_A_kept(self):
+        from app.services.llm.yhs.tools import InformationRetrievalTools
+        repository = FakeRepository()
+        requirements = [{"status": "supported", "requirement": {"title": "t", "requirement_quote": "조건 A"},
+                         "parts": [{"quote": "A 충족 근거", "source_id": "p1", "status": "supported"}]},
+                        {"status": "missing_evidence", "requirement": {"title": "t", "requirement_quote": "조건 B"}}]
+        async def inputs(owner_id):
+            return {"document_id": "doc-1", "preparation_id": "prep-1", "document_status": "ready", "requirements": requirements}
+        async def sources(owner_id, ids):
+            return {"p1": {"document": "a.pdf", "page": 1}}
+        repository.get_check_inputs, repository.get_paragraph_sources = inputs, sources
+        tools = InformationRetrievalTools(company_repository=repository, announcement_gateway=None)
+        classified, judged = [], []
+        async def classify(candidates, ask=None):
+            classified.append(len(candidates))
+            return [{"title": "A", "criterion": "조건 A", "condition_type": "required"},
+                    {"title": "B", "criterion": "조건 B", "condition_type": "required"}]
+        async def judge(items, ask=None):
+            judged.append(items)
+            return [checklists.settle_eligibility(item, None) for item in items]
+        async def extract(paragraphs, ask=None):
+            raise AssertionError("the notice is read only when A has no conditions")
+        with tempfile.TemporaryDirectory() as root, \
+                patch("app.services.llm.yhs.tools._storage", return_value=Path(root)), \
+                patch.object(checklists, "classify_requirements", classify), \
+                patch.object(checklists, "extract_eligibility_criteria", extract), \
+                patch.object(checklists, "judge_eligibility", judge):
+            result = run(tools.get_eligibility_table("owner-1"))
+            run(tools.get_eligibility_table("owner-1"))
+        self.assertEqual(classified, [2])
+        self.assertEqual(judged[0][0]["evidence"][0]["text"], "A 충족 근거")   # A's own evidence
+        self.assertEqual(repository.searches, ["B 조건 B"] * 2)                 # search only for B, each call
+        self.assertIn("판정한 조건: A, B.", result["summary_for_user"])
 
     def test_no_criteria_in_the_notice_gives_a_sentence_not_an_empty_table(self):
         from app.services.llm.yhs.tools import InformationRetrievalTools

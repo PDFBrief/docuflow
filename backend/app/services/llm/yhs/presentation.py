@@ -46,6 +46,7 @@ COUNT_LABELS = {
     "rejected_units": "관련 없음으로 제외된 근거 수",
     "requirement_summary": "공고 요구사항 판정",
 }
+INTERNAL_COUNTS = {"total_units", "document_count", "pending_units", "verified_units", "rejected_units"}
 CHECK_SUMMARY_LABELS = {
     "eligibility_summary": {"total": "자격 항목 수", "met": "충족", "not_met": "미충족", "unknown": "확인 필요"},
     "submission_summary": {"total": "제출서류 수", "uploaded": "업로드됨", "check": "확인 필요", "missing": "없음"},
@@ -69,7 +70,8 @@ def for_model(value, key=None):
         if key == "requirement_summary":
             return {REQUIREMENT_SUMMARY_LABELS.get(name, name): item for name, item in result.items()}
         if key == "status":
-            result = {COUNT_LABELS.get(name, name): item for name, item in result.items()}
+            # Stored-evidence counts are bookkeeping: the model repeats every number it sees.
+            result = {COUNT_LABELS.get(name, name): item for name, item in result.items() if name not in INTERNAL_COUNTS}
         return result
     if isinstance(value, list):
         return [for_model(item) for item in value]
