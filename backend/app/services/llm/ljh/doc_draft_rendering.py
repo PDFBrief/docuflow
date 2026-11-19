@@ -48,7 +48,8 @@ def _replace_paragraph_text(paragraph, value: str, marker: str | None = None) ->
     runs = paragraph.runs
     current = "".join(run.text for run in runs)
     if marker:
-        if marker not in current:
+        start = current.find(marker)
+        if start < 0 or current.find(marker, start + 1) >= 0:
             return False
         replacement = current.replace(marker, value, 1)
         if runs:
@@ -298,7 +299,11 @@ def _render_pptx_filled(
                     applied += 1
         elif target.get("kind") == "paragraph_marker" and shape.has_text_frame:
             marker = target.get("marker")
-            if marker and marker in shape.text and _is_blank_slot(marker):
+            start = shape.text.find(marker) if marker else -1
+            if (
+                marker and start >= 0 and _is_blank_slot(marker)
+                and shape.text.find(marker, start + 1) < 0
+            ):
                 shape.text = shape.text.replace(marker, content, 1)
                 applied += 1
     output = BytesIO()

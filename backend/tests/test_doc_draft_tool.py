@@ -13,7 +13,7 @@ import httpx
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.services.llm.contracts import AgentContext, ToolFailure
+from app.services.llm.contracts import AgentContext, ToolFailure, ToolSource
 from app.services.llm.ljh.doc_draft_tool import (
     extract_form_fields_node,
     form_input_guidance,
@@ -39,7 +39,7 @@ class FormFieldExtractionTests(unittest.TestCase):
                 "document_id": self.document_id,
                 "version_id": self.version_id,
                 "source_type": "user_upload",
-                "name": "application.pdf",
+                "name": "application.docx",
                 "category": "신청서",
                 "extraction": "ready",
                 "embedding": "ready",
@@ -130,23 +130,27 @@ class FormFieldExtractionTests(unittest.TestCase):
         self.assertEqual(field["value_status"], "unclear")
         self.assertIsNone(field["existing_value"])
 
-    def test_unknown_source_block_is_rejected(self):
+    def test_unknown_source_block_is_reported_without_creating_fields(self):
         with self.assertLogs(
             "app.services.llm.ljh.doc_draft_workflow", level="WARNING"
         ):
-            with self.assertRaises(ToolFailure):
-                self.run_extraction(
-                    [
-                        {
-                            "label": "회사명",
-                            "writing_rules": [],
-                            "required": None,
-                            "value_status": "blank",
-                            "existing_value": None,
-                            "source_block_indexes": [9],
-                        }
-                    ]
-                )
+            result = self.run_extraction(
+                [
+                    {
+                        "label": "회사명",
+                        "writing_rules": [],
+                        "required": None,
+                        "value_status": "blank",
+                        "existing_value": None,
+                        "source_block_indexes": [9],
+                    }
+                ]
+            )
+        self.assertEqual(result["form_field_extraction_status"], "no_fields")
+        self.assertEqual(result["form_fields"], [])
+        self.assertIn("1페이지", result["form_extraction_warnings"][0])
+        self.assertIn("회사명", result["form_extraction_warnings"][0])
+        self.assertIn("확인 필요", result["form_extraction_warnings"][0])
 
     def test_extracts_a_verified_blank_table_cell_as_fill_target(self):
         self.state["form_blocks"] = [
@@ -176,6 +180,128 @@ class FormFieldExtractionTests(unittest.TestCase):
         self.assertEqual(result["form_fields"][0]["fill_target"]["kind"], "table_cell")
         self.assertEqual(result["form_fields"][0]["fill_target"]["row"], 0)
         self.assertEqual(result["form_fields"][0]["fill_target"]["column"], 1)
+
+    def test_hwpx_table_coordinates_are_not_assumed_to_be_native(self):
+        self.state["selected_form"]["name"] = "application.hwpx"
+        self.state["form_blocks"][0].update(
+            block_type="table",
+            table_data={"rows": [["Company", ""]]},
+            source_locator={"section_index": 0, "table_index_in_section": 0},
+        )
+        result = self.run_extraction([{
+            "label": "Company", "value_status": "blank",
+            "source_block_indexes": [0], "target_block_index": 0,
+            "target_row": 0, "target_column": 1,
+        }])
+        self.assertIsNone(result["form_fields"][0]["fill_target"])
+
+    def test_pdf_table_coordinates_are_not_pdf_form_fields(self):
+        self.state["selected_form"]["name"] = "application.pdf"
+        self.state["form_blocks"][0].update(
+            block_type="table", table_data={"rows": [["Company", ""]]},
+            source_locator={"table_index": 0},
+        )
+        result = self.run_extraction([{
+            "label": "Company", "value_status": "blank",
+            "source_block_indexes": [0], "target_block_index": 0,
+            "target_row": 0, "target_column": 1,
+        }])
+        self.assertIsNone(result["form_fields"][0]["fill_target"])
+
+    def test_marker_from_another_fragment_or_repeated_marker_is_skipped(self):
+        field = {
+            "label": "Name", "value_status": "blank",
+            "source_block_indexes": [0], "target_block_index": 0,
+            "target_marker": "____",
+        }
+        for content in (
+            "\n".join(["first"] * 8 + ["Name: ____"]),
+            "Name: ____\nOther: ____",
+        ):
+            with self.subTest(content=content), self.assertLogs(
+                "app.services.llm.ljh.doc_draft_workflow", level="ERROR"
+            ):
+                self.state["form_blocks"][0]["content"] = content
+                result = self.run_extraction([field])
+                self.assertEqual(result["form_field_extraction_status"], "no_fields")
+                self.assertTrue(result["form_extraction_warnings"])
+
+    def test_row_mismatch_retry_skips_only_unverified_and_conflicting_rows(self):
+        self.state["form_blocks"][0].update(
+            block_type="table",
+            table_data={"rows": [[f"label {index}", ""] for index in range(7)]},
+        )
+        real_client = httpx.Client
+        requests = []
+
+        def field(label, row, column):
+            return {
+                "label": label, "value_status": "blank", "source_block_indexes": [0],
+                "target_block_index": 0, "target_row": row, "target_column": column,
+            }
+
+        def respond(request):
+            payload = json.loads(request.content)
+            prompt = payload["messages"][1]["content"]
+            block = json.loads(prompt.split("신청서 블록:\n", 1)[1])["blocks"][0]
+            offset = block["row_offset"]
+            requests.append(offset)
+            fields = (
+                [field("safe", 1, 1), field("uncertain", 5, None)]
+                if offset == 0 else [field("conflicting", 5, 1), field("other", 6, 1)]
+            )
+            return httpx.Response(200, json={
+                "done": True, "message": {"content": json.dumps({"fields": fields})}
+            })
+
+        def client_factory(**kwargs):
+            return real_client(**kwargs, transport=httpx.MockTransport(respond))
+
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="WARNING"), patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm
+        ), patch("app.services.llm.ljh.doc_draft_workflow.httpx.Client", side_effect=client_factory):
+            result = extract_form_fields_node(self.state)
+        self.assertEqual(requests, [0, 0, 3])
+        self.assertEqual([field["field_label"] for field in result["form_fields"]], ["safe", "other"])
+        self.assertTrue(any("uncertain" in warning for warning in result["form_extraction_warnings"]))
+        self.assertTrue(any("conflicting" in warning for warning in result["form_extraction_warnings"]))
+
+    def test_row_mismatch_retry_accepts_corrected_coordinate(self):
+        self.state["form_blocks"][0].update(
+            block_type="table",
+            table_data={"rows": [[f"label {index}", ""] for index in range(7)]},
+        )
+        real_client = httpx.Client
+        requests = []
+
+        def respond(request):
+            payload = json.loads(request.content)
+            prompt = payload["messages"][1]["content"]
+            block = json.loads(prompt.split("신청서 블록:\n", 1)[1])["blocks"][0]
+            offset = block["row_offset"]
+            requests.append(offset)
+            row = (5 if len(requests) == 1 else 1) if offset == 0 else 6
+            fields = [{
+                "label": "first" if offset == 0 else "last",
+                "value_status": "blank", "source_block_indexes": [0],
+                "target_block_index": 0, "target_row": row, "target_column": 1,
+            }]
+            return httpx.Response(200, json={
+                "done": True, "message": {"content": json.dumps({"fields": fields})}
+            })
+
+        def client_factory(**kwargs):
+            return real_client(**kwargs, transport=httpx.MockTransport(respond))
+
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="ERROR"), patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm
+        ), patch("app.services.llm.ljh.doc_draft_workflow.httpx.Client", side_effect=client_factory):
+            result = extract_form_fields_node(self.state)
+        self.assertEqual(requests, [0, 0, 3])
+        self.assertEqual(
+            [field["fill_target"]["row"] for field in result["form_fields"]], [1, 6]
+        )
+        self.assertEqual(result["form_extraction_warnings"], [])
 
     def test_does_not_accept_a_nonblank_cell_as_a_fill_target(self):
         self.state["form_blocks"] = [
@@ -374,14 +500,12 @@ class FormFieldExtractionTests(unittest.TestCase):
             "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
             side_effect=client_factory,
         ):
-            with self.assertRaises(ToolFailure) as raised:
-                extract_form_fields_node(self.state)
+            result = extract_form_fields_node(self.state)
 
-        self.assertEqual(len(requests), 2)
-        self.assertEqual(raised.exception.result.error.code, "unavailable")
-        self.assertIn(
-            "현재 분석 구간에 없는 블록", raised.exception.result.error.message
-        )
+        self.assertEqual(len(requests), 4)
+        self.assertEqual(result["form_fields"], [])
+        self.assertEqual(result["form_field_extraction_status"], "no_fields")
+        self.assertEqual(len(result["form_extraction_warnings"]), 2)
         output = "\n".join(captured.output)
         self.assertIn("chunk=1/2", output)
         self.assertIn("block_indexes=[0]", output)
@@ -453,11 +577,165 @@ class FormFieldExtractionTests(unittest.TestCase):
             [field["field_label"] for field in result["form_fields"]],
             ["항목 0", "항목 1"],
         )
+        self.assertEqual(result["form_extraction_warnings"], [])
         self.assertEqual(
             [field["sources"][0].block_id for field in result["form_fields"]],
             [block["block_id"] for block in self.state["form_blocks"]],
         )
         self.assertIn("chunk=2/2", "\n".join(captured.output))
+
+    def test_failed_chunk_is_quarantined_and_other_blocks_are_kept(self):
+        self.llm.context = 4096
+        first = self.state["form_blocks"][0]
+        self.state["form_blocks"] = [
+            {
+                **first,
+                "block_index": 0,
+                "content": "\n".join(f"항목 {i} " + "가" * 390 for i in range(17)),
+            },
+            {
+                **first,
+                "block_id": uuid4(),
+                "block_index": 1,
+                "page_number": 2,
+                "content": "정상 항목 " + "나" * 1500,
+            },
+        ]
+        requests = []
+        real_client = httpx.Client
+
+        def respond(request):
+            payload = json.loads(request.content)
+            requests.append(payload)
+            blocks = json.loads(
+                payload["messages"][1]["content"].split("신청서 블록:\n", 1)[1]
+            )["blocks"]
+            indexes = sorted({block["block_index"] for block in blocks})
+            enum = payload["format"]["$defs"]["ParsedFormField"]["properties"]["source_block_indexes"]["items"]["enum"]
+            self.assertEqual(enum, indexes)
+            self.assertEqual(len(indexes), 1)
+            index = indexes[0]
+            invalid = index == 0 and len(requests) >= 2
+            field = {
+                "label": "확인 필요 항목" if invalid else f"정상 항목 {index}",
+                "source_block_indexes": [9 if invalid else index],
+                "value_status": "blank",
+            }
+            return httpx.Response(200, json={
+                "done": True,
+                "message": {"content": json.dumps({"fields": [field]})},
+            })
+
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="WARNING"), patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+        ):
+            result = extract_form_fields_node(self.state)
+
+        self.assertEqual(len(requests), 4)
+        self.assertIn("source_block_indexes에는 [0]에 있는", requests[2]["messages"][0]["content"])
+        self.assertEqual([field["field_label"] for field in result["form_fields"]], ["정상 항목 1"])
+        self.assertEqual(result["form_fields"][0]["sources"][0].block_id, self.state["form_blocks"][1]["block_id"])
+        self.assertIn("확인 필요 항목", result["form_extraction_warnings"][0])
+        self.assertIn("1페이지", result["form_extraction_warnings"][0])
+
+    def test_unverified_target_cannot_be_filled_from_another_block(self):
+        self.llm.context = 4096
+        self.state["selected_form"]["fillable_fields"] = ["shared", "safe"]
+        self.state["form_blocks"] = [
+            {
+                **self.state["form_blocks"][0],
+                "block_id": uuid4(),
+                "block_index": index,
+                "content": f"항목 {index}: " + "설명 " * 500,
+            }
+            for index in range(2)
+        ]
+        real_client = httpx.Client
+
+        def respond(request):
+            payload = json.loads(request.content)
+            blocks = json.loads(
+                payload["messages"][1]["content"].split("신청서 블록:\n", 1)[1]
+            )["blocks"]
+            index = blocks[0]["block_index"]
+            fields = (
+                [{"label": "미검증", "source_block_indexes": [9], "target_acro_field": "shared", "value_status": "blank"}]
+                if index == 0 else [
+                    {"label": "겹친 항목", "source_block_indexes": [1], "target_acro_field": "shared", "value_status": "blank"},
+                    {"label": "안전한 항목", "source_block_indexes": [1], "target_acro_field": "safe", "value_status": "blank"},
+                ]
+            )
+            return httpx.Response(200, json={
+                "done": True, "message": {"content": json.dumps({"fields": fields})},
+            })
+
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="WARNING"), patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+        ):
+            result = extract_form_fields_node(self.state)
+
+        self.assertEqual([field["field_label"] for field in result["form_fields"]], ["안전한 항목"])
+        self.assertEqual(result["form_fields"][0]["fill_target"]["name"], "safe")
+        self.assertTrue(any("겹친 항목" in warning for warning in result["form_extraction_warnings"]))
+
+    def test_retry_cannot_silently_drop_a_previously_unverified_field(self):
+        requests = []
+        real_client = httpx.Client
+
+        def respond(request):
+            requests.append(request)
+            fields = (
+                [{"label": "회사명", "source_block_indexes": [9], "value_status": "blank"}]
+                if len(requests) == 1 else []
+            )
+            return httpx.Response(200, json={
+                "done": True, "message": {"content": json.dumps({"fields": fields})},
+            })
+
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="WARNING") as logs, patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+        ):
+            result = extract_form_fields_node(self.state)
+
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(result["form_fields"], [])
+        self.assertIn("회사명", result["form_extraction_warnings"][0])
+        self.assertIn("draft_form_structure_retry_omitted", "\n".join(logs.output))
+
+    def test_truncated_source_retry_reports_the_unverified_field(self):
+        requests = []
+        real_client = httpx.Client
+
+        def respond(request):
+            requests.append(request)
+            if len(requests) == 1:
+                body = {"done": True, "message": {"content": json.dumps({"fields": [
+                    {"label": "회사명", "source_block_indexes": [9], "value_status": "blank"},
+                ]})}}
+            else:
+                body = {"done": True, "done_reason": "length", "message": {"content": "{"}}
+            return httpx.Response(200, json=body)
+
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="WARNING"), patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+        ):
+            result = extract_form_fields_node(self.state)
+
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(result["form_fields"], [])
+        self.assertIn("회사명", result["form_extraction_warnings"][0])
 
     def test_invalid_model_output_logs_schema_location_without_input(self):
         private_value = "PRIVATE-" + "x" * 301
@@ -898,11 +1176,10 @@ class FormFieldExtractionTests(unittest.TestCase):
                     "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
                     side_effect=client_factory,
                 ):
-                    with self.assertRaises(ToolFailure) as raised:
-                        extract_form_fields_node(self.state)
+                    result = extract_form_fields_node(self.state)
 
-                self.assertEqual(raised.exception.result.error.code, "unavailable")
-                self.assertIn("표 셀", raised.exception.result.error.message)
+                self.assertEqual(result["form_field_extraction_status"], "no_fields")
+                self.assertTrue(result["form_extraction_warnings"])
                 output = "\n".join(captured.output)
                 self.assertIn("draft_form_structure_target_mismatch", output)
                 self.assertIn("target_kind=column", output)
@@ -926,24 +1203,24 @@ class FormFieldExtractionTests(unittest.TestCase):
             "app.services.llm.ljh.doc_draft_workflow.get_agent_llm",
             return_value=self.llm,
         ):
-            with self.assertRaises(ToolFailure) as raised:
-                self.run_extraction(
-                    [
-                        {
-                            "label": "PRIVATE-LABEL",
-                            "writing_rules": [],
-                            "required": None,
-                            "value_status": "blank",
-                            "existing_value": None,
-                            "source_block_indexes": [0],
-                            "target_block_index": 0,
-                            "target_row": 6,
-                            "target_column": 1,
-                        }
-                    ]
-                )
+            result = self.run_extraction(
+                [
+                    {
+                        "label": "PRIVATE-LABEL",
+                        "writing_rules": [],
+                        "required": None,
+                        "value_status": "blank",
+                        "existing_value": None,
+                        "source_block_indexes": [0],
+                        "target_block_index": 0,
+                        "target_row": 6,
+                        "target_column": 1,
+                    }
+                ]
+            )
 
-        self.assertEqual(raised.exception.result.error.code, "unavailable")
+        self.assertEqual(result["form_field_extraction_status"], "no_fields")
+        self.assertTrue(result["form_extraction_warnings"])
         output = "\n".join(captured.output)
         self.assertIn("draft_form_structure_target_mismatch", output)
         self.assertIn("target_kind=row", output)
@@ -1209,6 +1486,116 @@ class FormInputGuidanceTests(unittest.TestCase):
     def test_explains_an_out_of_scope_or_missing_selection(self):
         message = form_input_guidance({"form_candidates": [self.candidate]}, uuid4())
         self.assertIn("다시 선택", message)
+
+
+class DraftExtractionWarningTests(unittest.TestCase):
+    def setUp(self):
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        self.state = helper.state
+        self.llm = helper.llm
+        self.candidate = self.state["selected_form"]
+        self.context = self.state["context"]
+        self.warning = "신청서 1페이지 분석 구간: 항목 출처를 확인하지 못했습니다."
+        self.source = ToolSource(
+            document_id=helper.document_id,
+            version_id=helper.version_id,
+            block_id=helper.block_id,
+            page_number=1,
+        )
+        self.field = {
+            "field_key": "field_001",
+            "field_label": "회사명",
+            "position": 0,
+            "writing_rules": [],
+            "required": True,
+            "value_status": "blank",
+            "existing_value": None,
+            "fill_target": {"kind": "pdf_acro_field", "name": "company"},
+            "sources": [self.source],
+        }
+
+    def test_partial_warning_survives_generation_and_persistence(self):
+        from app.services.llm.ljh.doc_draft_models import CreateDraftInput
+        from app.services.llm.ljh.doc_draft_tool import create_draft_handler
+
+        extracted = {
+            "form_field_extraction_status": "ready",
+            "form_fields": [self.field],
+            "form_extraction_warnings": [self.warning],
+        }
+        saved = {}
+
+        def persist(context, state):
+            saved.update(state)
+            return {
+                "draft_id": str(uuid4()),
+                "revision": 1,
+                "preparation_id": str(uuid4()),
+                "form_document_id": str(self.candidate["document_id"]),
+                "missing_information": state["missing_information"],
+                "sections": [
+                    {**section, "sources": [source.model_dump() for source in section["sources"]]}
+                    for section in state["sections"]
+                ],
+            }
+
+        def respond(request):
+            return httpx.Response(200, json={
+                "done": True,
+                "message": {"content": json.dumps({"sections": [{
+                    "content": "확인된 회사명",
+                    "missing_information": [],
+                    "evidence_indexes": [0],
+                }]})},
+            })
+
+        real_client = httpx.Client
+        with patch("app.services.llm.ljh.doc_draft_tool.authorize_and_inventory_node", return_value={
+            "form_candidates": [self.candidate],
+        }), patch("app.services.llm.ljh.doc_draft_tool.load_selected_form_node", return_value={
+            "form_load_status": "ready", "selected_form": self.candidate,
+        }), patch("app.services.llm.ljh.doc_draft_tool.extract_form_fields_node", return_value=extracted), patch(
+            "app.services.llm.ljh.doc_draft_tool.retrieve_evidence_node",
+            return_value={"field_evidence": [[self.source]]},
+        ), patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+        ), patch("app.services.llm.ljh.doc_draft_tool.persist_draft_node", side_effect=persist), patch(
+            "app.services.llm.ljh.doc_draft_tool.create_draft_file_node",
+            return_value={"output_document_id": str(uuid4()), "download_url": "/api/draft"},
+        ):
+            result = create_draft_handler(
+                self.context, CreateDraftInput(form_document_id=self.candidate["document_id"])
+            )
+
+        self.assertEqual(result.status, "needs_input")
+        self.assertIn(self.warning, result.missing_information)
+        self.assertIn(self.warning, saved["missing_information"])
+        self.assertEqual(saved["sections"][0]["content"], "확인된 회사명")
+        self.assertEqual(result.data["download_url"], "/api/draft")
+
+    def test_all_unverified_fields_report_warning_without_claiming_no_form(self):
+        from app.services.llm.ljh.doc_draft_models import CreateDraftInput
+        from app.services.llm.ljh.doc_draft_tool import create_draft_handler
+
+        with patch("app.services.llm.ljh.doc_draft_tool.authorize_and_inventory_node", return_value={
+            "form_candidates": [self.candidate],
+        }), patch("app.services.llm.ljh.doc_draft_tool.load_selected_form_node", return_value={
+            "form_load_status": "ready", "selected_form": self.candidate,
+        }), patch("app.services.llm.ljh.doc_draft_tool.extract_form_fields_node", return_value={
+            "form_field_extraction_status": "no_fields",
+            "form_fields": [],
+            "form_extraction_warnings": [self.warning],
+        }), patch("app.services.llm.ljh.doc_draft_tool.persist_draft_node") as persist:
+            result = create_draft_handler(
+                self.context, CreateDraftInput(form_document_id=self.candidate["document_id"])
+            )
+        persist.assert_not_called()
+        self.assertEqual(result.status, "needs_input")
+        self.assertIn(self.warning, result.missing_information)
+        self.assertIn("초안을 생성하지 않았습니다", result.missing_information[0])
+        self.assertEqual(result.data["form_candidates"], [])
 
 
 class DraftDocxTests(unittest.TestCase):

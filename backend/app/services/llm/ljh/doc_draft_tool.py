@@ -111,6 +111,12 @@ def create_draft_handler(
         )
     candidates = result.get("form_candidates", [])
     missing = [form_input_guidance(result, input_data.form_document_id)]
+    missing.extend(result.get("form_extraction_warnings", []))
+    if (
+        result.get("form_field_extraction_status") == "no_fields"
+        and result.get("form_extraction_warnings")
+    ):
+        candidates = []
     candidates_json = [
         {k: str(v) if isinstance(v, UUID) else v for k, v in item.items()}
         for item in candidates
