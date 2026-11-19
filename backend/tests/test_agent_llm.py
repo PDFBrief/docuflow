@@ -171,6 +171,16 @@ class InformationRoutingTests(unittest.TestCase):
                 plan = RequestIntent(intent="missing_information", query=None)
                 self.assertIs(route_information_request(plan, content), plan)
 
+    def test_document_gap_question_goes_to_the_submission_checklist(self):
+        for content in ["빠진 서류 있어?", "추가로 필요한 서류 있어?", "제출 자료 다 냈어?"]:
+            with self.subTest(content=content):
+                plan = RequestIntent(intent="missing_information", query=content)
+                routed = route_information_request(plan, content, can_check_submission=True)
+                self.assertEqual(routed.intent, "submission_checklist")
+        # Company information gaps stay where they are.
+        plan = RequestIntent(intent="missing_information", query=None)
+        self.assertIs(route_information_request(plan, "부족한 정보가 뭐야?", can_check_submission=True), plan)
+
     def test_draft_requests_and_other_intents_are_unchanged(self):
         draft = RequestIntent(intent="other", query="사업계획서 초안")
         self.assertIs(route_information_request(draft, "사업계획서 초안 작성해줘"), draft)
