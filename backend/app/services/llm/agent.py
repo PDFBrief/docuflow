@@ -247,6 +247,10 @@ def capability_answer(registry) -> str:
             + "\n\n원하는 작업을 문장으로 요청해 주세요.")
 
 
+# Intents whose tool returns a finished answer; the model does not rewrite it.
+SERVER_ANSWERED = {"eligibility_check", "submission_checklist"}
+
+
 class RequestIntent(BaseModel):
     """A bounded intent classification, never arbitrary tool names or arguments."""
 
@@ -1023,28 +1027,56 @@ class AgentLLM:
                     name = read_routes[plan.intent]
                     if name not in registry:
                         return "해당 정보를 조회할 도구가 제공되지 않아 확인하지 못했습니다."
+                    if plan.intent in SERVER_ANSWERED:
+                        # A table is written from its data; the model would only retell it, and
+                        # mixes up its columns doing so.
+                        tool = registry[name]
+                        raw = await tool.aexecute(tool.input_model())
+                        result = ToolResult.model_validate_json(raw)
+                        answer = result.data.get("answer_for_user") if result.status == "success" else None
+                        if isinstance(answer, str) and answer.strip():
+                            diagnostic(
+                                "agent_finished",
+                                request_id=request_id,
+                                calls_used=1,
+                                model_requests=model_requests,
+                                answer_characters=len(answer),
+                                workflow=plan.intent,
+                            )
+                            return answer
                     # Exclude stale assistant claims from the evidence-bearing turn.
                     initial_state["messages"] = [
                         request["messages"][0],
                         messages[-1].model_dump(),
                     ]
-                    initial_state["response"] = {
-                        "role": "assistant",
-                        "content": "",
-                        "tool_calls": [
-                            {
-                                "function": {
-                                    "name": name,
-                                    "arguments": (
-                                        {"query": plan.query}
-                                        if plan.intent == "company_search"
-                                        else {}
-                                    ),
+                    if plan.intent in SERVER_ANSWERED:
+                        # No finished answer (an error or an old tool): the model explains this
+                        # result instead of running the tool a second time.
+                        initial_state["messages"] += [
+                            {"role": "assistant", "content": "",
+                             "tool_calls": [{"function": {"name": name, "arguments": {}}}]},
+                            {"role": "tool", "tool_name": name, "content": raw},
+                        ]
+                        initial_state["calls_used"] = 1
+                        start_node = "call_model"
+                    else:
+                        initial_state["response"] = {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": name,
+                                        "arguments": (
+                                            {"query": plan.query}
+                                            if plan.intent == "company_search"
+                                            else {}
+                                        ),
+                                    }
                                 }
-                            }
-                        ],
-                    }
-                    start_node = "execute_tools"
+                            ],
+                        }
+                        start_node = "execute_tools"
                 elif plan.intent == "conversation":
                     # Corrections/confusion are conversation, not fresh document searches.
                     registry = {}

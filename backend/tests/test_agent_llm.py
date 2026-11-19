@@ -1095,13 +1095,13 @@ class AgentHTTPErrorLoggingTests(unittest.TestCase):
 
 
 class ReadRequestRoutingTests(unittest.TestCase):
-    def run_routed_chat(self, intent, current="수출 내용을 찾아줘", *, plan_query="수출 실적", read_status="success"):
+    def run_routed_chat(self, intent, current="수출 내용을 찾아줘", *, plan_query="수출 실적", read_status="success", data=None):
         from unittest.mock import Mock
         from app.services.llm.yhs.schemas import SearchCompanyArgs, MissingCompanyInformationArgs, CompanyStatusArgs
         self.requests = []
         self.context = AgentToolLoopTests().context()
         result = (ToolResult(status="needs_input", missing_information=["회사정보 준비 필요"], data={"reason": "company_information_not_ready"})
-                  if read_status == "needs_input" else ToolResult(status="success", data={"results": [{"excerpt": "수출 성장률 37.5%"}]}))
+                  if read_status == "needs_input" else ToolResult(status="success", data=data or {"results": [{"excerpt": "수출 성장률 37.5%"}]}))
         self.handler = Mock(return_value=result)
         self.write_handler = Mock(return_value=ToolResult(status="success"))
         tools = tuple(AgentTool(name, "test", schema, self.handler, self.context) for name, schema in (
@@ -1168,6 +1168,15 @@ class ReadRequestRoutingTests(unittest.TestCase):
                 self.run_routed_chat(intent, current=current, plan_query=None)
                 self.handler.assert_called_once()
                 self.assertEqual(self.requests[-1]["messages"][-1]["tool_name"], tool_name)
+
+    def test_table_results_are_answered_by_the_server_without_the_model(self):
+        for intent in ("eligibility_check", "submission_checklist"):
+            with self.subTest(intent=intent):
+                answer = self.run_routed_chat(intent, current="표 보여줘", plan_query=None,
+                                              data={"answer_for_user": "서버가 만든 표"})
+                self.handler.assert_called_once()
+                self.assertEqual(answer, "서버가 만든 표")
+                self.assertEqual(len(self.requests), 1)   # only the intent plan
 
     def test_topic_labelled_as_status_searches_the_topic(self):
         # A small model labelled an evaluation item as a status question and the
