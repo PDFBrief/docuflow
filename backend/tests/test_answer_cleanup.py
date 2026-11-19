@@ -44,7 +44,7 @@ def test_tool_results_show_labels_to_the_model():
         "items": [{"category": "verification_incomplete", "saved_status": "budget_exhausted", "reason": "pending"}],
         "results": [{"verification_status": "pending", "unit_id": "u"}], "document_status": "new_code",
     })
-    assert data["status"] == {"document_status": "검토 필요", "저장된 근거 정보 수": 5, "검증 대기 근거 수": 3}
+    assert data["status"] == {"document_status": "검토 필요"}
     assert data["counts"] == {"검증 미완료": 2} and "category_labels" not in data
     # Free text and identifiers are untouched; unknown codes pass through.
     assert data["items"] == [{"category": "검증 미완료", "saved_status": "시간 한도로 미확인", "reason": "pending"}]
@@ -57,6 +57,8 @@ def test_closing_offer_is_dropped_but_requests_and_greetings_are_kept():
     assert clean_answer("업로드됨 3개입니다. 추가로 확인을 원하시면 말씀해 주세요.") == "업로드됨 3개입니다."
     assert clean_answer("- 신청서\n- 사업자등록증\n궁금한 점이 있으시면 언제든지 문의해 주세요!") == "- 신청서\n- 사업자등록증"
     assert clean_answer("없음 2개입니다. 더 도와드릴까요?") == "없음 2개입니다."
+    assert clean_answer("판단할 수 없습니다.\n이 정보가 있다면, 자격 여부를 다시 검토할 수 있습니다.") == "판단할 수 없습니다."
+    assert clean_answer("미검증 후보는 없습니다.\n추가로 확인이 필요하다면, 다른 조건으로 검색할 수 있습니다.") == "미검증 후보는 없습니다."
     assert clean_answer("없음 8개입니다.\n\n필요하면 각 서류의 준비 방법이나 양식을 안내해 드릴 수 있습니다.") == "없음 8개입니다."
     # A request for a specific fact, a greeting and an answer that is only an offer stay.
     for answer in ("확인하려면 매출액을 알고 계시면 알려 주세요.", "안녕하세요. 무엇을 도와드릴까요?",

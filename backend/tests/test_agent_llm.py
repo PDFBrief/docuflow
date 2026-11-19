@@ -181,6 +181,17 @@ class InformationRoutingTests(unittest.TestCase):
         plan = RequestIntent(intent="missing_information", query=None)
         self.assertIs(route_information_request(plan, "부족한 정보가 뭐야?", can_check_submission=True), plan)
 
+    def test_questions_about_checking_state_are_status_not_a_search_for_those_words(self):
+        for intent in ("company_search", "company_status", "other"):
+            with self.subTest(intent=intent):
+                plan = RequestIntent(intent=intent, query="미검증 후보들")
+                self.assertEqual(route_information_request(plan, "미검증 후보들").intent, "company_status")
+        plan = RequestIntent(intent="company_search", query="검증 안 된 항목")
+        self.assertEqual(route_information_request(plan, "아직 검증 안 된 거 뭐야?").intent, "company_status")
+        # A topic name is still a content question.
+        plan = RequestIntent(intent="company_status", query="사업성 및 목표 설정 타당성")
+        self.assertEqual(route_information_request(plan, "사업성 및 목표 설정 타당성").intent, "company_search")
+
     def test_draft_requests_and_other_intents_are_unchanged(self):
         draft = RequestIntent(intent="other", query="사업계획서 초안")
         self.assertIs(route_information_request(draft, "사업계획서 초안 작성해줘"), draft)

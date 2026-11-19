@@ -742,6 +742,26 @@ class CompanyUnitRepository:
                "dimensions": int(dimensions), "announcement_id": self.context.announcement_id, "limit": int(limit)})
         return [dict(row) for row in result.mappings()]
 
+    async def get_neighbor_paragraphs(self, paragraph_ids, radius: int) -> list[dict]:
+        """Notice paragraphs within `radius` positions of the given ones, in the same version."""
+        ids = sorted({str(i) for i in paragraph_ids if i})
+        if not ids:
+            return []
+        result = await self.session.execute(text("""
+            SELECT CAST(p.id AS TEXT) AS anchor, CAST(n.id AS TEXT) AS id, d.name AS document,
+                   n.page_number AS page, n.content AS text, n.paragraph_index
+            FROM document_paragraphs p
+            JOIN document_paragraphs n ON n.version_id = p.version_id
+             AND n.paragraph_index BETWEEN p.paragraph_index - :radius AND p.paragraph_index + :radius
+            JOIN document_versions v ON v.id = n.version_id AND v.is_current
+            JOIN documents d ON d.id = v.document_id
+            WHERE CAST(p.id AS TEXT) = ANY(CAST(:ids AS text[]))
+              AND d.source_type = 'announcement' AND d.deleted_at IS NULL
+              AND d.announcement_id = :announcement_id
+            ORDER BY n.paragraph_index
+        """), {"ids": ids, "radius": int(radius), "announcement_id": self.context.announcement_id})
+        return [dict(row) for row in result.mappings()]
+
     async def get_missing_information(self, owner_id: str) -> dict:
         document_id = await self._current_document_id(owner_id)
         result = await self.session.execute(text("""

@@ -545,6 +545,7 @@ class InformationRetrievalTools:
         # 2. 결과 반환.
         return {
             "ok": True,
+            "summary_for_user": status_sentence(status),
             "status": status,
             "document_status": status.get("document_status"),
             "review_required": status.get("document_status") == "needs_review",
@@ -571,26 +572,54 @@ class InformationRetrievalTools:
             model = embedded.get("model") or embedded.get("model_name")
             paragraphs += await self.company_repository.get_notice_paragraphs(
                 vector, model, int(embedded.get("dimensions") or len(vector)), 12)
-        return checklists.notice_selection(paragraphs)
+        selected = checklists.notice_selection(paragraphs, limit=4)
+        neighbors = getattr(self.company_repository, "get_neighbor_paragraphs", None)
+        if neighbors is None or not selected:
+            return selected
+        rows = await neighbors([row["id"] for row in selected], checklists.NEIGHBORS)
+        return checklists.with_neighbors(selected, rows)
+
+    async def _eligibility_criteria(self, owner_id, inputs):
+        """Conditions of the notice: from A's requirements, else from the notice text."""
+        from . import checklists
+        requirements = _records(inputs.get("requirements"))
+        part_ids = [part.get("source_id") for record in requirements for part in (record.get("parts") or [])
+                    if isinstance(part, dict)]
+        sources = await self.company_repository.get_paragraph_sources(owner_id, part_ids) if part_ids else {}
+        candidates = checklists.requirement_candidates(requirements, sources)
+        stored = {checklists.letters(c["quote"]): c["evidence"] for c in candidates}
+        criteria = []
+        if candidates:
+            path = _notice_cache("eligibility-a", checklists.fingerprint([c["quote"] for c in candidates], _model()))
+            criteria = _load(path)
+            if criteria is None:
+                # Shared by every A with the same requirement list: it depends on the notice only.
+                criteria = await checklists.classify_requirements(candidates)
+                _save(path, criteria)
+        if not criteria:
+            selected = await self._notice_paragraphs(checklists.ELIGIBILITY_PROBES)
+            if selected:
+                path = _notice_cache("eligibility", checklists.fingerprint([r["text"] for r in selected], _model()))
+                criteria = _load(path)
+                if criteria is None:
+                    criteria = await checklists.extract_eligibility_criteria(selected)
+                    _save(path, criteria)
+        return criteria or [], stored
 
     async def get_eligibility_table(self, owner_id: str) -> dict:
         """Tool 7. 지원 자격 판정표: 공고의 자격 조건마다 충족 / 미충족 / 확인 필요."""
         from . import checklists
         inputs = await self.company_repository.get_check_inputs(owner_id)
-        selected = await self._notice_paragraphs(checklists.ELIGIBILITY_PROBES)
-        if selected is None:
-            return {"ok": False, "error": "announcement_gateway_not_connected"}
-        notice_path = _notice_cache("eligibility", checklists.fingerprint([r["text"] for r in selected], _model()))
-        criteria = _load(notice_path)
-        if criteria is None:
-            # Shared by every user of this notice: it depends on the notice text only.
-            criteria = await checklists.extract_eligibility_criteria(selected)
-            _save(notice_path, criteria)
+        criteria, stored = await self._eligibility_criteria(owner_id, inputs)
         evidence = []
         for criterion in criteria:
-            rows = await self.company_repository.search(
-                owner_id=owner_id, query=checklists.criterion_query(criterion), limit=3, include_pending=True)
-            evidence.append(checklists.company_evidence(rows))
+            # What A verified for this requirement first; a search only when A kept nothing.
+            found = stored.get(checklists.letters(criterion["criterion"])) or []
+            if not found:
+                rows = await self.company_repository.search(
+                    owner_id=owner_id, query=checklists.criterion_query(criterion), limit=3, include_pending=True)
+                found = checklists.company_evidence(rows)
+            evidence.append(found[:checklists.EVIDENCE_PER_ITEM])
         items = checklists.eligibility_items(criteria, evidence)
         payload = {"ok": True, "document_id": inputs["document_id"], "document_status": inputs["document_status"],
                    "review_required": inputs["document_status"] == "needs_review"}
@@ -604,7 +633,7 @@ class InformationRetrievalTools:
         summary = checklists.eligibility_summary(rows)
         payload.update(items=rows, eligibility_summary=summary,
                        summary_for_user=checklists.eligibility_sentence(summary, rows),
-                       note="공고 원문에서 뽑은 자격 조건을 회사 자료와 비교한 결과입니다. 최종 자격은 운영기관 확인이 필요합니다.")
+                       note="공고에서 뽑은 자격 조건을 회사 자료와 비교한 결과입니다. 최종 자격은 운영기관 확인이 필요합니다.")
         return _fit(payload)
 
     async def get_submission_checklist(self, owner_id: str) -> dict:
@@ -736,6 +765,26 @@ class InformationRetrievalTools:
                 "근거의 검증 상태를 추가로 확인해야 합니다."
             ),
         }
+
+
+DOCUMENT_STATUS_WORDS = {
+    "ready": "준비가 끝났습니다", "needs_review": "이번 준비가 끝났지만 확인하지 못한 항목이 남아 있습니다",
+    "queued": "준비를 기다리는 중입니다", "running": "준비 중입니다", "failed": "준비 중 오류로 멈췄습니다",
+}
+
+
+def status_sentence(status):
+    """What the user can know and do; stored-evidence counts are bookkeeping, not an answer."""
+    text = f"회사정보는 {DOCUMENT_STATUS_WORDS.get(status.get('document_status'), '상태를 확인하지 못했습니다')}."
+    summary = status.get("requirement_summary") or {}
+    total = summary.get("total") or 0
+    if total:
+        unchecked = summary.get("unchecked") or 0
+        text += f" 공고 요구사항 {total}개 중 {total - unchecked}개를 확인했습니다."
+        if unchecked:
+            text += (f" {unchecked}개는 시스템이 아직 확인하지 못했으며, 자료가 없다는 뜻은 아닙니다."
+                     " 회사정보 준비를 다시 실행하면 이어서 확인합니다.")
+    return text
 
 
 def _records(value):
