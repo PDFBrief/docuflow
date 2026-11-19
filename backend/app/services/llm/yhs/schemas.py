@@ -120,6 +120,14 @@ class CompanyStatusArgs(ToolArgs):
     """서버가 확정한 현재 공고의 최신 A 상태를 조회한다."""
 
 
+class EligibilityTableArgs(ToolArgs):
+    """현재 공고의 지원 자격 판정표. 공고와 회사정보 A는 서버가 정한다."""
+
+
+class SubmissionChecklistArgs(ToolArgs):
+    """현재 공고의 제출서류 체크리스트. 공고와 업로드 파일은 서버가 정한다."""
+
+
 class EligibilityArgs(ToolArgs):
     """
     지원사업 지원자격 검토 Tool 입력값.

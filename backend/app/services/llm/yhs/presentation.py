@@ -31,6 +31,12 @@ VALUE_LABELS = {
         "unknown": "상태 정보 없음",
     },
     "decision": {"needs_review": "추가 검토 필요"},
+    "verdict": {"met": "충족", "not_met": "미충족", "unknown": "확인 필요"},
+    "condition_type": {"required": "갖춰야 하는 조건", "exclusion": "해당하면 지원할 수 없는 조건",
+                       "unknown": "판정 없음"},
+    "submission_status": {"uploaded": "업로드됨", "check": "확인 필요", "missing": "없음"},
+    "necessity": {"required": "필수", "optional": "선택", "conditional": "해당 기업만",
+                  "unknown": "공고에 명시 없음"},
     "real_world_verification": {"not_checked_by_tool": "사실 여부는 확인하지 않음"},
 }
 # Stored evidence units are not notice requirements; the labels keep the two apart.
@@ -39,6 +45,10 @@ COUNT_LABELS = {
     "pending_units": "검증 대기 근거 수", "verified_units": "검증된 근거 수",
     "rejected_units": "관련 없음으로 제외된 근거 수",
     "requirement_summary": "공고 요구사항 판정",
+}
+CHECK_SUMMARY_LABELS = {
+    "eligibility_summary": {"total": "자격 항목 수", "met": "충족", "not_met": "미충족", "unknown": "확인 필요"},
+    "submission_summary": {"total": "제출서류 수", "uploaded": "업로드됨", "check": "확인 필요", "missing": "없음"},
 }
 REQUIREMENT_SUMMARY_LABELS = {
     "total": "공고 요구사항 수", "supported": "근거 있음", "partial": "일부 근거",
@@ -54,6 +64,8 @@ def for_model(value, key=None):
         if key == "counts":
             return {CATEGORY_LABELS.get(name, name): item for name, item in value.items()}
         result = {name: for_model(item, name) for name, item in value.items() if name != "category_labels"}
+        if key in CHECK_SUMMARY_LABELS:
+            return {CHECK_SUMMARY_LABELS[key].get(name, name): item for name, item in result.items()}
         if key == "requirement_summary":
             return {REQUIREMENT_SUMMARY_LABELS.get(name, name): item for name, item in result.items()}
         if key == "status":

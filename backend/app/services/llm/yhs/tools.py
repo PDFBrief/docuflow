@@ -558,6 +558,65 @@ class InformationRetrievalTools:
             ),
         }
 
+    async def get_eligibility_table(self, owner_id: str) -> dict:
+        """Tool 7. 지원 자격 판정표: 공고의 자격 항목마다 충족 / 미충족 / 확인 필요."""
+        from . import checklists
+        inputs = await self.company_repository.get_check_inputs(owner_id)
+        requirements = _records(inputs.get("requirements"))
+        part_ids = [part.get("source_id") for record in requirements for part in (record.get("parts") or [])
+                    if isinstance(part, dict)]
+        sources = await self.company_repository.get_paragraph_sources(owner_id, part_ids)
+        items = checklists.eligibility_items(requirements, sources)
+        payload = {"ok": True, "document_id": inputs["document_id"], "document_status": inputs["document_status"],
+                   "review_required": inputs["document_status"] == "needs_review"}
+        if not items:
+            return {**payload, "items": [], "eligibility_summary": checklists.eligibility_summary([]),
+                    "note": "이 공고에서 지원 자격으로 분류된 항목을 찾지 못했습니다. 공고 원문의 지원 자격을 직접 확인해야 합니다."}
+        path = _check_cache(owner_id, inputs, "eligibility", checklists.fingerprint(items, _model()))
+        rows = _load(path)
+        if rows is None:
+            rows = await checklists.judge_eligibility(items)
+            _save(path, rows)
+        payload.update(items=rows, eligibility_summary=checklists.eligibility_summary(rows), note=(
+            f"공고에서 뽑은 지원 자격 {len(rows)}개 기준입니다. 확인 필요는 자격이 없다는 뜻이 아니라 회사 자료로 판정할 근거가 없다는 뜻입니다. "
+            "최종 자격은 공고 원문과 운영기관 확인이 필요합니다."))
+        return _fit(payload)
+
+    async def get_submission_checklist(self, owner_id: str) -> dict:
+        """Tool 8. 제출서류 체크리스트: 공고가 요구한 서류마다 업로드됨 / 확인 필요 / 없음."""
+        from . import checklists
+        embed = self.company_repository.embed_query
+        if embed is None:
+            return {"ok": False, "error": "announcement_gateway_not_connected"}
+        paragraphs = []
+        for probe in checklists.SUBMISSION_PROBES:
+            embedded = await embed(probe)
+            vector = embedded.get("embedding") or embedded.get("vector")
+            model = embedded.get("model") or embedded.get("model_name")
+            paragraphs += await self.company_repository.get_notice_paragraphs(
+                vector, model, int(embedded.get("dimensions") or len(vector)), 12)
+        selected = checklists.notice_selection(paragraphs)
+        notice_path = _notice_cache("submission", checklists.fingerprint([r["text"] for r in selected], _model()))
+        documents = _load(notice_path)
+        if documents is None:
+            # Shared by every user of this notice: it depends on the notice text only.
+            documents = await checklists.extract_submission_documents(selected)
+            _save(notice_path, documents)
+        preparation_id = await self.company_repository.get_preparation_id(owner_id)
+        files = await self.company_repository.get_uploaded_files(owner_id, preparation_id) if preparation_id else []
+        path = (_storage() / "company-information" / str(owner_id) / str(preparation_id) /
+                f"submission-{checklists.fingerprint(documents, files, _model())}.json") if preparation_id else None
+        rows = _load(path) if path else None
+        if rows is None:
+            rows = await checklists.match_uploads(documents, files)
+            if path:
+                _save(path, rows)
+        payload = {"ok": True, "items": rows, "submission_summary": checklists.submission_summary(rows),
+                   "uploaded_files": len(files), "note": (
+                       f"공고 첨부에서 찾은 제출서류 {len(rows)}개 기준입니다. 서식·발급 서류는 공고 원문의 최신 안내를 함께 확인하세요."
+                       if rows else "공고 첨부에서 제출서류 목록을 찾지 못했습니다. 공고 원문의 제출서류 안내를 직접 확인해야 합니다.")}
+        return _fit(payload)
+
     async def check_eligibility(
         self,
         owner_id: str,
@@ -660,3 +719,63 @@ class InformationRetrievalTools:
                 "근거의 검증 상태를 추가로 확인해야 합니다."
             ),
         }
+
+
+def _records(value):
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return []
+    return [record for record in value or [] if isinstance(record, dict)]
+
+
+def _model():
+    import os
+    return os.getenv("COMPANY_INFORMATION_MODEL") or os.getenv("LLM_MODEL_NAME", "qwen3:1.7b")
+
+
+def _storage():
+    from app.services.notice_store import storage_root
+    return storage_root()
+
+
+def _check_cache(owner_id, inputs, kind, key):
+    # Next to the A that was judged: a new A (new uploads) never reuses an old verdict.
+    return (_storage() / "company-information" / str(owner_id) / str(inputs["preparation_id"]) /
+            str(inputs["document_id"]) / f"{kind}-{key}.json")
+
+
+def _notice_cache(kind, key):
+    return _storage() / "company-information" / "_notice" / kind / f"{key}.json"
+
+
+def _load(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) if path and path.exists() else None
+    except (OSError, ValueError):
+        return None
+
+
+def _save(path, value):
+    from app.services.company_information.builder import save
+    save(path, value)
+
+
+def _fit(payload):
+    """Keep the result under the agent limit: shorten quotes first, then drop rows."""
+    rows = payload.get("items") or []
+    while result_size(payload) > 16000 and rows:
+        long = [row for row in rows if len(str(row.get("quote") or row.get("criterion") or "")) > 80
+                or any(len(e.get("text", "")) > 80 for e in row.get("evidence", []))]
+        if long:
+            for row in long:
+                for key in ("quote", "criterion"):
+                    if isinstance(row.get(key), str):
+                        row[key] = row[key][:max(80, len(row[key]) // 2)]
+                for evidence in row.get("evidence", []):
+                    evidence["text"] = evidence["text"][:max(80, len(evidence["text"]) // 2)]
+        else:
+            rows.pop()
+            payload["items_omitted"] = True
+    return payload

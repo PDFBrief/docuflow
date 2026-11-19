@@ -668,6 +668,80 @@ class CompanyUnitRepository:
         return status
 
 
+    async def get_check_inputs(self, owner_id: str) -> dict:
+        """The current A row the checks are judged from (requirements and its preparation)."""
+        document_id = await self._current_document_id(owner_id)
+        result = await self.session.execute(text("""
+            SELECT CAST(a.id AS TEXT) AS document_id, CAST(a.preparation_id AS TEXT) AS preparation_id,
+                   a.status AS document_status, a.requirements
+            FROM company_information_documents a
+            WHERE CAST(a.id AS TEXT) = :document_id AND CAST(a.owner_id AS TEXT) = :owner_id
+        """), {"document_id": document_id, "owner_id": str(owner_id)})
+        row = result.mappings().first()
+        if row is None:
+            raise CompanyInformationUnavailable()
+        return dict(row)
+
+    async def get_paragraph_sources(self, owner_id: str, paragraph_ids) -> dict:
+        """Document name and page of the owner's own paragraphs, for citations."""
+        ids = sorted({str(i) for i in paragraph_ids if i})
+        if not ids:
+            return {}
+        result = await self.session.execute(text("""
+            SELECT CAST(p.id AS TEXT) AS id, d.name AS document, p.page_number AS page
+            FROM document_paragraphs p
+            JOIN document_versions v ON v.id = p.version_id
+            JOIN documents d ON d.id = v.document_id
+            WHERE CAST(p.id AS TEXT) = ANY(CAST(:ids AS text[])) AND CAST(d.owner_id AS TEXT) = :owner_id
+        """), {"ids": ids, "owner_id": str(owner_id)})
+        return {row["id"]: {"document": row["document"], "page": row["page"]} for row in result.mappings()}
+
+    async def get_preparation_id(self, owner_id: str) -> str | None:
+        if str(owner_id) != str(self.context.user_id):
+            raise CompanyInformationUnavailable()
+        result = await self.session.execute(text("""
+            SELECT CAST(id AS TEXT) AS id FROM preparations
+            WHERE CAST(owner_id AS TEXT) = :owner_id AND announcement_id = :announcement_id AND status <> 'archived'
+            LIMIT 1
+        """), {"owner_id": str(owner_id), "announcement_id": self.context.announcement_id})
+        row = result.mappings().first()
+        return row["id"] if row else None
+
+    async def get_uploaded_files(self, owner_id: str, preparation_id: str) -> list[dict]:
+        """The owner's current uploads for this preparation: name and the start of its text."""
+        result = await self.session.execute(text("""
+            SELECT CAST(d.id AS TEXT) AS id, d.name,
+                   (SELECT left(p.content, 400) FROM document_paragraphs p
+                    WHERE p.version_id = v.id ORDER BY p.paragraph_index LIMIT 1) AS preview
+            FROM documents d
+            JOIN document_versions v ON v.document_id = d.id AND v.is_current
+            WHERE d.source_type = 'user_upload' AND d.deleted_at IS NULL
+              AND CAST(d.owner_id AS TEXT) = :owner_id AND CAST(d.preparation_id AS TEXT) = :preparation_id
+              AND lower(d.name) NOT LIKE '%.zip'
+            ORDER BY d.name
+        """), {"owner_id": str(owner_id), "preparation_id": str(preparation_id)})
+        return [dict(row) for row in result.mappings()]
+
+    async def get_notice_paragraphs(self, vector: list[float], model_name: str, dimensions: int,
+                                    limit: int) -> list[dict]:
+        """Attachment paragraphs of the current notice closest to a probe vector."""
+        result = await self.session.execute(text("""
+            SELECT CAST(p.id AS TEXT) AS id, d.name AS document, p.page_number AS page, p.content AS text,
+                   e.embedding <=> CAST(:vector AS vector) AS distance
+            FROM documents d
+            JOIN document_versions v ON v.document_id = d.id AND v.is_current
+            JOIN document_paragraphs p ON p.version_id = v.id
+            JOIN document_paragraph_embeddings e ON e.paragraph_id = p.id AND e.input_hash = p.input_hash
+            JOIN embedding_models m ON m.id = e.model_id
+            WHERE d.source_type = 'announcement' AND d.deleted_at IS NULL
+              AND d.announcement_id = :announcement_id
+              AND m.model_name = :model_name AND e.dimensions = :dimensions
+            ORDER BY distance
+            LIMIT :limit
+        """), {"vector": "[" + ",".join(map(str, vector)) + "]", "model_name": model_name,
+               "dimensions": int(dimensions), "announcement_id": self.context.announcement_id, "limit": int(limit)})
+        return [dict(row) for row in result.mappings()]
+
     async def get_missing_information(self, owner_id: str) -> dict:
         document_id = await self._current_document_id(owner_id)
         result = await self.session.execute(text("""
