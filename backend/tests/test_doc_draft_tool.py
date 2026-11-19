@@ -1651,6 +1651,127 @@ class DraftGenerationBatchTests(unittest.TestCase):
             [f"Field {index:03d}" for index in range(5)],
         )
 
+    def test_invalid_evidence_skips_only_affected_items_across_batches(self):
+        from docx import Document as DocxDocument
+        from tempfile import TemporaryDirectory
+
+        real_client = httpx.Client
+        state = self.fields_state(5)
+        state["field_evidence"][2] = []
+        state["form_fields"][3]["value_status"] = "filled"
+        state["form_fields"][3]["existing_value"] = "Existing value"
+        for index, field in enumerate(state["form_fields"]):
+            field["fill_target"] = {
+                "kind": "table_cell", "row": index, "column": 1,
+                "source_locator": {"table_index": 0},
+            }
+        returned_indexes = [[0], [0, 3], [0], [-1], [0]]
+
+        def respond(request):
+            payload = json.loads(request.content)
+            prompt = json.loads(payload["messages"][1]["content"])
+            sections = []
+            for field in prompt["fields"]:
+                index = int(field["label"].split()[-1])
+                sections.append({
+                    "content": f"generated {index}",
+                    "evidence_indexes": returned_indexes[index],
+                    "missing_information": [],
+                })
+            return httpx.Response(200, json={
+                "done": True, "message": {"content": json.dumps({"sections": sections})},
+            })
+
+        with self.assertLogs(
+            "app.services.llm.ljh.doc_draft_workflow", level="WARNING"
+        ) as captured, patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(
+                **kwargs, transport=httpx.MockTransport(respond)
+            ),
+        ):
+            result = generate_grounded_sections_node(state)
+
+        sections = result["sections"]
+        self.assertEqual([section["position"] for section in sections], list(range(5)))
+        for index in (1, 2, 3):
+            self.assertEqual(sections[index]["content"], "")
+            self.assertIsNone(sections[index]["fill_target"])
+            self.assertEqual(sections[index]["sources"], [])
+            self.assertEqual(sections[index]["status"], "needs_input")
+            self.assertIn("근거 번호", sections[index]["missing_information"][0])
+            self.assertIn(sections[index]["missing_information"][0], result["missing_information"])
+        self.assertEqual(sections[0]["content"], "generated 0")
+        self.assertEqual(sections[4]["content"], "generated 4")
+        self.assertEqual(sections[4]["sources"], [self.source])
+        self.assertEqual(len(result["missing_information"]), 3)
+        self.assertEqual(len(captured.output), 3)
+        self.assertTrue(all("draft_section_generation_evidence_mismatch" in entry for entry in captured.output))
+        self.assertNotIn("generated", "\n".join(captured.output))
+
+        with TemporaryDirectory() as directory:
+            template = Path(directory) / "application.docx"
+            original = DocxDocument()
+            original.add_table(rows=5, cols=2)
+            original.tables[0].cell(3, 1).text = "Existing value"
+            original.save(template)
+            saved_sections = [
+                {**section, "sources": [source.model_dump(mode="json") for source in section["sources"]]}
+                for section in sections
+            ]
+            data, _, _, _, applied = render_draft_file(template, "Draft", saved_sections)
+        rendered = DocxDocument(BytesIO(data))
+        self.assertEqual(applied, 2)
+        self.assertEqual(
+            [rendered.tables[0].cell(index, 1).text for index in range(5)],
+            ["generated 0", "", "", "Existing value", "generated 4"],
+        )
+
+    def test_all_invalid_evidence_produces_no_filled_file(self):
+        from docx import Document as DocxDocument
+        from tempfile import TemporaryDirectory
+
+        real_client = httpx.Client
+        state = self.fields_state(1)
+        state["form_fields"][0]["fill_target"] = {
+            "kind": "table_cell", "row": 0, "column": 1,
+            "source_locator": {"table_index": 0},
+        }
+
+        def respond(_request):
+            return httpx.Response(200, json={
+                "done": True, "message": {"content": json.dumps({
+                    "sections": [{"content": "unverified", "evidence_indexes": [1]}]
+                })},
+            })
+
+        with self.assertLogs(
+            "app.services.llm.ljh.doc_draft_workflow", level="WARNING"
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(
+                **kwargs, transport=httpx.MockTransport(respond)
+            ),
+        ):
+            result = generate_grounded_sections_node(state)
+
+        self.assertEqual(result["sections"][0]["content"], "")
+        self.assertTrue(result["missing_information"])
+        with TemporaryDirectory() as directory:
+            template = Path(directory) / "application.docx"
+            original = DocxDocument()
+            original.add_table(rows=1, cols=2)
+            original.save(template)
+            data, _, _, _, applied = render_draft_file(
+                template, "Draft", result["sections"]
+            )
+        self.assertEqual(applied, 0)
+        self.assertEqual(DocxDocument(BytesIO(data)).tables[0].cell(0, 1).text, "")
+
 
 class FormInputGuidanceTests(unittest.TestCase):
     def setUp(self):
