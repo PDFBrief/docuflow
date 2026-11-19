@@ -292,7 +292,7 @@ class InformationRetrievalTools:
         payload = {
             "ok": True, "query": query, "total": len(results), "results": results,
             "candidate_count": len(results), "results_omitted": False,
-            "warning": "검색 미리보기이며 본문 전체가 아닙니다. 검토가 필요한 문서의 내용은 확정된 사실로 단정하지 마세요. 확인 대기 항목은 아직 검증되지 않았고, 관련 없음으로 판정된 항목은 근거로 쓰지 마세요.",
+            "warning": "검색 미리보기이며 본문 전체가 아닙니다. 검토가 필요한 문서의 내용은 확정된 사실로 단정하지 마세요. 확인 대기 항목은 아직 검증되지 않았고, 관련 없음으로 판정된 항목은 근거로 쓰지 마세요. 검증 상태는 관련성 확인이며 조건을 충족했다는 판정이 아닙니다.",
         }
         # Measure the complete common ToolResult, including JSON escaping.
         # Keep room below AgentTool's final 20,000-character safety limit.

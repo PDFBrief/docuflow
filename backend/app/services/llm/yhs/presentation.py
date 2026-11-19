@@ -13,7 +13,7 @@ CATEGORY_LABELS = {
 }
 VALUE_LABELS = {
     "verification_status": {
-        "verified": "확인 완료", "pending": "확인 대기", "rejected": "관련 없음으로 판정",
+        "verified": "공고 요구사항 관련 근거로 확인됨", "pending": "확인 대기", "rejected": "관련 없음으로 판정",
         "mixed": "항목마다 다름", "unknown": "상태 정보 없음",
     },
     "document_status": {

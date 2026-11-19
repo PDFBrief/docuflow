@@ -1362,3 +1362,20 @@ class DraftCreationRoutingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CapabilityAnswerTests(unittest.TestCase):
+    def test_capabilities_are_listed_from_registered_tools_in_user_words(self):
+        from app.services.llm.agent import capability_answer
+        answer = capability_answer({"search_company_information": 1, "get_evidence_detail": 1,
+                                    "get_draft": 1, "edit_draft": 1, "check_ollama_health": 1})
+        self.assertIn("- 올린 회사 자료에서 필요한 내용 찾기", answer)
+        self.assertEqual(answer.count("작성한 초안 확인·수정"), 1)
+        # Internal helpers and tool names never reach the user.
+        for hidden in ("get_", "search_company", "ollama", "도구", "툴"):
+            self.assertNotIn(hidden, answer)
+
+    def test_capability_question_is_an_intent(self):
+        from app.services.llm.agent import INTENT_PROMPT
+        self.assertIn("capabilities", RequestIntent.model_json_schema()["properties"]["intent"]["enum"])
+        self.assertIn("capabilities:", INTENT_PROMPT)
