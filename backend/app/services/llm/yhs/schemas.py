@@ -124,6 +124,13 @@ class EligibilityTableArgs(ToolArgs):
     """현재 공고의 지원 자격 판정표. 공고와 회사정보 A는 서버가 정한다."""
 
 
+class SearchNoticeArgs(ToolArgs):
+    """현재 공고 첨부 원문 검색. 공고는 서버가 정한다."""
+
+    query: str = Field(min_length=2, max_length=300,
+                       description="공고에서 찾을 내용. 예: 신청서 서식 항목, 지원 내용, 신청 방법")
+
+
 class SubmissionChecklistArgs(ToolArgs):
     """현재 공고의 제출서류 체크리스트. 공고와 업로드 파일은 서버가 정한다."""
 

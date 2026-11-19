@@ -190,6 +190,8 @@ VERIFICATION_REQUEST = re.compile(
 def route_information_request(plan: "RequestIntent", content: str,
                               can_check_submission: bool = False) -> "RequestIntent":
     """Never let a small model answer a non-draft information request from its own knowledge."""
+    if plan.intent == "notice_search" and (not plan.query or len(plan.query) < 2):
+        return plan.model_copy(update={"query": content.strip()[:300]})
     if plan.intent in ("company_search", "other") and VERIFICATION_REQUEST.search(content) \
             and not DRAFT_REQUEST.search(content):
         return plan.model_copy(update={"intent": "company_status", "query": None})
@@ -228,6 +230,7 @@ CAPABILITIES = {
     "get_company_information_status": "회사정보 준비 상태 확인",
     "get_eligibility_table": "공고의 지원 자격 조건별 충족 여부 판정",
     "get_submission_checklist": "공고가 요구한 제출서류와 올린 파일 비교",
+    "search_notice": "공고 원문에서 내용 찾기·요약",
     "search_announcement": "공고 내용 찾기",
     "get_announcement_detail": "공고 내용 찾기",
     "create_document_draft": "공고 양식에 맞춘 신청서 초안 작성",
@@ -247,6 +250,9 @@ def capability_answer(registry) -> str:
             + "\n\n원하는 작업을 문장으로 요청해 주세요.")
 
 
+# Intents whose tool takes the planned search words.
+SEARCH_INTENTS = {"company_search", "notice_search"}
+
 # Intents whose tool returns a finished answer; the model does not rewrite it.
 SERVER_ANSWERED = {"eligibility_check", "submission_checklist"}
 
@@ -263,6 +269,7 @@ class RequestIntent(BaseModel):
         "submission_checklist",
         "conversation",
         "capabilities",
+        "notice_search",
         "uploaded_document_edit",
         "draft_create",
         "other",
@@ -286,6 +293,8 @@ INTENT_PROMPT = (
     "특정 서류나 자격 항목 하나의 내용·값을 묻는다면 company_search입니다. "
     "conversation: 인사·감사·당혹 표현·새 검색 대상 없는 답변 정정. "
     "capabilities: 도우미가 할 수 있는 일이나 사용할 수 있는 기능·도구를 묻는 요청. "
+    "notice_search: 회사 자료가 아니라 공고 자체의 내용을 묻는 요청. 지원 내용, 일정, 신청 방법, 신청서 서식과 작성 항목, "
+    "평가 기준 등이며 query에는 공고에서 찾을 대상을 넣으세요. "
     "현재 메시지에 조회 대상이 없으면 이전 대화의 대상을 가져와 검색어를 만들지 마세요. "
     "uploaded_document_edit: 사용자가 업로드한 파일에서 특정 문자열이나 이름을 바꿔 달라는 실행 요청. "
     "현재 사용자가 실제 변경을 명시적으로 지시한 긍정 요청만 실행 요청입니다. "
@@ -730,6 +739,7 @@ class AgentLLM:
                 "company_status": "get_company_information_status",
                 "eligibility_check": "get_eligibility_table",
                 "submission_checklist": "get_submission_checklist",
+                "notice_search": "search_notice",
             }
             if not greeting and (
                 any(name in registry for name in read_routes.values())
@@ -1069,7 +1079,7 @@ class AgentLLM:
                                         "name": name,
                                         "arguments": (
                                             {"query": plan.query}
-                                            if plan.intent == "company_search"
+                                            if plan.intent in SEARCH_INTENTS
                                             else {}
                                         ),
                                     }
