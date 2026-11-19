@@ -54,7 +54,7 @@ def _convert_docx_to_pdf(input_path: Path, output_dir: Path) -> Path:
 
 
 def _convert_hwp_to_pdf(input_path: Path, output_dir: Path) -> Path:
-    converter = os.getenv("HWP_CONVERTER_BIN", "hwp").strip() or "hwp"
+    converter = os.getenv("HWP_CONVERTER_BIN", "ahwp").strip() or "ahwp"
     font_dir = os.getenv("HWP_FONT_DIR", "").strip()
     if font_dir and not Path(font_dir).is_dir():
         raise RuntimeError(
@@ -146,7 +146,9 @@ async def edit_hwp(file: UploadFile = File(...), edit: str = Form(...)):
         try:
             request = HwpEditInput.model_validate_json(edit, strict=True)
         except ValidationError:
-            raise HTTPException(422, "수정할 항목 또는 변경 전·후 문자열을 확인해 주세요.") from None
+            raise HTTPException(
+                422, "수정할 항목 또는 변경 전·후 문자열을 확인해 주세요."
+            ) from None
         work_dir = Path(tempfile.mkdtemp(prefix="df-hwp-edit-"))
         source = work_dir / "source.hwp"
         max_bytes = int(os.getenv("CONVERSION_MAX_FILE_BYTES", str(50 * 1024 * 1024)))
@@ -155,17 +157,31 @@ async def edit_hwp(file: UploadFile = File(...), edit: str = Form(...)):
             while chunk := await file.read(1024 * 1024):
                 size += len(chunk)
                 if size > max_bytes:
-                    raise HTTPException(413, "수정할 HWP 파일이 업로드 크기 제한을 넘었습니다.")
+                    raise HTTPException(
+                        413, "수정할 HWP 파일이 업로드 크기 제한을 넘었습니다."
+                    )
                 stream.write(chunk)
         if not size:
             raise HTTPException(400, "비어 있는 파일은 수정할 수 없습니다.")
-        content, count, before, source_hash = await run_in_threadpool(edit_native_hwp, source, request, work_dir)
+        content, count, before, source_hash = await run_in_threadpool(
+            edit_native_hwp, source, request, work_dir
+        )
         if content is not None and len(content) > max_bytes:
             raise HTTPException(413, "수정된 HWP 파일이 크기 제한을 넘었습니다.")
-        return dict(format="hwp", source_sha256=source_hash,
-            output_sha256=hashlib.sha256(content).hexdigest() if content is not None else None,
-            content=base64.b64encode(content).decode("ascii") if content is not None else None,
-            replacement_count=count, before_values=before)
+        return dict(
+            format="hwp",
+            source_sha256=source_hash,
+            output_sha256=(
+                hashlib.sha256(content).hexdigest() if content is not None else None
+            ),
+            content=(
+                base64.b64encode(content).decode("ascii")
+                if content is not None
+                else None
+            ),
+            replacement_count=count,
+            before_values=before,
+        )
     except HwpEditFailure as error:
         raise HTTPException(error.status_code, str(error)) from None
     finally:
