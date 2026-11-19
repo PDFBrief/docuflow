@@ -14,8 +14,8 @@ WORKDIR /app
 COPY requirements.txt /app/
 RUN pip3 install -r requirements.txt
 
-# Install hwp-cli for HWP/HWPX->PDF rendering.
-RUN curl -fsSL https://raw.githubusercontent.com/STAIxBWLB/hwp-cli/main/scripts/install.sh | sh -s -- --dir /usr/local/bin
+# Install agent-hwp for HWP/HWPX->PDF rendering.
+RUN curl -fsSL https://raw.githubusercontent.com/STAIxBWLB/agent-hwp/main/scripts/install.sh | sh -s -- --dir /usr/local/bin
 
 COPY app /app/app
 
