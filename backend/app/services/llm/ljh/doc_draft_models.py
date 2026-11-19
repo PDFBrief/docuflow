@@ -121,6 +121,7 @@ class DraftWorkflowState(TypedDict, total=False):
     form_blocks: list[FormBlock]
     form_field_extraction_status: Literal["ready", "no_fields"]
     form_fields: list[FormFieldState]
+    form_extraction_warnings: list[str]
     field_evidence: list[list[ToolSource]]
 
     # 회사 정보 요약 문서 A의 상태입니다. 단락별 내용은 뒤 단계에서 불러옵니다.

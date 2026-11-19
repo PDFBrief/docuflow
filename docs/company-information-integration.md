@@ -138,6 +138,7 @@ sudo docker compose up -d backend web
 - request_elapsed_seconds/request_timeout_remaining_seconds: 현재 요청 대기 시간과 요청의 대기 상한까지 남은 시간. 추출 요청은 허용된 재시도 횟수를 포함한 상한을 표시합니다.
 - 모델·검색 임베딩 응답 대기 중에는 15초마다 waiting을 출력합니다. 회사 원문·질문·벡터·프롬프트는 이 진행 로그에 복사하지 않습니다.
 - 추출은 예산 제외이므로 추출 진행·경과 시간·원문 묶음 수를 표시하며 완료까지의 남은 시간을 추정하지 않습니다. 후보 수, 추가 검색의 새 후보 수, 최종 units 및 review_requirements, 결과 파일 저장과 DB 저장도 별도로 기록합니다.
+- 작업 예외는 미완성 결과 복구 전에 `company_information_job_exception`으로 기록합니다. job_id, 예외 종류와 코드 위치를 기록하며, PermissionError에는 errno, winerror, filename, filename2를 추가합니다. 경로에 사용자 파일명이 포함될 수 있으므로 로그 접근을 제한하고 외부 공유 전 확인하세요. 오류 메시지와 문서 내용은 기록하지 않습니다. `reported_stage`가 null이면 동일 job_id의 `company_information_failed_status`에서 마지막 저장 단계를 확인합니다.
 
 서버 확인: `sudo docker compose logs -f --tail=100 backend`. 여러 작업이 섞이면 `[회사정보 A]` 및 job 값으로 구분합니다.
 
