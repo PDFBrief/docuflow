@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
+import Markdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import type { Doc } from '../../types/workspace'
 import { Button } from '../../components/common/Button'
 import { fetchCompanyInformation, prepareCompanyInformation, stopCompanyInformation, fetchCompanyInformationResult, companyInformationResultUrl } from '../../services/preparations'
@@ -178,6 +180,10 @@ export function CompanyInformationPanel({ noticeId, documents, uploading, proces
             끝까지 생성
           </Button>}
     </div>
-    {viewerLabel && result && <pre className="company-information-result" aria-label={viewerLabel}>{result.content}</pre>}
+    {viewerLabel && result && <div className="company-information-result chat-markdown" role="document" aria-label={viewerLabel}>
+      <Markdown remarkPlugins={[remarkGfm]} skipHtml
+        components={{ a: ({ children, href }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> }}
+      >{result.content}</Markdown>
+    </div>}
   </section>
 }
