@@ -200,6 +200,31 @@ class SubmissionTests(unittest.TestCase):
         rows = run(checklists.match_uploads(documents, files, ask=answering(low)))
         self.assertEqual((rows[0]["submission_status"], rows[0]["files"]), ("missing", []))
 
+    def test_a_document_only_mentioned_in_another_file_is_not_uploaded(self):
+        documents = [{"name": "고용보험 사업장 자격취득자 명부", "form": "", "necessity": "required"}]
+        files = [{"id": "f1", "name": "02_인사현황.docx",
+                  "preview": "인사 현황 및 기숙사 입주자 명단 " + "직원 목록 " * 20 + "※ 전체 명부는 고용보험 사업장 자격취득자 명부로 대체합니다."}]
+        high = lambda p: {"matches": [{"doc_id": "D1", "file_ids": ["F1"], "confidence": "high"}]}
+        rows = run(checklists.match_uploads(documents, files, ask=answering(high)))
+        self.assertEqual(rows[0]["submission_status"], "check")
+
+    def test_a_question_naming_documents_shows_only_those(self):
+        rows = [{"name": n, "form": "", "necessity": "required", "submission_status": "missing", "files": []}
+                for n in ("기숙사 이용 전체 명단", "지원금 지급 대상 근로자 명단", "사업자등록증")]
+        summary = checklists.submission_summary(rows)
+        text = checklists.submission_answer(rows, summary, "기숙사 이용 전체 명단 및 지급 대상 근로자 명단 제출")
+        self.assertIn("질문에 나온 서류 2개만", text)
+        self.assertNotIn("사업자등록증", text)
+        # A question naming no document gets the whole list.
+        self.assertIn("사업자등록증", checklists.submission_answer(rows, summary, "빠진 서류 있어?"))
+
+    def test_long_evidence_is_cut_at_a_boundary_and_marked(self):
+        text = "가나다라 마바사 " * 30
+        cut = checklists.shorten(text)
+        self.assertTrue(cut.endswith(" …") and len(cut) <= checklists.EVIDENCE_CHARS + 2)
+        self.assertTrue(text.startswith(cut[:-2]))
+        self.assertEqual(checklists.shorten("짧은 근거"), "짧은 근거")
+
     def test_answers_are_written_from_the_rows(self):
         rows = [{"name": "지원신청서", "form": "별첨 1", "necessity": "required", "submission_status": "check",
                  "files": ["05_계획.pdf"], "notice_document": "공고.hwpx", "notice_page": 3},

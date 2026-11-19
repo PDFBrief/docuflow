@@ -16,6 +16,7 @@ Nothing here names a notice, an industry or a document type.
   are read once per notice (shared by every user); each listed document must quote
   the notice. Uploaded files are then matched by name and first-page text.
 """
+import difflib
 import hashlib
 import json
 import os
@@ -26,7 +27,7 @@ import httpx
 from app.services.company_information.builder import validate_shape
 from app.services.company_information.validation import object_schema
 
-VERSION = "checklists-v5"
+VERSION = "checklists-v6"
 BATCH = 6
 SUBMISSION_PROBES = (
     "신청 시 제출해야 하는 서류 목록",
@@ -368,7 +369,9 @@ def eligibility_sentence(summary, rows=()):
     if summary["unknown"]:
         text += " 확인 필요는 자격이 없다는 뜻이 아니라 회사 자료에서 판정할 근거를 찾지 못했다는 뜻입니다."
     if summary["not_met"]:
-        text += f" 미충족 조건: {names(rows, 'verdict', 'not_met')}."
+        failed = names(rows, 'verdict', 'not_met')
+        if failed:
+            text += f" 미충족 조건: {failed}."
         text += " 미충족 항목은 근거 자료와 공고 원문을 함께 다시 확인해 주세요."
     return text
 
@@ -439,12 +442,14 @@ async def match_uploads(documents, files, ask=ask_json):
             cited_ids = [i for i in dict.fromkeys(match["file_ids"]) if i in names] if match else []
             cited = [names[i] for i in cited_ids]
             # "Uploaded" needs the document itself in a file's text; a similar file name is only a candidate.
-            shown = any(document_in_text(doc, previews[i]) for i in cited_ids)
-            # A guess (low confidence) without the document in the file text is no candidate at all.
-            if not cited or (match["confidence"] == "low" and not shown):
+            mentioned = any(document_in_text(doc, previews[i]) for i in cited_ids)
+            titled = any(document_is_titled(doc, previews[i]) for i in cited_ids)
+            # A guess (low confidence) without the document in the file text is no candidate at all;
+            # "uploaded" needs the file to begin with the document's name, not merely mention it.
+            if not cited or (match["confidence"] == "low" and not mentioned):
                 status = "missing"
             else:
-                status = "uploaded" if match["confidence"] == "high" and shown else "check"
+                status = "uploaded" if match["confidence"] == "high" and titled else "check"
             if match is None:
                 status = "check"
             rows.append({**{k: v for k, v in doc.items() if k != "id"}, "submission_status": status,
@@ -452,10 +457,18 @@ async def match_uploads(documents, files, ask=ask_json):
     return rows
 
 
+TITLE_CHARS = 150
+
+
 def document_in_text(document, text):
     """The document's own name (or its form number) appears in the file's text."""
     return quoted_in(document.get("name") or "", text) or (
         len(letters(document.get("form"))) >= 3 and quoted_in(document["form"], text))
+
+
+def document_is_titled(document, text):
+    """A form or certificate starts with its own name; another document only mentions it later."""
+    return document_in_text(document, str(text or "")[:TITLE_CHARS])
 
 
 def submission_summary(rows):
@@ -492,44 +505,89 @@ VERDICT_WORDS = {"met": "충족", "not_met": "미충족", "unknown": "확인 필
 CONDITION_WORDS = {"required": "갖춰야 하는 조건", "exclusion": "해당하면 지원할 수 없는 조건"}
 
 
+EVIDENCE_CHARS = 120
+FOCUS_RATIO = 0.6
+
+
 def _where(document, page):
     if not document:
         return ""
     return f"{document} {page}쪽" if page else str(document)
 
 
-def eligibility_answer(rows, summary):
+def shorten(text, limit=EVIDENCE_CHARS):
+    """Cut at a sentence or word end and say that it was cut, never mid-word."""
+    text = compact(text)
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    end = max(cut.rfind(". "), cut.rfind("다."), cut.rfind(" | "))
+    if end < limit // 2:
+        end = cut.rfind(" ")
+    return (cut[:end + (2 if cut[end:end + 2] in (". ", "다.") else 0)] if end > 0 else cut).rstrip(" |") + " …"
+
+
+def asked_about(name, question):
+    """The question names this item: its name, or most of it, appears in the question."""
+    a, b = letters(name), letters(question)
+    if len(a) < 2 or not b:
+        return False
+    if a in b:
+        return True
+    match = difflib.SequenceMatcher(None, a, b, autojunk=False).find_longest_match(0, len(a), 0, len(b))
+    return match.size >= 4 and match.size >= FOCUS_RATIO * len(a)
+
+
+def focused(rows, question, key):
+    """Rows the question names; all rows when it names none."""
+    if not question:
+        return rows, False
+    picked = [r for r in rows if asked_about(r.get(key) or "", question)]
+    return (picked, True) if picked and len(picked) < len(rows) else (rows, False)
+
+
+def _evidence_line(evidence):
+    where = _where(evidence.get("document"), evidence.get("page")) or "회사 자료"
+    return f"근거 {where} \"{shorten(evidence['text'])}\""
+
+
+def eligibility_answer(rows, summary, focus=None):
     if not rows:
         return eligibility_sentence(summary)
-    lines = [eligibility_sentence(summary, []), ""]
+    shown, narrowed = focused(rows, focus, "title")
+    lines = [f"공고에서 찾은 지원 자격 조건 {summary['total']}개 중 충족 {summary['met']}개, "
+             f"미충족 {summary['not_met']}개, 확인 필요 {summary['unknown']}개입니다.", ""]
+    if narrowed:
+        lines[0] += f" 질문에 나온 조건 {len(shown)}개만 보여드립니다."
     for verdict in ("not_met", "unknown", "met"):
-        group = [r for r in rows if r["verdict"] == verdict]
+        group = [r for r in shown if r["verdict"] == verdict]
         if not group:
             continue
         lines.append(f"[{VERDICT_WORDS[verdict]}]")
         for row in group:
             text = f"- {row['title']} ({CONDITION_WORDS.get(row['condition_type'], '조건')})"
             if row.get("evidence"):
-                first = row["evidence"][0]
-                where = _where(first.get("document"), first.get("page"))
-                text += f": 근거 {where} \"{first['text'][:80]}\"" if where else f": 근거 \"{first['text'][:80]}\""
+                text += ": " + _evidence_line(row["evidence"][0])
             lines.append(text)
         lines.append("")
-    if summary["unknown"]:
+    if any(r["verdict"] == "unknown" for r in shown):
         lines.append("확인 필요는 자격이 없다는 뜻이 아니라 회사 자료에서 판정할 근거를 찾지 못했다는 뜻입니다.")
     lines.append("최종 자격은 공고 원문과 운영기관 확인이 필요합니다.")
     return "\n".join(lines).strip()
 
 
-def submission_answer(rows, summary):
+def submission_answer(rows, summary, focus=None):
     if not rows:
         return submission_sentence(summary)
+    shown, narrowed = focused(rows, focus, "name")
     lines = [f"공고가 요구한 제출서류 {summary['total']}개 중 업로드됨 {summary['uploaded']}개, "
              f"확인 필요 {summary['check']}개, 없음 {summary['missing']}개입니다.", ""]
+    if narrowed:
+        lines[0] += f" 질문에 나온 서류 {len(shown)}개만 보여드립니다."
     titles = {"missing": "[없음]", "check": "[확인 필요: 비슷한 파일이 있지만 같은 서류인지 분명하지 않음]",
               "uploaded": "[업로드됨]"}
     for status in ("missing", "check", "uploaded"):
-        group = [r for r in rows if r["submission_status"] == status]
+        group = [r for r in shown if r["submission_status"] == status]
         if not group:
             continue
         lines.append(titles[status])

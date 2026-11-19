@@ -123,6 +123,9 @@ class CompanyStatusArgs(ToolArgs):
 class EligibilityTableArgs(ToolArgs):
     """현재 공고의 지원 자격 판정표. 공고와 회사정보 A는 서버가 정한다."""
 
+    focus: str | None = Field(default=None, max_length=500,
+                              description="사용자 질문. 질문에 나온 조건만 보여줄 때 쓴다.")
+
 
 class SearchNoticeArgs(ToolArgs):
     """현재 공고 첨부 원문 검색. 공고는 서버가 정한다."""
@@ -133,6 +136,9 @@ class SearchNoticeArgs(ToolArgs):
 
 class SubmissionChecklistArgs(ToolArgs):
     """현재 공고의 제출서류 체크리스트. 공고와 업로드 파일은 서버가 정한다."""
+
+    focus: str | None = Field(default=None, max_length=500,
+                              description="사용자 질문. 질문에 나온 서류만 보여줄 때 쓴다.")
 
 
 class EligibilityArgs(ToolArgs):
