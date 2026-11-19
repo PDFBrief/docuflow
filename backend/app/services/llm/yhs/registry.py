@@ -28,6 +28,7 @@ from .schemas import (
     EligibilityArgs,
     EligibilityTableArgs,
     SubmissionChecklistArgs,
+    SearchNoticeArgs,
     CurrentAnnouncementArgs,
     CurrentEligibilityArgs,
 )
@@ -54,6 +55,7 @@ TOOL_MODELS = {
     "check_eligibility": EligibilityArgs,
     "get_eligibility_table": EligibilityTableArgs,
     "get_submission_checklist": SubmissionChecklistArgs,
+    "search_notice": SearchNoticeArgs,
 }
 
 
@@ -102,6 +104,11 @@ TOOL_DESCRIPTIONS = {
     "get_submission_checklist": (
         "현재 공고가 요구하는 제출서류 목록과 업로드한 파일을 맞춰 업로드됨·확인 필요·없음을 조회한다. "
         "'제출서류를 다 냈는지', '빠진 서류가 있는지' 질문에 쓴다."
+    ),
+
+    "search_notice": (
+        "현재 공고의 첨부 원문(공고문, 신청서 서식 등)에서 질문과 가까운 단락을 문서명·쪽과 함께 찾는다. "
+        "지원 내용, 일정, 신청 방법, 서식 항목, 평가 기준처럼 공고 자체의 내용을 묻는 질문에 쓴다."
     ),
 }
 
@@ -157,6 +164,9 @@ class InformationToolRegistry:
 
             "get_submission_checklist":
                 information_tools.get_submission_checklist,
+
+            "search_notice":
+                information_tools.search_notice,
         }
 
     def as_agent_tools(self, context, *, names=None):

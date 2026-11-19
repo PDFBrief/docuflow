@@ -637,6 +637,22 @@ class InformationRetrievalTools:
                        note="공고에서 뽑은 자격 조건을 회사 자료와 비교한 결과입니다. 최종 자격은 운영기관 확인이 필요합니다.")
         return _fit(payload)
 
+    async def search_notice(self, owner_id: str, query: str) -> dict:
+        """Tool 9. 공고 원문 검색: 현재 공고 첨부에서 질문과 가까운 단락과 그 앞뒤 단락."""
+        rows = await self._notice_paragraphs([query])
+        if rows is None:
+            return {"ok": False, "error": "announcement_gateway_not_connected"}
+        results = [{"document": row.get("document"), "page": row.get("page"), "text": row["text"]} for row in rows]
+        payload = {"ok": True, "query": query, "total": len(results), "results": results,
+                   "note": ("현재 공고 첨부의 원문 단락입니다. 이 원문에 있는 내용만 쓰고 문서명과 쪽을 밝히세요. "
+                            "질문과 관련된 내용이 없으면 공고 첨부에서 찾지 못했다고 답하세요.")}
+        if not results:
+            payload["summary_for_user"] = "공고 첨부에서 관련 내용을 찾지 못했습니다."
+        while result_size(payload) > 16000 and results:
+            results.pop()
+            payload["total"] = len(results)
+        return payload
+
     async def get_submission_checklist(self, owner_id: str) -> dict:
         """Tool 8. 제출서류 체크리스트: 공고가 요구한 서류마다 업로드됨 / 확인 필요 / 없음."""
         from . import checklists

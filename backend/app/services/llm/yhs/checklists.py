@@ -26,7 +26,7 @@ import httpx
 from app.services.company_information.builder import validate_shape
 from app.services.company_information.validation import object_schema
 
-VERSION = "checklists-v4"
+VERSION = "checklists-v5"
 BATCH = 6
 SUBMISSION_PROBES = (
     "신청 시 제출해야 하는 서류 목록",
@@ -440,10 +440,15 @@ async def match_uploads(documents, files, ask=ask_json):
             cited = [names[i] for i in cited_ids]
             # "Uploaded" needs the document itself in a file's text; a similar file name is only a candidate.
             shown = any(document_in_text(doc, previews[i]) for i in cited_ids)
-            status = "missing" if not cited else "uploaded" if match["confidence"] == "high" and shown else "check"
+            # A guess (low confidence) without the document in the file text is no candidate at all.
+            if not cited or (match["confidence"] == "low" and not shown):
+                status = "missing"
+            else:
+                status = "uploaded" if match["confidence"] == "high" and shown else "check"
             if match is None:
                 status = "check"
-            rows.append({**{k: v for k, v in doc.items() if k != "id"}, "submission_status": status, "files": cited})
+            rows.append({**{k: v for k, v in doc.items() if k != "id"}, "submission_status": status,
+                         "files": cited if status != "missing" else []})
     return rows
 
 

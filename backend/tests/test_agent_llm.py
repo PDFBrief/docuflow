@@ -1097,7 +1097,7 @@ class AgentHTTPErrorLoggingTests(unittest.TestCase):
 class ReadRequestRoutingTests(unittest.TestCase):
     def run_routed_chat(self, intent, current="수출 내용을 찾아줘", *, plan_query="수출 실적", read_status="success", data=None):
         from unittest.mock import Mock
-        from app.services.llm.yhs.schemas import SearchCompanyArgs, MissingCompanyInformationArgs, CompanyStatusArgs
+        from app.services.llm.yhs.schemas import SearchCompanyArgs, MissingCompanyInformationArgs, CompanyStatusArgs, SearchNoticeArgs
         self.requests = []
         self.context = AgentToolLoopTests().context()
         result = (ToolResult(status="needs_input", missing_information=["회사정보 준비 필요"], data={"reason": "company_information_not_ready"})
@@ -1110,6 +1110,7 @@ class ReadRequestRoutingTests(unittest.TestCase):
             ("get_company_information_status", CompanyStatusArgs),
             ("get_eligibility_table", CompanyStatusArgs),
             ("get_submission_checklist", CompanyStatusArgs),
+            ("search_notice", SearchNoticeArgs),
         )) + (AgentTool("edit_draft", "test", HealthCheckInput, self.write_handler, self.context),)
         def respond(request):
             payload = json.loads(request.content)
@@ -1168,6 +1169,15 @@ class ReadRequestRoutingTests(unittest.TestCase):
                 self.run_routed_chat(intent, current=current, plan_query=None)
                 self.handler.assert_called_once()
                 self.assertEqual(self.requests[-1]["messages"][-1]["tool_name"], tool_name)
+
+    def test_notice_questions_search_the_notice_with_the_planned_words(self):
+        from app.services.llm.agent import route_information_request
+        self.run_routed_chat("notice_search", current="신청양식 요약", plan_query="신청서 서식 항목")
+        self.handler.assert_called_once()
+        self.assertEqual(self.handler.call_args.args[1].query, "신청서 서식 항목")
+        self.assertEqual(self.requests[-1]["messages"][-1]["tool_name"], "search_notice")
+        plan = route_information_request(RequestIntent(intent="notice_search", query=None), "신청양식 요약")
+        self.assertEqual(plan.query, "신청양식 요약")
 
     def test_table_results_are_answered_by_the_server_without_the_model(self):
         for intent in ("eligibility_check", "submission_checklist"):

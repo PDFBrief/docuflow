@@ -713,7 +713,7 @@ def test_tool_registry_specs(tool_registry):
         for item in specifications
     }
 
-    assert len(specifications) == 9
+    assert len(specifications) == 10
 
     assert tool_names == {
         "get_missing_company_information",
@@ -725,6 +725,7 @@ def test_tool_registry_specs(tool_registry):
         "check_eligibility",
         "get_eligibility_table",
         "get_submission_checklist",
+        "search_notice",
     }
 
     # 모든 Tool이 Function Calling 형식인지 확인.
@@ -1025,7 +1026,7 @@ async def test_agent_adapter_uses_server_context_and_common_result():
     repository, session, context = scoped_repository()
     registry = InformationToolRegistry(InformationRetrievalTools(repository, FakeAnnouncementGateway()))
     tools = {tool.name: tool for tool in registry.as_agent_tools(context)}
-    assert len(tools) == 9
+    assert len(tools) == 10
     for tool in tools.values():
         assert "owner_id" not in tool.input_model.model_fields
         assert "announcement_id" not in tool.input_model.model_fields

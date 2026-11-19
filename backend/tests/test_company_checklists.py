@@ -170,7 +170,7 @@ class SubmissionTests(unittest.TestCase):
                      {"name": "사업자등록증", "form": "", "necessity": "required"},
                      {"name": "완납증명서", "form": "", "necessity": "required"}]
         files = [{"id": "f1", "name": "신청서_우리회사.hwp", "preview": "지원신청서"},
-                 {"id": "f2", "name": "scan001.pdf", "preview": "등록번호"}]
+                 {"id": "f2", "name": "scan001.pdf", "preview": "사업자등록증 등록번호"}]
         def match(payload):
             return {"matches": [{"doc_id": "D1", "file_ids": ["F1"], "confidence": "high"},
                                 {"doc_id": "D2", "file_ids": ["F2"], "confidence": "low"},
@@ -192,6 +192,13 @@ class SubmissionTests(unittest.TestCase):
         self.assertEqual(rows[0]["submission_status"], "check")
         rows = run(checklists.match_uploads(documents, files, ask=answering(high("F2"))))
         self.assertEqual(rows[0]["submission_status"], "uploaded")
+
+    def test_a_guess_without_the_document_in_the_file_is_missing(self):
+        documents = [{"name": "공간활용계획서", "form": "별첨 2", "necessity": "required"}]
+        files = [{"id": "f1", "name": "02_제품소개.pdf", "preview": "제품 소개와 국내 생산"}]
+        low = lambda p: {"matches": [{"doc_id": "D1", "file_ids": ["F1"], "confidence": "low"}]}
+        rows = run(checklists.match_uploads(documents, files, ask=answering(low)))
+        self.assertEqual((rows[0]["submission_status"], rows[0]["files"]), ("missing", []))
 
     def test_answers_are_written_from_the_rows(self):
         rows = [{"name": "지원신청서", "form": "별첨 1", "necessity": "required", "submission_status": "check",
@@ -307,10 +314,20 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(result["items"], [])
         self.assertIn("찾지 못해 판정하지 못했습니다", result["summary_for_user"])
 
+    def test_notice_search_returns_notice_paragraphs_with_their_place(self):
+        from app.services.llm.yhs.tools import InformationRetrievalTools
+        tools = InformationRetrievalTools(company_repository=FakeRepository(), announcement_gateway=None)
+        result = run(tools.search_notice("owner-1", "신청 자격"))
+        self.assertEqual(result["total"], 2)
+        self.assertEqual(result["results"][0], {"document": "공고.hwp", "page": 2, "text": NOTICE[0]["text"]})
+        empty = run(InformationRetrievalTools(company_repository=FakeRepository(notice=[]), announcement_gateway=None)
+                    .search_notice("owner-1", "신청 자격"))
+        self.assertEqual(empty["summary_for_user"], "공고 첨부에서 관련 내용을 찾지 못했습니다.")
+
     def test_registered_for_the_agent(self):
         from app.services.llm.yhs.registry import TOOL_MODELS, TOOL_DESCRIPTIONS
         from app.services.llm.yhs.runtime import COMPANY_TOOL_NAMES
-        for name in ("get_eligibility_table", "get_submission_checklist"):
+        for name in ("get_eligibility_table", "get_submission_checklist", "search_notice"):
             self.assertIn(name, TOOL_MODELS)
             self.assertIn(name, TOOL_DESCRIPTIONS)
             self.assertIn(name, COMPANY_TOOL_NAMES)
