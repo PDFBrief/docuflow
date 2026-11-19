@@ -185,7 +185,8 @@ class AgentMessage(BaseModel):
 class RequestIntent(BaseModel):
     """A bounded read-only routing plan, never arbitrary tool names or writes."""
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    intent: Literal["company_search", "missing_information", "company_status", "conversation", "uploaded_document_edit", "other"]
+    intent: Literal["company_search", "missing_information", "company_status", "eligibility_check",
+                    "submission_checklist", "conversation", "uploaded_document_edit", "other"]
     query: str | None = Field(default=None, max_length=300)
 
 
@@ -199,6 +200,9 @@ INTENT_PROMPT = (
     "연락처·이메일·금액·품목처럼 특정 정보의 값을 묻는 요청은 정보가 없을 것 같아도 company_search입니다. "
     "company_status: 회사정보 A가 얼마나 준비·검증됐는지(진행 상태, 확인된 개수)를 묻는 요청만 해당합니다. "
     "평가 항목이나 주제 이름(사업성, 타당성, 목표, 계획, 실적 등)을 말하면 그 내용을 묻는 company_search입니다. "
+    "eligibility_check: 이 공고에 지원할 자격이 되는지, 지원 자격·참여 요건을 충족하는지 전체적으로 묻는 요청. "
+    "submission_checklist: 이 공고에 내야 하는 제출서류가 무엇인지, 다 준비·업로드했는지, 빠진 서류가 있는지 묻는 요청. "
+    "특정 서류나 자격 항목 하나의 내용·값을 묻는다면 company_search입니다. "
     "conversation: 인사·감사·당혹 표현·새 검색 대상 없는 답변 정정. "
     "uploaded_document_edit: 사용자가 업로드한 파일에서 특정 문자열이나 이름을 바꿔 달라는 실행 요청. "
     "현재 사용자가 실제 변경을 명시적으로 지시한 긍정 요청만 실행 요청입니다. "
@@ -585,6 +589,8 @@ class AgentLLM:
                 "company_search": "search_company_information",
                 "missing_information": "get_missing_company_information",
                 "company_status": "get_company_information_status",
+                "eligibility_check": "get_eligibility_table",
+                "submission_checklist": "get_submission_checklist",
             }
             if not greeting and (
                 any(name in registry for name in read_routes.values())

@@ -11,6 +11,8 @@ COMPANY_TOOL_NAMES = (
     "get_evidence_detail",
     "get_company_information_status",
     "get_missing_company_information",
+    "get_eligibility_table",
+    "get_submission_checklist",
 )
 
 
