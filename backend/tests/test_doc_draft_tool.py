@@ -14,13 +14,16 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.services.llm.contracts import AgentContext, ToolFailure, ToolSource
+from app.services.llm.ljh.doc_draft_models import ParsedFormField
 from app.services.llm.ljh.doc_draft_tool import (
     extract_form_fields_node,
     form_input_guidance,
+    generate_grounded_sections_node,
     render_draft_file,
     route_after_form_fields,
     route_after_form_load,
 )
+from app.services.llm.ljh.doc_draft_workflow import _deduplicate_form_fields
 
 
 class FormFieldExtractionTests(unittest.TestCase):
@@ -194,6 +197,30 @@ class FormFieldExtractionTests(unittest.TestCase):
             "target_row": 0, "target_column": 1,
         }])
         self.assertIsNone(result["form_fields"][0]["fill_target"])
+
+    def test_exact_duplicate_form_items_are_merged_after_coordinate_validation(self):
+        self.state["selected_form"]["name"] = "application.docx"
+        self.state["form_blocks"][0].update(
+            block_type="table",
+            table_data={"rows": [["Company", ""]]},
+            source_locator={"table_index": 0},
+        )
+        duplicate = {
+            "label": "Company",
+            "writing_rules": [],
+            "required": True,
+            "value_status": "blank",
+            "source_block_indexes": [0],
+            "target_block_index": 0,
+            "target_row": 0,
+            "target_column": 1,
+        }
+        with self.assertLogs(
+            "app.services.llm.ljh.doc_draft_workflow", level="INFO"
+        ) as captured:
+            result = self.run_extraction([duplicate, duplicate.copy()])
+        self.assertEqual(len(result["form_fields"]), 1)
+        self.assertIn("draft_form_structure_duplicates_merged", "\n".join(captured.output))
 
     def test_pdf_table_coordinates_are_not_pdf_form_fields(self):
         self.state["selected_form"]["name"] = "application.pdf"
@@ -1444,6 +1471,184 @@ class FormFieldExtractionTests(unittest.TestCase):
                 }
             ),
             "load_company_summary",
+        )
+
+
+class FormFieldDeduplicationTests(unittest.TestCase):
+    def field(self, *, label="Company", row=0, source=1, rules=None):
+        return ParsedFormField(
+            label=label,
+            writing_rules=rules or [],
+            value_status="blank",
+            source_block_indexes=[source],
+            target_block_index=source,
+            target_row=row,
+            target_column=1,
+        )
+
+    def test_merges_exact_duplicates_but_preserves_same_label_at_distinct_cells(self):
+        fields = [
+            self.field(source=1),
+            self.field(source=1),
+            self.field(source=1, row=1),
+        ]
+        result, warnings, duplicates = _deduplicate_form_fields(fields)
+        self.assertEqual(len(result), 2)
+        self.assertEqual(duplicates, 1)
+        self.assertEqual(warnings, [])
+        self.assertEqual(
+            [(field.target_row, field.label) for field in result],
+            [(0, "Company"), (1, "Company")],
+        )
+
+    def test_drops_all_conflicting_fields_at_the_same_target(self):
+        result, warnings, duplicates = _deduplicate_form_fields([
+            self.field(label="Company"),
+            self.field(label="Representative"),
+        ])
+        self.assertEqual(result, [])
+        self.assertEqual(duplicates, 0)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("모두 제외", warnings[0])
+
+    def test_does_not_merge_unlocated_fields(self):
+        first = ParsedFormField(
+            label="Other", value_status="blank", source_block_indexes=[1]
+        )
+        result, warnings, duplicates = _deduplicate_form_fields([first, first])
+        self.assertEqual(len(result), 2)
+        self.assertEqual(warnings, [])
+        self.assertEqual(duplicates, 0)
+
+
+class DraftGenerationBatchTests(unittest.TestCase):
+    def setUp(self):
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        self.context = helper.state["context"]
+        self.llm = helper.llm
+        self.source = ToolSource(
+            document_id=helper.document_id,
+            version_id=helper.version_id,
+            block_id=helper.block_id,
+            page_number=1,
+            excerpt="Verified evidence",
+            source_type="template",
+        )
+
+    def fields_state(self, count):
+        fields = [
+            {
+                "field_key": f"field_{index + 1:03d}",
+                "field_label": f"Field {index:03d}",
+                "position": index,
+                "writing_rules": [],
+                "required": None,
+                "value_status": "blank",
+                "existing_value": None,
+                "fill_target": {"kind": "pdf_acro_field", "name": f"f{index}"},
+                "sources": [self.source],
+            }
+            for index in range(count)
+        ]
+        return {
+            "context": self.context,
+            "form_fields": fields,
+            "field_evidence": [[self.source] for _ in fields],
+        }
+
+    def test_more_than_100_fields_are_generated_in_ordered_batches(self):
+        real_client = httpx.Client
+        batch_sizes = []
+
+        def respond(request):
+            payload = json.loads(request.content)
+            input_fields = json.loads(payload["messages"][1]["content"])["fields"]
+            batch_sizes.append(len(input_fields))
+            self.assertLessEqual(
+                payload["format"]["properties"]["sections"]["maxItems"], 4
+            )
+            generated = {
+                "sections": [
+                    {
+                        "content": f"Draft for {field['label']}",
+                        "missing_information": [],
+                        "evidence_indexes": [0],
+                    }
+                    for field in input_fields
+                ]
+            }
+            return httpx.Response(200, json={
+                "done": True,
+                "message": {"content": json.dumps(generated)},
+            })
+
+        with patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm",
+            return_value=self.llm,
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(
+                **kwargs, transport=httpx.MockTransport(respond)
+            ),
+        ):
+            result = generate_grounded_sections_node(self.fields_state(101))
+
+        self.assertEqual(len(result["sections"]), 101)
+        self.assertEqual(sum(batch_sizes), 101)
+        self.assertTrue(all(size <= 4 for size in batch_sizes))
+        self.assertEqual(
+            [section["content"] for section in result["sections"]],
+            [f"Draft for Field {index:03d}" for index in range(101)],
+        )
+        self.assertEqual(result["missing_information"], [])
+
+    def test_output_limited_batch_is_split_and_merged_in_order(self):
+        real_client = httpx.Client
+        batch_sizes = []
+
+        def respond(request):
+            payload = json.loads(request.content)
+            input_fields = json.loads(payload["messages"][1]["content"])["fields"]
+            batch_sizes.append(len(input_fields))
+            if len(batch_sizes) == 1:
+                return httpx.Response(200, json={
+                    "done": True,
+                    "done_reason": "length",
+                    "message": {"content": '{"sections":['},
+                })
+            generated = {
+                "sections": [
+                    {
+                        "content": f"Draft for {field['label']}",
+                        "missing_information": [],
+                        "evidence_indexes": [0],
+                    }
+                    for field in input_fields
+                ]
+            }
+            return httpx.Response(200, json={
+                "done": True,
+                "message": {"content": json.dumps(generated)},
+            })
+
+        with self.assertLogs(
+            "app.services.llm.ljh.doc_draft_workflow", level="WARNING"
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm",
+            return_value=self.llm,
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(
+                **kwargs, transport=httpx.MockTransport(respond)
+            ),
+        ):
+            result = generate_grounded_sections_node(self.fields_state(5))
+
+        self.assertEqual(batch_sizes, [4, 2, 2, 1])
+        self.assertEqual(
+            [section["field_label"] for section in result["sections"]],
+            [f"Field {index:03d}" for index in range(5)],
         )
 
 
