@@ -192,6 +192,30 @@ class DocumentBlock(Base):
     )
 
 
+class NativeFormBlock(Base):
+    __tablename__ = "native_form_blocks"
+    id = uuid_pk()
+    version_id = sa.Column(
+        UUID(as_uuid=True),
+        sa.ForeignKey("document_versions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    section_index = sa.Column(sa.Integer, nullable=False)
+    table_index = sa.Column(sa.Integer, nullable=False)
+    content = sa.Column(sa.Text, nullable=False)
+    table_data = sa.Column(JSONB, nullable=False)
+    __table_args__ = (
+        sa.UniqueConstraint("id", "version_id", name="uq_native_form_blocks_id_version"),
+        sa.UniqueConstraint(
+            "version_id", "section_index", "table_index",
+            name="uq_native_form_blocks_position",
+        ),
+        sa.CheckConstraint(
+            "section_index >= 0 AND table_index >= 0", name="position_nonnegative"
+        ),
+    )
+
+
 class Chunk(Base):
     __tablename__ = "chunks"
     id = uuid_pk()

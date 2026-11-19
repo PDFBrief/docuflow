@@ -54,6 +54,7 @@ class ToolSource(BaseModel):
     document_id: UUID
     version_id: UUID
     block_id: UUID | None = None
+    native_block_id: UUID | None = None
     page_number: int | None = Field(default=None, ge=1)
     excerpt: str = ""
     source_type: Literal["applicant", "company", "announcement", "template"] | None = None

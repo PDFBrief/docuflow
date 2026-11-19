@@ -1,12 +1,13 @@
 import json
 import importlib.util
+import os
 import sys
 import unittest
 from pathlib import Path
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 
@@ -1922,6 +1923,267 @@ class DraftExtractionWarningTests(unittest.TestCase):
         self.assertIn(self.warning, result.missing_information)
         self.assertIn("초안을 생성하지 않았습니다", result.missing_information[0])
         self.assertEqual(result.data["form_candidates"], [])
+
+
+class NativeHancomCoordinatesTests(unittest.TestCase):
+    def test_native_table_field_keeps_native_source_and_writable_cell(self):
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        native_id = uuid4()
+        helper.state["selected_form"]["name"] = "application.hwpx"
+        helper.state["form_blocks"][0].update(
+            block_type="table",
+            native_block_id=native_id,
+            block_id=native_id,
+            table_data={"rows": [["회사명", ""]], "writable_cells": [[0, 1]]},
+            source_locator={"section_index": 0, "table_index_in_section": 2},
+        )
+        field = {
+            "label": "회사명", "value_status": "blank",
+            "source_block_indexes": [0], "target_block_index": 0,
+            "target_row": 0, "target_column": 1,
+        }
+        result = helper.run_extraction([field])["form_fields"][0]
+        self.assertEqual(result["fill_target"]["source_locator"]["table_index_in_section"], 2)
+        self.assertIsNone(result["sources"][0].block_id)
+        self.assertEqual(result["sources"][0].native_block_id, native_id)
+        helper.state["form_blocks"][0]["table_data"]["writable_cells"] = []
+        result = helper.run_extraction([field])["form_fields"][0]
+        self.assertIsNone(result["fill_target"])
+
+    def test_native_prompt_limits_writable_cells_to_the_current_fragment(self):
+        from app.services.llm.ljh.doc_draft_workflow import _form_extraction_prompt
+
+        block = {
+            "block_index": 1, "block_type": "table", "row_offset": 1,
+            "rows": [["a", "", ""]], "column_start": 1, "column_end": 2,
+            "writable_cells": [[0, 1], [1, 0], [1, 1], [1, 2], [2, 1]],
+        }
+        prompt = _form_extraction_prompt([block], [])
+        data = json.loads(prompt.split("신청서 블록:\n", 1)[1])
+        self.assertEqual(data["blocks"][0]["writable_cells"], [[1, 1]])
+
+    def test_inconsistent_filled_status_does_not_hide_a_verified_blank_target(self):
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        helper.state["selected_form"]["name"] = "application.hwpx"
+        helper.state["form_blocks"][0].update(
+            block_type="table", native_block_id=uuid4(),
+            table_data={"rows": [["회사명", ""]], "writable_cells": [[0, 1]]},
+            source_locator={"section_index": 0, "table_index_in_section": 0},
+        )
+        field = {
+            "label": "회사명", "value_status": "filled", "existing_value": None,
+            "source_block_indexes": [0], "target_block_index": 0,
+            "target_row": 0, "target_column": 1,
+        }
+        result = helper.run_extraction([field])["form_fields"][0]
+        self.assertEqual(result["value_status"], "unclear")
+        self.assertIsNotNone(result["fill_target"])
+
+    def test_merged_and_nested_cells_are_addressed_in_native_order(self):
+        from hwpx import HwpxDocument
+        from tempfile import TemporaryDirectory
+        from app.services.llm.ljh.doc_draft_hancom import native_form_tables
+
+        doc = HwpxDocument.new()
+        outer = doc.add_table(2, 3)
+        outer.cell(0, 0).set_text("회사명")
+        outer.merge_cells(0, 0, 0, 1)
+        outer.cell(1, 0).set_text("담당자")
+        inner = outer.cell(1, 2).add_table(1, 2)
+        inner.cell(0, 0).set_text("내부 항목")
+        doc.add_table(1, 2).cell(0, 0).set_text("다음 표")
+        output = BytesIO()
+        doc.save_to_stream(output)
+        tables, skipped = native_form_tables(output.getvalue(), ".hwpx")
+        self.assertEqual(skipped, 0)
+        self.assertEqual([table["table_index"] for table in tables], [0, 1, 2])
+        outer_data, inner_data = (table["table_data"] for table in tables[:2])
+        self.assertNotIn([0, 1], outer_data["writable_cells"])
+        self.assertNotIn([1, 2], outer_data["writable_cells"])
+        self.assertIn([1, 1], outer_data["writable_cells"])
+        self.assertIn([0, 1], inner_data["writable_cells"])
+        self.assertEqual(inner_data["rows"][0][0], "내부 항목")
+        with TemporaryDirectory() as directory:
+            template = Path(directory) / "application.hwpx"
+            template.write_bytes(output.getvalue())
+            target = {
+                "kind": "table_cell", "row": 0, "column": 1,
+                "source_locator": {"section_index": 0, "table_index_in_section": 1},
+            }
+            section = {"field_label": "내부 항목", "content": "값", "fill_target": target}
+            payload, _, _, _, applied = render_draft_file(template, "Draft", [section])
+            result = HwpxDocument.open(payload)
+            self.assertEqual(applied, 1)
+            self.assertEqual(result.tables[0].cell(1, 2).tables[0].cell(0, 1).text, "값")
+            self.assertEqual(result.tables[0].cell(0, 0).text, "회사명")
+            for row, column in ((0, 1), (1, 2)):
+                section["fill_target"] = {
+                    **target, "row": row, "column": column,
+                    "source_locator": {"section_index": 0, "table_index_in_section": 0},
+                }
+                with self.assertRaises(ToolFailure):
+                    render_draft_file(template, "Draft", [section])
+
+    def test_original_hwp_and_hwpx_cells_are_filled_without_overwriting_other_cells(self):
+        from hwpx import HwpxDocument
+        from tempfile import TemporaryDirectory
+        from app.services.llm.ljh.doc_draft_hancom import as_hwpx, native_form_tables
+
+        for suffix in (".hwp", ".hwpx"):
+            with self.subTest(suffix=suffix), TemporaryDirectory() as directory:
+                template = Path(directory) / ("application" + suffix)
+                doc = HwpxDocument.new()
+                table = doc.add_table(1, 2)
+                table.cell(0, 0).set_text("회사명")
+                doc.save_to_path(template, fallback="error")
+                original = template.read_bytes()
+                tables, skipped = native_form_tables(original, suffix)
+                self.assertEqual(skipped, 0)
+                self.assertIn([0, 1], tables[0]["table_data"]["writable_cells"])
+                target = {
+                    "kind": "table_cell", "row": 0, "column": 1,
+                    "source_locator": {"section_index": 0, "table_index_in_section": 0},
+                }
+                section = {"field_label": "회사명", "content": "가나다\n둘째 줄\n마지막 줄", "fill_target": target}
+                payload, _, actual_suffix, _, applied = render_draft_file(template, "Draft", [section])
+                self.assertEqual((actual_suffix, applied), (suffix, 1))
+                self.assertEqual(template.read_bytes(), original)
+                if suffix == ".hwp":
+                    self.assertTrue(payload.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"))
+                reopened = HwpxDocument.open(as_hwpx(payload, suffix))
+                self.assertEqual(reopened.tables[0].cell(0, 0).text.strip(), "회사명")
+                self.assertEqual(reopened.tables[0].cell(0, 1).text.strip(), "가나다\n둘째 줄\n마지막 줄")
+                section["fill_target"] = {**target, "column": 0}
+                with self.assertRaises(ToolFailure):
+                    render_draft_file(template, "Draft", [section])
+
+    @unittest.skipUnless(os.getenv("RUN_DB_TESTS") == "1", "Requires local PostgreSQL")
+    def test_native_block_persistence_and_file_creation(self):
+        import hashlib
+        from tempfile import TemporaryDirectory
+        from hwpx import HwpxDocument
+        from sqlalchemy import insert, select
+        from sqlalchemy.orm import sessionmaker
+        from app.database import get_engine
+        from app.models import (
+            Announcement, Document, DocumentBlock, DocumentVersion, DraftSectionSource,
+            Folder, NativeFormBlock, Preparation, User,
+        )
+        from app.services.llm.ljh.doc_draft_persistence import (
+            create_draft_file_node, persist_draft_node,
+        )
+        from app.services.llm.ljh.doc_draft_workflow import load_selected_form_node
+
+        user, folder, prep, doc_id, version_id, block_id = [uuid4() for _ in range(6)]
+        notice = "NATIVE_TEST_" + uuid4().hex
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        helper.state["context"] = helper.state["context"].model_copy(
+            update={"user_id": user, "announcement_id": notice}
+        )
+        connection = get_engine().connect()
+        transaction = connection.begin()
+        try:
+            with TemporaryDirectory() as directory:
+                root = Path(directory)
+                template = root / "original.hwpx"
+                document = HwpxDocument.new()
+                table = document.add_table(1, 2)
+                table.cell(0, 0).set_text("회사명")
+                document.save_to_path(template)
+                before = template.read_bytes()
+                connection.execute(insert(User).values(id=user, username="native-" + user.hex, password_hash="test"))
+                connection.execute(insert(Announcement).values(id=notice, title="Native form test"))
+                root_folder = connection.scalar(
+                    select(Folder.id).where(Folder.owner_id == user, Folder.parent_id.is_(None))
+                )
+                connection.execute(insert(Folder).values(id=folder, owner_id=user, parent_id=root_folder, name="Test"))
+                connection.execute(insert(Preparation).values(id=prep, owner_id=user, folder_id=folder, announcement_id=notice))
+                connection.execute(insert(Document).values(
+                    id=doc_id, owner_id=user, folder_id=folder, preparation_id=prep,
+                    source_type="user_upload", name="original.hwpx", relative_path="original.hwpx",
+                ))
+                connection.execute(insert(DocumentVersion).values(
+                    id=version_id, document_id=doc_id, version_number=1,
+                    sha256=hashlib.sha256(before).hexdigest(), storage_key="original.hwpx",
+                    mime_type="application/vnd.hancom.hwpx", byte_size=len(before),
+                    is_current=True, extraction_status="completed",
+                ))
+                connection.execute(insert(DocumentBlock).values(
+                    id=block_id, version_id=version_id, block_index=0,
+                    block_type="table", content="PDF coordinates",
+                    table_data={"rows": [["회사명", ""]]}, source_locator={},
+                    extraction_method="direct",
+                ))
+                factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint", expire_on_commit=False)
+                scope = SimpleNamespace(id=prep, folder_id=folder)
+                with patch("app.database.get_session_factory", return_value=factory), patch(
+                    "app.services.llm.ljh.doc_draft_workflow._require_current_scope", return_value=scope
+                ), patch(
+                    "app.services.llm.ljh.doc_draft_persistence._require_current_scope", return_value=scope
+                ), patch(
+                    "app.services.document_readiness.completed_embedding_version_ids", return_value={version_id}
+                ), patch("app.services.notice_store.storage_path", side_effect=lambda key: root / key):
+                    load_state = {"context": helper.state["context"], "form_document_id": doc_id}
+                    loaded = load_selected_form_node(load_state)
+                    again = load_selected_form_node(load_state)
+                    native = loaded["form_blocks"][0]
+                    self.assertEqual(native["native_block_id"], again["form_blocks"][0]["native_block_id"])
+                    self.assertEqual(
+                        connection.scalar(select(NativeFormBlock.id).where(NativeFormBlock.version_id == version_id)),
+                        native["native_block_id"],
+                    )
+                    self.assertEqual(
+                        connection.scalar(select(DocumentBlock.id).where(DocumentBlock.version_id == version_id)),
+                        block_id,
+                    )
+                    helper.state.update(loaded)
+                    extracted = helper.run_extraction([{
+                        "label": "회사명", "value_status": "blank",
+                        "source_block_indexes": [native["block_index"]],
+                        "target_block_index": native["block_index"],
+                        "target_row": 0, "target_column": 1,
+                    }])
+                    field = extracted["form_fields"][0]
+                    sections = [{
+                        "field_key": field["field_key"], "field_label": field["field_label"],
+                        "position": 0, "writing_rules": {}, "value_status": "blank",
+                        "fill_target": field["fill_target"], "content": "가나다",
+                        "sources": field["sources"], "missing_information": [], "status": "generated",
+                    }]
+                    saved = persist_draft_node(helper.state["context"], {
+                        "preparation_id": prep, "selected_form": loaded["selected_form"],
+                        "sections": sections, "missing_information": [],
+                    })
+                    foreign_source = field["sources"][0].model_copy(update={"version_id": uuid4()})
+                    with self.assertRaises(ToolFailure):
+                        persist_draft_node(
+                            helper.state["context"].model_copy(update={"request_id": uuid4()}),
+                            {
+                                "preparation_id": prep, "selected_form": loaded["selected_form"],
+                                "sections": [{**sections[0], "sources": [foreign_source]}],
+                                "missing_information": [],
+                            },
+                        )
+                    stored_source = connection.execute(
+                        select(DraftSectionSource).where(DraftSectionSource.version_id == version_id)
+                    ).first()
+                    self.assertEqual(stored_source.native_block_id, native["native_block_id"])
+                    output = create_draft_file_node(helper.state["context"], UUID(saved["draft_id"]), saved["sections"])
+                    generated = connection.execute(
+                        select(DocumentVersion.storage_key).where(
+                            DocumentVersion.document_id == UUID(output["output_document_id"]),
+                            DocumentVersion.is_current.is_(True),
+                        )
+                    ).scalar_one()
+                    filled = HwpxDocument.open(root / generated)
+                    self.assertEqual(filled.tables[0].cell(0, 1).text, "가나다")
+                    self.assertEqual(template.read_bytes(), before)
+        finally:
+            transaction.rollback()
+            connection.close()
 
 
 class DraftDocxTests(unittest.TestCase):
