@@ -1669,6 +1669,58 @@ class DraftGenerationBatchTests(unittest.TestCase):
         )
         self.assertEqual(result["missing_information"], [])
 
+    def test_submit_ready_values_and_narrative_are_written_without_added_explanation(self):
+        from docx import Document as DocxDocument
+        from tempfile import TemporaryDirectory
+
+        state = self.fields_state(2)
+        state["form_fields"][0]["field_label"] = "소재지"
+        state["form_fields"][1]["field_label"] = "사업 내용"
+        state["form_fields"][1]["writing_rules"] = ["사업 내용을 문장으로 설명"]
+        for index, field in enumerate(state["form_fields"]):
+            field["fill_target"] = {
+                "kind": "table_cell", "row": index, "column": 1,
+                "source_locator": {"table_index": 0},
+            }
+        address = "부산광역시 가람구 샘빛로 42"
+        narrative = "지역 농산물로 식품을 제조하고 유통합니다."
+
+        def respond(request):
+            payload = json.loads(request.content)
+            instruction = payload["messages"][0]["content"]
+            self.assertIn("값만", instruction)
+            self.assertIn("작성 과정을 안내하는 문장은 넣지 마세요", instruction)
+            self.assertIn("작성 규칙에 맞는 본문만", instruction)
+            return httpx.Response(200, json={
+                "done": True,
+                "message": {"content": json.dumps({"sections": [
+                    {"content": address, "evidence_indexes": [0]},
+                    {"content": narrative, "evidence_indexes": [0]},
+                ]})},
+            })
+
+        real_client = httpx.Client
+        with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+        ):
+            result = generate_grounded_sections_node(state)
+
+        with TemporaryDirectory() as directory:
+            template = Path(directory) / "application.docx"
+            original = DocxDocument()
+            original.add_table(rows=2, cols=2)
+            original.save(template)
+            sections = [
+                {**section, "sources": [source.model_dump(mode="json") for source in section["sources"]]}
+                for section in result["sections"]
+            ]
+            data, _, _, _, applied = render_draft_file(template, "Draft", sections)
+        rendered = DocxDocument(BytesIO(data))
+        self.assertEqual(applied, 2)
+        self.assertEqual(rendered.tables[0].cell(0, 1).text, address)
+        self.assertEqual(rendered.tables[0].cell(1, 1).text, narrative)
+
     def test_missing_location_and_information_have_separate_review_categories(self):
         state = self.fields_state(1)
         state["form_fields"][0]["fill_target"] = None
