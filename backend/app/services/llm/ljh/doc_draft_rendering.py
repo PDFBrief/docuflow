@@ -217,53 +217,77 @@ def _render_xls_filled(
 def _render_hwpx_filled(
     template_path: Path, sections: list[dict], suffix: str
 ) -> tuple[bytes, str, int]:
-    from tempfile import TemporaryDirectory
+    from io import BytesIO
     from hwpx import HwpxDocument
     from hwpx.table_patch import fill_cells
+    from .doc_draft_hancom import as_hwpx, native_form_tables
 
-    with TemporaryDirectory(prefix="draft-fill-") as directory:
-        source_path = template_path
-        if suffix == ".hwp":
-            source_path = Path(directory) / "source.hwpx"
-            HwpxDocument.open(template_path).save_to_path(source_path, fallback="error")
-        cells = []
-        for section in sections:
-            target = section.get("fill_target")
-            content = section.get("content", "").strip()
-            if (
-                not target
-                or target.get("kind") != "table_cell"
-                or not content
-                or section.get("value_status") == "filled"
-            ):
-                continue
-            locator = target.get("source_locator") or {}
-            section_index = locator.get("section_index")
-            table_index = locator.get("table_index_in_section")
-            if section_index is None or table_index is None:
-                continue
-            cells.append(
-                {
-                    "section_path": f"Contents/section{int(section_index)}.xml",
-                    "table_index": int(table_index),
-                    "row": int(target["row"]),
-                    "col": int(target["column"]),
-                    "text": content,
-                }
-            )
-        if not cells:
-            return template_path.read_bytes(), _draft_section_lines(sections)[1], 0
-        result = fill_cells(source_path, cells)
-        applied = len(result.applied)
-        output_hwpx = Path(directory) / "filled.hwpx"
-        HwpxDocument.open(result.data).save_to_path(output_hwpx, fallback="error")
-        if suffix == ".hwp":
-            output_hwp = Path(directory) / "filled.hwp"
-            HwpxDocument.open(output_hwpx).save_to_path(output_hwp, fallback="error")
-            content_bytes = output_hwp.read_bytes()
-        else:
-            content_bytes = output_hwpx.read_bytes()
-        return content_bytes, _draft_section_lines(sections)[1], applied
+    original = template_path.read_bytes()
+    targets = [
+        (section["fill_target"], section.get("content", "").strip())
+        for section in sections
+        if section.get("fill_target")
+        and section["fill_target"].get("kind") == "table_cell"
+        and section.get("content", "").strip()
+        and section.get("value_status") != "filled"
+    ]
+    if not targets:
+        return original, _draft_section_lines(sections)[1], 0
+    source = as_hwpx(original, suffix)
+    tables, _ = native_form_tables(source, ".hwpx")
+    by_position = {(t["section_index"], t["table_index"]): t for t in tables}
+    cells = []
+    expected_cells = []
+    seen = set()
+    for target, content in targets:
+        locator = target.get("source_locator") or {}
+        try:
+            section_index = int(locator["section_index"])
+            table_index = int(locator["table_index_in_section"])
+            row, column = int(target["row"]), int(target["column"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ToolFailure("unavailable", "한글 신청서의 원본 입력 위치를 확인하지 못했습니다.") from exc
+        table = by_position.get((section_index, table_index))
+        position = (section_index, table_index, row, column)
+        if (
+            table is None
+            or [row, column] not in table["table_data"]["writable_cells"]
+            or position in seen
+        ):
+            raise ToolFailure("unavailable", "한글 신청서의 빈 셀을 안전하게 확인하지 못했습니다.")
+        seen.add(position)
+        # fill_cells splits on LF by existing paragraph count; CR is emitted as
+        # an HWP line break without dropping lines when the cell has one paragraph.
+        normalized_content = content.replace("\r\n", "\n").replace("\r", "\n")
+        expected_cells.append((position, normalized_content))
+        cells.append({
+            "section_path": f"Contents/section{section_index}.xml",
+            "table_index": table_index,
+            "row": row,
+            "col": column,
+            "text": normalized_content.replace("\n", "\r"),
+        })
+    result = fill_cells(source, cells)
+    if result.skipped or len(result.applied) != len(cells):
+        raise ToolFailure("unavailable", "한글 신청서의 일부 입력 위치를 파일에 적용하지 못했습니다.")
+    if suffix == ".hwp":
+        output = BytesIO()
+        HwpxDocument.open(result.data).save_to_stream(output, format="hwp", fallback="error")
+        content_bytes = output.getvalue()
+    else:
+        content_bytes = result.data
+    verified, _ = native_form_tables(content_bytes, suffix)
+    verified_tables = {(t["section_index"], t["table_index"]): t for t in verified}
+    for (section_index, table_index, row, column), expected in expected_cells:
+        table = verified_tables.get((section_index, table_index))
+        if (
+            table is None
+            or row >= len(table["table_data"]["rows"])
+            or column >= len(table["table_data"]["rows"][row])
+            or table["table_data"]["rows"][row][column] != expected
+        ):
+            raise ToolFailure("unavailable", "한글 파일에 입력한 내용이 완전하게 저장되지 않았습니다.")
+    return content_bytes, _draft_section_lines(sections)[1], len(result.applied)
 
 
 def _render_pptx_filled(

@@ -94,7 +94,8 @@ def create_draft_handler(
             for source in section["sources"]
         ]
         source_map = {
-            (s.document_id, s.version_id, s.block_id): s for s in persisted_sources
+            (s.document_id, s.version_id, s.block_id, s.native_block_id): s
+            for s in persisted_sources
         }
         return ToolResult(
             status="needs_input" if missing else "success",

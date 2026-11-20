@@ -95,6 +95,7 @@ class DraftSectionSource(Base):
         nullable=False,
     )
     block_id = sa.Column(UUID(as_uuid=True))
+    native_block_id = sa.Column(UUID(as_uuid=True))
     chunk_id = sa.Column(UUID(as_uuid=True))
     source_type = sa.Column(sa.String(24), nullable=False)
     excerpt = sa.Column(sa.Text, nullable=False)
@@ -114,8 +115,15 @@ class DraftSectionSource(Base):
             ondelete="RESTRICT",
             name="fk_draft_sources_chunk_version",
         ),
+        sa.ForeignKeyConstraint(
+            ["native_block_id", "version_id"],
+            ["native_form_blocks.id", "native_form_blocks.version_id"],
+            ondelete="RESTRICT",
+            name="fk_draft_sources_native_block_version",
+        ),
         sa.CheckConstraint(
-            "block_id IS NOT NULL OR chunk_id IS NOT NULL", name="has_locator"
+            "block_id IS NOT NULL OR chunk_id IS NOT NULL OR native_block_id IS NOT NULL",
+            name="has_locator",
         ),
         sa.CheckConstraint(
             "source_type IN ('applicant','company','announcement','template')",

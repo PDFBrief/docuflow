@@ -1,6 +1,6 @@
 """문서 초안 워크플로에서 공유하는 스키마와 접근 범위 검사입니다."""
 
-from typing import Annotated, Literal, TypedDict
+from typing import Annotated, Literal, NotRequired, TypedDict
 import re
 from uuid import UUID
 
@@ -43,6 +43,7 @@ class FormCandidate(TypedDict):
 
 class FormBlock(TypedDict):
     block_id: UUID
+    native_block_id: NotRequired[UUID]
     block_index: int
     block_type: str
     page_number: int | None
@@ -119,6 +120,7 @@ class DraftWorkflowState(TypedDict, total=False):
     form_load_status: Literal["selection_required", "pending", "failed", "ready"]
     form_load_message: str
     form_blocks: list[FormBlock]
+    form_load_warnings: list[str]
     form_field_extraction_status: Literal["ready", "no_fields"]
     form_fields: list[FormFieldState]
     form_extraction_warnings: list[str]

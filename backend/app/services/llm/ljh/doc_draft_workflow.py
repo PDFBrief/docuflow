@@ -4,7 +4,7 @@ import json
 import logging
 from collections import Counter
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -34,6 +34,7 @@ _MAX_FORM_SOURCE_RETRIES = 1
 _MAX_FORM_RETRY_OUTPUT_TOKENS = 2048
 _FORM_RETRY_CONTEXT_RESERVE = 128
 _MAX_DRAFT_FIELDS_PER_GENERATION_BATCH = 4
+_FORM_COLUMN_CONTEXT = 1
 
 
 def _log_model_request_failure(
@@ -303,7 +304,8 @@ def load_selected_form_node(state: DraftWorkflowState) -> dict:
             .where(DocumentBlock.version_id == version.id)
             .order_by(DocumentBlock.block_index)
         ).all()
-        if not blocks:
+        is_hancom = document.name.lower().endswith((".hwp", ".hwpx"))
+        if not blocks and not is_hancom:
             return {
                 "form_load_status": "failed",
                 "form_load_message": "신청서에서 읽을 수 있는 항목을 찾지 못했습니다.",
@@ -343,6 +345,88 @@ def load_selected_form_node(state: DraftWorkflowState) -> dict:
                     "source_locator": locator,
                 }
             )
+        load_warnings = []
+        if is_hancom:
+            import hashlib
+            from zipfile import BadZipFile
+            from xml.etree.ElementTree import ParseError
+            from hwpx.errors import HwpxError
+            from hwpx.hwp5.errors import Hwp5Error
+            from sqlalchemy import text
+            from app.models import NativeFormBlock
+            from app.services.notice_store import storage_path
+            from .doc_draft_hancom import native_form_tables
+
+            try:
+                original = storage_path(version.storage_key).read_bytes()
+                if hashlib.sha256(original).hexdigest() != version.sha256:
+                    raise ToolFailure(
+                        "unavailable", "신청서 원본이 저장된 버전과 일치하지 않습니다."
+                    )
+                suffix = ".hwpx" if document.name.lower().endswith(".hwpx") else ".hwp"
+                native_tables, skipped = native_form_tables(original, suffix)
+            except (OSError, BadZipFile, ParseError, HwpxError, Hwp5Error, ValueError) as exc:
+                log.exception("draft_native_form_read_failed request_id=%s", context.request_id)
+                raise ToolFailure(
+                    "unavailable", "한글 신청서의 원본 표를 읽지 못했습니다.", retryable=True
+                ) from exc
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
+                {"key": f"docuflow:native-form:{version.id}"},
+            )
+            current = db.scalar(
+                select(DocumentVersion)
+                .where(DocumentVersion.id == version.id, DocumentVersion.is_current.is_(True))
+                .with_for_update()
+            )
+            if current is None or current.sha256 != version.sha256:
+                raise ToolFailure("revision_conflict", "신청서 버전이 변경되었습니다. 다시 요청해 주세요.")
+            existing = {
+                (item.section_index, item.table_index): item
+                for item in db.scalars(
+                    select(NativeFormBlock).where(NativeFormBlock.version_id == version.id)
+                )
+            }
+            native_blocks = []
+            for table in native_tables:
+                key = (table["section_index"], table["table_index"])
+                item = existing.get(key)
+                if item is None:
+                    item = NativeFormBlock(id=uuid4(), version_id=version.id, **table)
+                    db.add(item)
+                elif item.content != table["content"] or item.table_data != table["table_data"]:
+                    raise ToolFailure(
+                        "unavailable", "저장된 한글 원본 좌표가 현재 분석 결과와 일치하지 않습니다."
+                    )
+                native_blocks.append(item)
+            db.commit()
+            next_index = max((block["block_index"] for block in form_blocks), default=-1) + 1
+            form_blocks = [block for block in form_blocks if block["block_type"] != "table"]
+            for item in native_blocks:
+                form_blocks.append({
+                    "block_id": item.id,
+                    "native_block_id": item.id,
+                    "block_index": next_index,
+                    "block_type": "table",
+                    "page_number": None,
+                    "content": item.content,
+                    "table_data": item.table_data,
+                    "source_locator": {
+                        "section_index": item.section_index,
+                        "table_index_in_section": item.table_index,
+                    },
+                })
+                next_index += 1
+            if skipped:
+                load_warnings.append(
+                    f"원본 구조를 확인하지 못한 한글 표 {skipped}개는 자동 입력에서 제외했습니다."
+                )
+            if not form_blocks:
+                return {
+                    "form_load_status": "failed",
+                    "form_load_message": "신청서에서 읽을 수 있는 항목을 찾지 못했습니다.",
+                    "form_blocks": [],
+                }
         if document.name.lower().endswith(".pdf"):
             from pypdf import PdfReader
             from app.services.notice_store import storage_path
@@ -363,6 +447,7 @@ def load_selected_form_node(state: DraftWorkflowState) -> dict:
         "form_load_status": "ready",
         "form_load_message": "",
         "form_blocks": form_blocks,
+        "form_load_warnings": load_warnings,
     }
 
 
@@ -429,6 +514,8 @@ def _form_prompt_block(block: FormBlock) -> dict:
         if isinstance(rows, list):
             prompt_block["row_offset"] = 0
             prompt_block["rows"] = rows
+            if block.get("native_block_id") and isinstance(table_data, dict):
+                prompt_block["writable_cells"] = table_data.get("writable_cells", [])
             return prompt_block
     prompt_block["content"] = block["content"]
     return prompt_block
@@ -513,21 +600,59 @@ def _form_chunk_diagnostics(chunk: list[dict]) -> list[dict[str, object]]:
     return diagnostics
 
 
+def _column_context_range(block: dict) -> tuple[int, int]:
+    row = block["rows"][0]
+    return (
+        max(0, block["column_start"] - _FORM_COLUMN_CONTEXT),
+        min(len(row), block["column_end"] + _FORM_COLUMN_CONTEXT),
+    )
+
+
 def _form_extraction_prompt(
     blocks: list[dict], fillable_fields: list[str]
 ) -> str:
     """입력 위치 지침을 유지하면서 간결한 프롬프트를 만듭니다."""
-    data = {"blocks": blocks}
+    prompt_blocks = []
+    for block in blocks:
+        prompt_block = dict(block)
+        if "column_start" in block:
+            row = block["rows"][0]
+            start, end = _column_context_range(block)
+            prompt_block["rows"] = [row[start:end]]
+            prompt_block["column_offset"] = start
+        if "writable_cells" in block:
+            start = block.get("row_offset", 0)
+            end = start + len(block.get("rows", []))
+            column_start = block.get("column_start", 0)
+            column_end = block.get("column_end")
+            prompt_block["writable_cells"] = [
+                [row, column]
+                for row, column in block["writable_cells"]
+                if start <= row < end
+                and column_start <= column
+                and (column_end is None or column < column_end)
+            ]
+        prompt_blocks.append(prompt_block)
+    data = {"blocks": prompt_blocks}
     if fillable_fields:
         data["fillable_pdf_fields"] = fillable_fields
     column_instructions = ""
     if any("column_start" in block for block in blocks):
         column_instructions = (
-            "column_start와 column_end가 있는 표 행은 전체 행을 항목명과 값의 "
-            "관계 확인용으로 참고하되, column_start 이상 column_end 미만의 "
+            "column_offset은 제공된 행의 첫 번째 셀에 해당하는 원본 열 번호입니다. "
+            "행의 앞뒤 일부 셀은 문맥이므로 column_start 이상 column_end 미만의 "
             "원본 열에 속하는 항목만 추출하세요. 해당 항목은 값이 있어도 반드시 "
             "target_block_index, target_row, target_column을 원본 위치로 지정하세요. "
             "다른 열이나 PDF 입력란은 이 구간에서 추출하지 마세요. "
+        )
+    native_instructions = ""
+    if any("writable_cells" in block for block in blocks):
+        native_instructions = (
+            "writable_cells는 원본에서 검증된 빈 셀의 [행, 열] 좌표입니다. "
+            "rows에서 빈 문자열은 빈 셀입니다. 항목과 빈 셀의 관계가 명확하면 "
+            "항목명은 입력된 값이 아니므로 value_status를 blank로 표시하고 "
+            "값이 아직 없어도 target_block_index, target_row, target_column을 "
+            "반드시 지정하세요. 병합 셀이나 목록에 없는 셀은 지정하지 마세요. "
         )
     return (
         "아래 신청서에서 실제로 작성할 수 있는 항목만 신청서 순서대로 추출하세요. "
@@ -539,7 +664,8 @@ def _form_extraction_prompt(
         "문단의 빈칸은 target_block_index와 target_marker로 지정하세요. "
         "PDF 입력란은 fillable_pdf_fields에 있는 이름만 target_acro_field로 사용하세요. "
         "위치나 값을 추측하지 말고, source_block_indexes에는 아래 블록 번호만 사용하세요. "
-        "신청서에 없는 항목이나 값을 만들지 마세요. "
+        + native_instructions
+        + "신청서에 없는 항목이나 값을 만들지 마세요. "
         + column_instructions
         + "\n\n신청서 블록:\n"
         + json.dumps(data, ensure_ascii=False, default=str)
@@ -548,10 +674,11 @@ def _form_extraction_prompt(
 
 def _chunk_form_prompt_blocks(
     blocks: list[dict], fillable_fields: list[str], max_prompt_characters: int
-) -> list[list[dict]]:
+) -> tuple[list[list[dict]], list[dict]]:
     """원본 블록 번호를 보존하며 크기 제한에 맞춰 프롬프트를 나눕니다."""
     pending = list(blocks)
     split_blocks: list[dict] = []
+    oversized_blocks: list[dict] = []
     while pending:
         block = pending.pop(0)
         rows = block.get("rows")
@@ -568,22 +695,20 @@ def _chunk_form_prompt_blocks(
             split_blocks.append(block)
             continue
         parts = _split_form_prompt_block(block)
-        # 열 분할은 전체 행을 문맥으로 유지하므로 입력 크기는 줄어들지 않습니다.
-        if parts and "column_start" not in parts[0]:
+        if parts:
             pending[0:0] = parts
             continue
-        page_number = block.get("page_number")
-        location = f" {page_number}페이지의" if page_number else " 일부"
-        raise ToolFailure(
-            "result_too_large",
-            "선택한 신청서"
-            f"{location} 항목이 분석 단위보다 커 자동 분석할 수 없습니다. "
-            "해당 양식을 페이지나 구간별로 나누어 업로드한 뒤 다시 시도해 주세요.",
-        )
+        oversized_blocks.append(block)
 
     chunks: list[list[dict]] = []
     current: list[dict] = []
     for block in split_blocks:
+        if "column_start" in block:
+            if current:
+                chunks.append(current)
+                current = []
+            chunks.append([block])
+            continue
         if current and any(
             item["block_index"] == block["block_index"] for item in current
         ):
@@ -601,7 +726,7 @@ def _chunk_form_prompt_blocks(
         current = [block]
     if current:
         chunks.append(current)
-    return chunks
+    return chunks, oversized_blocks
 
 
 def _form_field_target(field: ParsedFormField) -> tuple[str | int, ...] | None:
@@ -694,16 +819,17 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
             llm.max_output_tokens * 6,
         ),
     )
-    chunks = _chunk_form_prompt_blocks(
+    chunks, oversized_blocks = _chunk_form_prompt_blocks(
         source_blocks, fillable_fields, prompt_budget
     )
     extracted_fields: list[ParsedFormField] = []
     discarded_fields: list[ParsedFormField] = []
     blocked_indexes: set[int] = set()
-    extraction_warnings: list[str] = []
+    extraction_warnings: list[str] = list(state.get("form_load_warnings", []))
     retry_fields: dict[str, list[ParsedFormField]] = {}
     retry_kinds: dict[str, str] = {}
     blocked_rows: set[tuple[int, int]] = set()
+    output_blocked_rows: set[tuple[int, int]] = set()
 
     def quarantine_chunk(
         chunk: list[dict], chunk_label: str, fields: list[ParsedFormField]
@@ -734,6 +860,47 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
             len(fields),
         )
 
+    def quarantine_unreadable_chunk(chunk: list[dict], chunk_label: str, reason: str) -> None:
+        if (
+            len(chunk) == 1
+            and chunk[0]["block_type"] == "table"
+            and isinstance(chunk[0].get("rows"), list)
+            and chunk[0]["rows"]
+        ):
+            block = chunk[0]
+            row_start = block.get("row_offset", 0)
+            rows = {
+                (block["block_index"], row)
+                for row in range(row_start, row_start + len(block["rows"]))
+            }
+            new_rows = rows - output_blocked_rows
+            output_blocked_rows.update(rows)
+            blocked_rows.update(rows)
+            if new_rows:
+                extraction_warnings.append(
+                    f"신청서 분석 구간 {chunk_label}: {reason} 표의 해당 행 전체를 "
+                    "자동 작성에서 제외했습니다. 원본에서 직접 확인해 주세요."
+                )
+        else:
+            indexes = {block["block_index"] for block in chunk}
+            new_indexes = indexes - blocked_indexes
+            blocked_indexes.update(indexes)
+            if new_indexes:
+                extraction_warnings.append(
+                    f"신청서 분석 구간 {chunk_label}: {reason} 해당 문서 블록을 "
+                    "자동 작성에서 제외했습니다. 원본에서 직접 확인해 주세요."
+                )
+        log.warning(
+            "draft_form_structure_unreadable_chunk_skipped request_id=%s model=%s chunk=%s block_diagnostics=%s",
+            state["context"].request_id,
+            llm.model,
+            chunk_label,
+            json.dumps(_form_chunk_diagnostics(chunk), ensure_ascii=False),
+        )
+
+    for block in oversized_blocks:
+        quarantine_unreadable_chunk([block], "입력 크기 초과", "입력이 분석 한도를 초과해")
+
     pending_chunks = [
         (chunk, f"{index}/{len(chunks)}", 0, 0, llm.max_output_tokens)
         for index, chunk in enumerate(chunks, start=1)
@@ -742,6 +909,22 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
         chunk, chunk_label, split_depth, source_retries, output_limit = pending_chunks.pop(0)
         allowed_indexes = sorted({block["block_index"] for block in chunk})
         if set(allowed_indexes).issubset(blocked_indexes):
+            continue
+        if all(
+            block["block_index"] in blocked_indexes
+            or (
+                block["block_type"] == "table"
+                and block.get("rows")
+                and all(
+                    (block["block_index"], row) in output_blocked_rows
+                    for row in range(
+                        block.get("row_offset", 0),
+                        block.get("row_offset", 0) + len(block["rows"]),
+                    )
+                )
+            )
+            for block in chunk
+        ):
             continue
         user_prompt = _form_extraction_prompt(chunk, fillable_fields)
         system_prompt = (
@@ -759,6 +942,12 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
         output_schema["$defs"]["ParsedFormField"]["properties"]["source_block_indexes"][
             "items"
         ]["enum"] = allowed_indexes
+        if any("writable_cells" in block for block in chunk):
+            required = output_schema["$defs"]["ParsedFormField"]["required"]
+            required.extend(
+                name for name in ("target_block_index", "target_row", "target_column")
+                if name not in required
+            )
         payload = {
             "model": llm.model,
             "messages": [
@@ -807,9 +996,18 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
                     and bool(smaller_chunks)
                     and "column_start" in smaller_chunks[0][0]
                 )
+                structural_split = (
+                    len(chunk) > 1
+                    or (
+                        len(chunk) == 1
+                        and chunk[0]["block_type"] == "table"
+                        and len(chunk[0].get("rows", [])) > 1
+                    )
+                    or column_split
+                )
                 if (
                     smaller_chunks
-                    and (split_depth < _MAX_FORM_CHUNK_REFINEMENTS or column_split)
+                    and (split_depth < _MAX_FORM_CHUNK_REFINEMENTS or structural_split)
                     and all(
                         len(_form_extraction_prompt(smaller, fillable_fields))
                         <= prompt_budget
@@ -890,7 +1088,7 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
                         "unsplittable"
                         if not smaller_chunks
                         else "refinement_limit"
-                        if split_depth >= _MAX_FORM_CHUNK_REFINEMENTS and not column_split
+                        if split_depth >= _MAX_FORM_CHUNK_REFINEMENTS and not structural_split
                         else "prompt_budget"
                     ),
                     retry_stop,
@@ -899,19 +1097,10 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
                     response_data.get("eval_count"),
                     output_limit,
                 )
-                raise ToolFailure(
-                    "result_too_large",
-                    (
-                        "신청서의 일부 항목이 출력 한도를 높여 재시도해도 응답에 담기지 않았습니다. "
-                        if output_limit > llm.max_output_tokens
-                        else "신청서의 일부 항목이 한 번의 응답에 담기지 않았습니다. "
-                    )
-                    + (
-                        "해당 표나 구간을 더 작게 나누거나 모델 컨텍스트 설정을 확인해 주세요."
-                        if retry_stop == "insufficient_context"
-                        else "해당 표나 구간을 더 작게 나누어 다시 시도해 주세요."
-                    ),
-                ) from None
+                quarantine_unreadable_chunk(
+                    chunk, chunk_label, "모델 응답이 출력 한도에서 잘려"
+                )
+                continue
             try:
                 parsed = ParsedForm.model_validate_json(
                     message["content"], strict=True
@@ -1077,6 +1266,22 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
                 )
                 invalid_targets.append(field)
                 continue
+            if column_fragment is not None:
+                context_start, context_end = _column_context_range(column_fragment)
+                shown_cells = column_fragment["rows"][0][context_start:context_end]
+                shown_text = _normalize_text(" ".join(str(cell or "") for cell in shown_cells))
+                if _normalize_text(field.label) not in shown_text:
+                    log.error(
+                        "draft_form_structure_target_mismatch request_id=%s model=%s chunk=%s target_kind=column_label target_block_index=%s target_row=%s target_column=%s",
+                        state["context"].request_id,
+                        llm.model,
+                        chunk_label,
+                        field.target_block_index,
+                        field.target_row,
+                        field.target_column,
+                    )
+                    invalid_targets.append(field)
+                    continue
             if field.target_block_index is None or field.target_row is None:
                 continue
             target_blocks = chunk_blocks_by_index.get(field.target_block_index, [])
@@ -1135,9 +1340,21 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
         )
 
     retained_fields = []
+    output_blocked_indexes = {index for index, _ in output_blocked_rows}
     for field in extracted_fields:
-        if blocked_indexes.intersection(field.source_block_indexes):
+        unsafe_sources = output_blocked_indexes.intersection(field.source_block_indexes)
+        ambiguous_output_source = bool(unsafe_sources) and (
+            field.target_row is None
+            or unsafe_sources != {field.target_block_index}
+        )
+        if blocked_indexes.intersection(field.source_block_indexes) or ambiguous_output_source:
             discarded_fields.append(field)
+            if ambiguous_output_source:
+                label = " ".join(field.label.split())[:120]
+                extraction_warnings.append(
+                    f"모델이 추출한 항목명(확인 필요): {label}: 분석하지 못한 표 행과의 "
+                    "관계를 구분하지 못해 작성하지 않았습니다."
+                )
         else:
             retained_fields.append(field)
     blocked_targets = {
@@ -1154,12 +1371,12 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
         ):
             label = " ".join(field.label.split())[:120]
             extraction_warnings.append(
-                f"모델이 추출한 항목명(확인 필요): {label}: 출처를 확인하지 못한 "
+                f"모델이 추출한 항목명(확인 필요): {label}: 분석하지 못했거나 출처를 확인하지 못한 "
                 "항목과 입력 위치가 겹쳐 작성하지 않았습니다."
             )
         else:
             extracted_fields.append(field)
-    supported_table_formats = (".docx", ".xlsx", ".xls", ".pptx")
+    supported_table_formats = (".docx", ".xlsx", ".xls", ".pptx", ".hwp", ".hwpx")
     form_suffix = selected["name"].lower()
     eligible_targets: set[tuple[str | int, ...]] = set()
     for field in extracted_fields:
@@ -1177,6 +1394,10 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
         if (
             target_block is None
             or not form_suffix.endswith(supported_table_formats)
+            or (
+                form_suffix.endswith((".hwp", ".hwpx"))
+                and "native_block_id" not in target_block
+            )
         ):
             continue
         table_data = target_block.get("table_data") or []
@@ -1191,6 +1412,13 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
             and field.target_column is not None
             and field.target_row < len(table)
             and field.target_column < len(table[field.target_row])
+            and (
+                not form_suffix.endswith((".hwp", ".hwpx"))
+                or (
+                    isinstance(table_data, dict)
+                    and [field.target_row, field.target_column] in table_data.get("writable_cells", [])
+                )
+            )
         ):
             eligible_targets.add(target)
             continue
@@ -1281,7 +1509,8 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
             ToolSource(
                 document_id=selected["document_id"],
                 version_id=selected["version_id"],
-                block_id=block["block_id"],
+                block_id=None if block.get("native_block_id") else block["block_id"],
+                native_block_id=block.get("native_block_id"),
                 page_number=block["page_number"],
                 excerpt=block["content"][:500],
                 source_type="template",
@@ -1289,7 +1518,7 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
             for block in valid_blocks
         ]
         fill_target = None
-        if field.value_status != "filled":
+        if value_status != "filled":
             if field.target_acro_field:
                 if field.target_acro_field in selected.get("fillable_fields", []):
                     fill_target = {
@@ -1312,8 +1541,13 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
                         and row < len(table)
                         and column < len(table[row])
                         and _is_blank_slot(table[row][column])
-                        and selected["name"].lower().endswith(
-                            (".docx", ".xlsx", ".xls", ".pptx")
+                        and (
+                            selected["name"].lower().endswith((".docx", ".xlsx", ".xls", ".pptx"))
+                            or (
+                                selected["name"].lower().endswith((".hwp", ".hwpx"))
+                                and "native_block_id" in target_block
+                                and [row, column] in (table_data.get("writable_cells", []) if isinstance(table_data, dict) else [])
+                            )
                         )
                     ):
                         fill_target = {
