@@ -98,6 +98,7 @@ class AgentTool:
         #         "result_too_large", "결과가 너무 큽니다. 조회 범위를 줄여주세요."
         #     ).model_dump_json()
         log.info("Content length: %d", len(content))
+        log.info("Content: %s", content)
         return content
 
     def _unexpected_error(self) -> str:
