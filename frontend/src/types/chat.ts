@@ -1,9 +1,13 @@
 export type ChatInteraction = {
-  type: 'edit_question' | 'edit_result'
+  type: 'edit_question' | 'edit_result' | 'draft_review'
   questionId?: string
   kind?: string
   status?: string
   choices?: { label: string; answer: string }[]
+  groups?: {
+    category: 'analysis' | 'location' | 'evidence' | 'information'
+    items: { fieldLabel: string | null; message: string }[]
+  }[]
 }
 export type ChatMessage = {
   turnId: string

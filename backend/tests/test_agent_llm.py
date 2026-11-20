@@ -1349,8 +1349,51 @@ class DraftCreationRoutingTests(unittest.TestCase):
             ),
         )
         self.assertIn("초안을 저장했습니다", answer)
-        self.assertIn("매출 정보가 부족합니다", answer)
+        self.assertNotIn("매출 정보가 부족합니다", answer)
+        self.assertEqual(answer.interaction["groups"][0]["items"][0]["message"], "매출 정보가 부족합니다.")
         self.assertIn("/api/preparations/p/files/f", answer)
+
+    def test_draft_review_separates_and_groups_complete_details(self):
+        long_warning = "확인 필요 " * 4000
+        analysis = "신청서 분석 구간: 항목을 확인하지 못했습니다."
+        sections = [
+            {"field_label": "회사명", "missing_information": ["위치 문제", "근거 문제"],
+             "review_items": [{"category": "location", "message": "위치 문제"},
+                              {"category": "evidence", "message": "근거 문제"}]},
+            {"field_label": "담당자", "missing_information": [long_warning],
+             "review_items": [{"category": "information", "message": long_warning}]},
+        ]
+        answer = self.run_draft("신청서 초안을 만들어줘", result=ToolResult(
+            status="needs_input",
+            data={"draft_id": str(uuid4()), "download_url": "/api/draft", "sections": sections},
+            missing_information=[analysis, "위치 문제", "근거 문제", long_warning],
+        ))
+        self.assertIn("/api/draft", answer)
+        self.assertNotIn(analysis, answer)
+        self.assertLess(len(answer), 1000)
+        self.assertEqual(answer.interaction["type"], "draft_review")
+        groups = {group["category"]: group["items"] for group in answer.interaction["groups"]}
+        self.assertEqual(groups["analysis"][0]["message"], analysis)
+        self.assertEqual(groups["location"][0], {"fieldLabel": "회사명", "message": "위치 문제"})
+        self.assertEqual(groups["evidence"][0]["message"], "근거 문제")
+        self.assertEqual(groups["information"][0]["message"], long_warning)
+
+    def test_no_file_or_no_draft_keeps_guidance_visible(self):
+        answer = self.run_draft("신청서 초안을 만들어줘", result=ToolResult(
+            status="needs_input",
+            data={"draft_id": str(uuid4()), "download_url": None, "file_warning": "파일을 생성하지 못했습니다."},
+            missing_information=["파일을 생성하지 못했습니다.", "추가 확인"],
+        ))
+        self.assertIn("파일을 생성하지 못했습니다", answer)
+        self.assertNotIn("초안 파일 다운로드", answer)
+        answer = self.run_draft("신청서 초안을 만들어줘", result=ToolResult(
+            status="needs_input",
+            data={"form_candidates": [], "form_analysis_warning_count": 1},
+            missing_information=["초안을 생성하지 않았습니다.", "분석 구간 확인"],
+        ))
+        self.assertIn("초안을 생성하지 않았습니다", answer)
+        self.assertNotIn("분석 구간 확인", answer)
+        self.assertEqual(answer.interaction["groups"][0]["items"][0]["message"], "분석 구간 확인")
 
     def test_creation_prohibition_guidance_and_quoted_example_do_not_execute(self):
         for content in (

@@ -14,6 +14,13 @@ type Attachment = {
   status: 'uploading' | 'processing' | 'ready' | 'failed'; error?: string
 }
 
+const reviewLabels = {
+  analysis: '신청서 분석 중 제외',
+  location: '입력 위치 확인',
+  evidence: '근거 번호 확인',
+  information: '정보 확인',
+} as const
+
 export function AgentChatPanel({ notice }: { notice: Notice }) {
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [activeQuestionId, setActiveQuestionId] = useState<string | null>(null)
@@ -238,6 +245,19 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
                     components={{ a: ({ children, href }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> }}
                   >{message.content}</Markdown></div>
                 : <p>{message.content}</p>}
+              {message.interaction?.type === 'draft_review' && !!message.interaction.groups?.length &&
+                <details className="chat-draft-review">
+                  <summary>확인 필요 사항 ({message.interaction.groups.reduce((count, group) => count + group.items.length, 0)}건)</summary>
+                  <div className="chat-draft-review-content">
+                    {message.interaction.groups.map((group) => <section key={group.category}>
+                      <h4>{reviewLabels[group.category]}</h4>
+                      <ul>{group.items.map((item, index) => <li key={index}>
+                        {item.fieldLabel && !item.message.startsWith(item.fieldLabel) && <strong>{item.fieldLabel}: </strong>}
+                        {item.message}
+                      </li>)}</ul>
+                    </section>)}
+                  </div>
+                </details>}
               {message.interaction?.type === 'edit_question' && message.id === questionMessage?.id &&
                 <div className="chat-question-reply" aria-label="업로드 문서 수정 질문에 답변">
                   <label htmlFor={'question-reply-' + message.id}>이 질문에 답변</label>

@@ -12,6 +12,7 @@ from sqlalchemy import or_, select
 
 from app.services.llm.contracts import AgentContext, ToolFailure, ToolSource
 from .doc_draft_models import (
+    DraftReviewItem,
     DraftWorkflowState,
     FormBlock,
     FormCandidate,
@@ -2045,20 +2046,28 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
 
     sections, missing = [], list(state.get("form_extraction_warnings", []))
     for field, item, sources in zip(fields, generated_sections, evidence):
+        review_items: list[DraftReviewItem] = []
         if item is None:
             used = []
             absent = [
                 f"{field['field_label']}: 생성된 내용의 근거 번호를 확인하지 못해 작성하지 않음"
             ]
+            review_items.append({"category": "evidence", "message": absent[0]})
         else:
             used = [sources[i] for i in dict.fromkeys(item.evidence_indexes)]
             absent = list(item.missing_information)
+            review_items.extend(
+                {"category": "information", "message": message}
+                for message in item.missing_information
+            )
             if not used and not field["existing_value"]:
-                absent.append(f"{field['field_label']}: 확인된 근거 없음")
+                message = f"{field['field_label']}: 확인된 근거 없음"
+                absent.append(message)
+                review_items.append({"category": "information", "message": message})
             if field["value_status"] != "filled" and field.get("fill_target") is None:
-                absent.append(
-                    f"{field['field_label']}: 원본 신청서에서 빈칸 위치를 특정하지 못해 파일에 채우지 못함"
-                )
+                message = f"{field['field_label']}: 원본 신청서에서 빈칸 위치를 특정하지 못해 파일에 채우지 못함"
+                absent.append(message)
+                review_items.append({"category": "location", "message": message})
         absent = list(dict.fromkeys(absent))
         sections.append(
             {
@@ -2079,6 +2088,7 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                 ),
                 "sources": used,
                 "missing_information": absent,
+                "review_items": review_items,
                 "status": "needs_input" if absent else "generated",
             }
         )

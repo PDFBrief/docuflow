@@ -92,6 +92,11 @@ class FormFieldState(TypedDict):
     sources: list[ToolSource]
 
 
+class DraftReviewItem(TypedDict):
+    category: Literal["evidence", "location", "information"]
+    message: str
+
+
 class DraftSectionState(TypedDict, total=False):
     field_key: str
     field_label: str
@@ -102,6 +107,7 @@ class DraftSectionState(TypedDict, total=False):
     content: str
     sources: list[ToolSource]
     missing_information: list[str]
+    review_items: list[DraftReviewItem]
     status: Literal["generated", "needs_input"]
 
 

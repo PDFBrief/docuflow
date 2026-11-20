@@ -1669,6 +1669,33 @@ class DraftGenerationBatchTests(unittest.TestCase):
         )
         self.assertEqual(result["missing_information"], [])
 
+    def test_missing_location_and_information_have_separate_review_categories(self):
+        state = self.fields_state(1)
+        state["form_fields"][0]["fill_target"] = None
+
+        def respond(request):
+            return httpx.Response(200, json={
+                "done": True,
+                "message": {"content": json.dumps({"sections": [{
+                    "content": "", "evidence_indexes": [],
+                    "missing_information": ["추가 확인 필요"],
+                }]})},
+            })
+
+        real_client = httpx.Client
+        with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+        ):
+            section = generate_grounded_sections_node(state)["sections"][0]
+
+        categories = {item["category"] for item in section["review_items"]}
+        self.assertEqual(categories, {"information", "location"})
+        self.assertEqual(
+            {item["message"] for item in section["review_items"]},
+            set(section["missing_information"]),
+        )
+
     def test_output_limited_batch_is_split_and_merged_in_order(self):
         real_client = httpx.Client
         batch_sizes = []
@@ -1769,6 +1796,7 @@ class DraftGenerationBatchTests(unittest.TestCase):
             self.assertEqual(sections[index]["status"], "needs_input")
             self.assertIn("근거 번호", sections[index]["missing_information"][0])
             self.assertIn(sections[index]["missing_information"][0], result["missing_information"])
+            self.assertEqual(sections[index]["review_items"][0]["category"], "evidence")
         self.assertEqual(sections[0]["content"], "generated 0")
         self.assertEqual(sections[4]["content"], "generated 4")
         self.assertEqual(sections[4]["sources"], [self.source])
@@ -1966,6 +1994,23 @@ class DraftExtractionWarningTests(unittest.TestCase):
         self.assertIn(self.warning, saved["missing_information"])
         self.assertEqual(saved["sections"][0]["content"], "확인된 회사명")
         self.assertEqual(result.data["download_url"], "/api/draft")
+        from app.services.llm.ljh.doc_draft_tool import _review_groups
+        groups = _review_groups(result.data["sections"], result.missing_information, None)
+        self.assertEqual(groups[0]["category"], "analysis")
+        self.assertEqual(groups[0]["items"][0]["message"], self.warning)
+
+    def test_same_named_fields_keep_independent_review_details(self):
+        from app.services.llm.ljh.doc_draft_tool import _review_groups
+
+        sections = [
+            {"field_label": "담당자", "missing_information": ["정보 확인"],
+             "review_items": [{"category": "information", "message": "정보 확인"}]},
+            {"field_label": "담당자", "missing_information": ["정보 확인"],
+             "review_items": [{"category": "information", "message": "정보 확인"}]},
+        ]
+        groups = _review_groups(sections, ["정보 확인"], None)
+        self.assertEqual(groups[0]["category"], "information")
+        self.assertEqual(len(groups[0]["items"]), 2)
 
     def test_all_unverified_fields_report_warning_without_claiming_no_form(self):
         from app.services.llm.ljh.doc_draft_models import CreateDraftInput
