@@ -606,19 +606,21 @@ class InformationRetrievalTools:
                     _save(path, criteria)
         return criteria or [], stored
 
-    async def get_eligibility_table(self, owner_id: str) -> dict:
+    async def get_eligibility_table(self, owner_id: str, focus: str | None = None) -> dict:
         """Tool 7. 지원 자격 판정표: 공고의 자격 조건마다 충족 / 미충족 / 확인 필요."""
         from . import checklists
         inputs = await self.company_repository.get_check_inputs(owner_id)
         criteria, stored = await self._eligibility_criteria(owner_id, inputs)
         evidence = []
         for criterion in criteria:
-            # What A verified for this requirement first; a search only when A kept nothing.
-            found = stored.get(checklists.letters(criterion["criterion"])) or []
-            if not found:
-                rows = await self.company_repository.search(
-                    owner_id=owner_id, query=checklists.criterion_query(criterion), limit=3, include_pending=True)
-                found = checklists.company_evidence(rows)
+            # Only what company A found and verified for these requirements: a search by the
+            # condition's words returned unrelated passages that the model then "judged".
+            found, seen = [], set()
+            for quote in criterion.get("quotes") or [criterion["criterion"]]:
+                for item in stored.get(checklists.letters(quote)) or []:
+                    if item["text"] not in seen:
+                        seen.add(item["text"])
+                        found.append(item)
             evidence.append(found[:checklists.EVIDENCE_PER_ITEM])
         items = checklists.eligibility_items(criteria, evidence)
         payload = {"ok": True, "document_id": inputs["document_id"], "document_status": inputs["document_status"],
@@ -633,7 +635,7 @@ class InformationRetrievalTools:
         summary = checklists.eligibility_summary(rows)
         payload.update(items=rows, eligibility_summary=summary,
                        summary_for_user=checklists.eligibility_sentence(summary, rows),
-                       answer_for_user=checklists.eligibility_answer(rows, summary),
+                       answer_for_user=checklists.eligibility_answer(rows, summary, focus),
                        note="공고에서 뽑은 자격 조건을 회사 자료와 비교한 결과입니다. 최종 자격은 운영기관 확인이 필요합니다.")
         return _fit(payload)
 
@@ -653,7 +655,7 @@ class InformationRetrievalTools:
             payload["total"] = len(results)
         return payload
 
-    async def get_submission_checklist(self, owner_id: str) -> dict:
+    async def get_submission_checklist(self, owner_id: str, focus: str | None = None) -> dict:
         """Tool 8. 제출서류 체크리스트: 공고가 요구한 서류마다 업로드됨 / 확인 필요 / 없음."""
         from . import checklists
         selected = await self._notice_paragraphs(checklists.SUBMISSION_PROBES)
@@ -677,7 +679,7 @@ class InformationRetrievalTools:
         summary = checklists.submission_summary(rows)
         payload = {"ok": True, "items": rows, "submission_summary": summary, "uploaded_files": len(files),
                    "summary_for_user": checklists.submission_sentence(summary, rows),
-                   "answer_for_user": checklists.submission_answer(rows, summary),
+                   "answer_for_user": checklists.submission_answer(rows, summary, focus),
                    "note": "공고 첨부에서 찾은 제출서류 기준입니다. 서식·발급 서류는 공고 원문의 최신 안내를 함께 확인하세요."}
         return _fit(payload)
 

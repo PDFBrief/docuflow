@@ -1081,7 +1081,10 @@ class AgentLLM:
                         # A table is written from its data; the model would only retell it, and
                         # mixes up its columns doing so.
                         tool = registry[name]
-                        raw = await tool.aexecute(tool.input_model())
+                        # The question narrows the table to the items it names, if any.
+                        focus = ({"focus": messages[-1].content[:500]}
+                                 if "focus" in tool.input_model.model_fields else {})
+                        raw = await tool.aexecute(tool.input_model(**focus))
                         result = ToolResult.model_validate_json(raw)
                         answer = result.data.get("answer_for_user") if result.status == "success" else None
                         if isinstance(answer, str) and answer.strip():
