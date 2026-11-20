@@ -24,6 +24,36 @@ from .doc_draft_workflow import (
 )
 
 
+def _review_groups(sections: list[dict], missing: list[str], file_warning: str | None) -> list[dict]:
+    groups = {name: [] for name in ("analysis", "location", "evidence", "information")}
+    section_messages = set()
+    seen = set()
+
+    def add(category: str, message: str, field_label: str | None = None, section_index: int | None = None) -> None:
+        key = (category, section_index, message)
+        if key not in seen:
+            groups[category].append({"fieldLabel": field_label, "message": message})
+            seen.add(key)
+
+    for section_index, section in enumerate(sections):
+        categories = {}
+        for item in section.get("review_items", []):
+            categories.setdefault(item["message"], set()).add(item["category"])
+        for message in section.get("missing_information", []):
+            section_messages.add(message)
+            for category in sorted(categories.get(message, {"information"})):
+                add(category, message, section["field_label"], section_index)
+    for message in missing:
+        if message == file_warning:
+            add("location", message)
+        elif message not in section_messages:
+            add("analysis", message)
+    return [
+        {"category": category, "items": items}
+        for category, items in groups.items() if items
+    ]
+
+
 def create_draft_handler(
     context: AgentContext,
     input_data: CreateDraftInput,
@@ -79,12 +109,14 @@ def create_draft_handler(
             context, UUID(saved["draft_id"]), saved["sections"]
         )
         missing = saved["missing_information"]
+        file_warning = None
         if file_info["output_document_id"] is None:
+            file_warning = "신청서에서 채울 빈칸의 위치를 확인하지 못해 파일을 생성하지 않았습니다. 빈칸이 있는 표나 입력란을 확인할 수 있는 신청서 파일을 제공해 주세요."
             missing = list(
                 dict.fromkeys(
                     [
                         *missing,
-                        "신청서에서 채울 빈칸의 위치를 확인하지 못해 파일을 생성하지 않았습니다. 빈칸이 있는 표나 입력란을 확인할 수 있는 신청서 파일을 제공해 주세요.",
+                        file_warning,
                     ]
                 )
             )
@@ -106,6 +138,7 @@ def create_draft_handler(
                 "form_document_id": saved["form_document_id"],
                 **file_info,
                 "sections": saved["sections"],
+                "file_warning": file_warning,
             },
             sources=list(source_map.values()),
             missing_information=missing,
@@ -124,7 +157,10 @@ def create_draft_handler(
     ]
     return ToolResult(
         status="needs_input",
-        data={"form_candidates": candidates_json},
+        data={
+            "form_candidates": candidates_json,
+            "form_analysis_warning_count": len(result.get("form_extraction_warnings", [])),
+        },
         missing_information=missing,
     )
 

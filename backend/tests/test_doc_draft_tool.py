@@ -1669,6 +1669,85 @@ class DraftGenerationBatchTests(unittest.TestCase):
         )
         self.assertEqual(result["missing_information"], [])
 
+    def test_submit_ready_values_and_narrative_are_written_without_added_explanation(self):
+        from docx import Document as DocxDocument
+        from tempfile import TemporaryDirectory
+
+        state = self.fields_state(2)
+        state["form_fields"][0]["field_label"] = "소재지"
+        state["form_fields"][1]["field_label"] = "사업 내용"
+        state["form_fields"][1]["writing_rules"] = ["사업 내용을 문장으로 설명"]
+        for index, field in enumerate(state["form_fields"]):
+            field["fill_target"] = {
+                "kind": "table_cell", "row": index, "column": 1,
+                "source_locator": {"table_index": 0},
+            }
+        address = "부산광역시 가람구 샘빛로 42"
+        narrative = "지역 농산물로 식품을 제조하고 유통합니다."
+
+        def respond(request):
+            payload = json.loads(request.content)
+            instruction = payload["messages"][0]["content"]
+            self.assertIn("값만", instruction)
+            self.assertIn("작성 과정을 안내하는 문장은 넣지 마세요", instruction)
+            self.assertIn("작성 규칙에 맞는 본문만", instruction)
+            return httpx.Response(200, json={
+                "done": True,
+                "message": {"content": json.dumps({"sections": [
+                    {"content": address, "evidence_indexes": [0]},
+                    {"content": narrative, "evidence_indexes": [0]},
+                ]})},
+            })
+
+        real_client = httpx.Client
+        with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+        ):
+            result = generate_grounded_sections_node(state)
+
+        with TemporaryDirectory() as directory:
+            template = Path(directory) / "application.docx"
+            original = DocxDocument()
+            original.add_table(rows=2, cols=2)
+            original.save(template)
+            sections = [
+                {**section, "sources": [source.model_dump(mode="json") for source in section["sources"]]}
+                for section in result["sections"]
+            ]
+            data, _, _, _, applied = render_draft_file(template, "Draft", sections)
+        rendered = DocxDocument(BytesIO(data))
+        self.assertEqual(applied, 2)
+        self.assertEqual(rendered.tables[0].cell(0, 1).text, address)
+        self.assertEqual(rendered.tables[0].cell(1, 1).text, narrative)
+
+    def test_missing_location_and_information_have_separate_review_categories(self):
+        state = self.fields_state(1)
+        state["form_fields"][0]["fill_target"] = None
+
+        def respond(request):
+            return httpx.Response(200, json={
+                "done": True,
+                "message": {"content": json.dumps({"sections": [{
+                    "content": "", "evidence_indexes": [],
+                    "missing_information": ["추가 확인 필요"],
+                }]})},
+            })
+
+        real_client = httpx.Client
+        with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+        ):
+            section = generate_grounded_sections_node(state)["sections"][0]
+
+        categories = {item["category"] for item in section["review_items"]}
+        self.assertEqual(categories, {"information", "location"})
+        self.assertEqual(
+            {item["message"] for item in section["review_items"]},
+            set(section["missing_information"]),
+        )
+
     def test_output_limited_batch_is_split_and_merged_in_order(self):
         real_client = httpx.Client
         batch_sizes = []
@@ -1769,6 +1848,7 @@ class DraftGenerationBatchTests(unittest.TestCase):
             self.assertEqual(sections[index]["status"], "needs_input")
             self.assertIn("근거 번호", sections[index]["missing_information"][0])
             self.assertIn(sections[index]["missing_information"][0], result["missing_information"])
+            self.assertEqual(sections[index]["review_items"][0]["category"], "evidence")
         self.assertEqual(sections[0]["content"], "generated 0")
         self.assertEqual(sections[4]["content"], "generated 4")
         self.assertEqual(sections[4]["sources"], [self.source])
@@ -1966,6 +2046,23 @@ class DraftExtractionWarningTests(unittest.TestCase):
         self.assertIn(self.warning, saved["missing_information"])
         self.assertEqual(saved["sections"][0]["content"], "확인된 회사명")
         self.assertEqual(result.data["download_url"], "/api/draft")
+        from app.services.llm.ljh.doc_draft_tool import _review_groups
+        groups = _review_groups(result.data["sections"], result.missing_information, None)
+        self.assertEqual(groups[0]["category"], "analysis")
+        self.assertEqual(groups[0]["items"][0]["message"], self.warning)
+
+    def test_same_named_fields_keep_independent_review_details(self):
+        from app.services.llm.ljh.doc_draft_tool import _review_groups
+
+        sections = [
+            {"field_label": "담당자", "missing_information": ["정보 확인"],
+             "review_items": [{"category": "information", "message": "정보 확인"}]},
+            {"field_label": "담당자", "missing_information": ["정보 확인"],
+             "review_items": [{"category": "information", "message": "정보 확인"}]},
+        ]
+        groups = _review_groups(sections, ["정보 확인"], None)
+        self.assertEqual(groups[0]["category"], "information")
+        self.assertEqual(len(groups[0]["items"]), 2)
 
     def test_all_unverified_fields_report_warning_without_claiming_no_form(self):
         from app.services.llm.ljh.doc_draft_models import CreateDraftInput

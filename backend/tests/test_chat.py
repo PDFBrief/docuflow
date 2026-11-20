@@ -114,6 +114,22 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(first["assistantMessage"]["role"], "assistant")
         self.assertEqual(len(self.client.get(self.path()).json()["messages"]), 2)
 
+    def test_draft_review_details_survive_history_and_are_not_cut_at_20000(self):
+        from app.services.llm.agent import DraftCreationReply
+
+        detail = "상세 확인 " * 4000
+        interaction = {"type": "draft_review", "groups": [{
+            "category": "analysis", "items": [{"fieldLabel": None, "message": detail}],
+        }]}
+        self.model.achat.return_value = DraftCreationReply("초안을 저장했습니다.", interaction)
+        reply = self.send().json()["assistantMessage"]
+        self.assertEqual(reply["content"], "초안을 저장했습니다.")
+        self.assertEqual(reply["interaction"], interaction)
+        restored = self.client.get(self.path()).json()["messages"][-1]
+        self.assertEqual(restored["interaction"], interaction)
+        self.owner = self.users[1]
+        self.assertEqual(self.client.get(self.path()).json()["messages"], [])
+
     def test_attachment_reference_survives_long_message_and_history(self):
         reference = f"첨부파일: 신청서.docx\n문서 ID: {uuid.uuid4()} / 버전 ID: {uuid.uuid4()}"
         content = "신청서 작성 요청 " * 200 + "\n" + reference

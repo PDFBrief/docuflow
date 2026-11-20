@@ -60,6 +60,13 @@ class AgentState(TypedDict, total=False):
     tools_exhausted: bool
 
 
+class DraftCreationReply(str):
+    def __new__(cls, content: str, interaction: dict):
+        instance = super().__new__(cls, content)
+        instance.interaction = interaction
+        return instance
+
+
 # When the model asks for more lookups than allowed, it answers from what it has.
 TOOL_LIMIT_NOTE = (
     "도구 조회 한도에 도달해 더 이상 조회할 수 없습니다. 지금까지의 조회 결과만 근거로 "
@@ -864,15 +871,48 @@ class AgentLLM:
                     if result.status == "error":
                         assert result.error is not None
                         answer = result.error.message
+                        interaction = None
                     else:
                         lines = []
+                        interaction = None
                         if result.data.get("draft_id"):
                             lines.append("신청서 초안을 저장했습니다.")
                             if result.data.get("download_url"):
                                 lines.append(
                                     f"[초안 파일 다운로드]({result.data['download_url']})"
                                 )
-                        lines.extend(result.missing_information)
+                            else:
+                                lines.append(
+                                    result.data.get("file_warning")
+                                    or "초안 파일은 생성하지 못했습니다."
+                                )
+                            if result.missing_information:
+                                from app.services.llm.ljh.doc_draft_tool import _review_groups
+
+                                lines.append("일부 내용을 확인해야 합니다. 아래에서 상세 내역을 확인해 주세요.")
+                                interaction = {
+                                    "type": "draft_review",
+                                    "groups": _review_groups(
+                                        result.data.get("sections", []),
+                                        result.missing_information,
+                                        result.data.get("file_warning"),
+                                    ),
+                                }
+                        else:
+                            warning_count = result.data.get("form_analysis_warning_count", 0)
+                            if warning_count and warning_count <= len(result.missing_information):
+                                from app.services.llm.ljh.doc_draft_tool import _review_groups
+
+                                lines.extend(result.missing_information[:-warning_count])
+                                lines.append("신청서 분석 상세 내역을 아래에서 확인해 주세요.")
+                                interaction = {
+                                    "type": "draft_review",
+                                    "groups": _review_groups(
+                                        [], result.missing_information[-warning_count:], None
+                                    ),
+                                }
+                            else:
+                                lines.extend(result.missing_information)
                         candidates = result.data.get("form_candidates", [])
                         if candidates and not result.data.get("draft_id"):
                             lines.extend(
@@ -882,7 +922,7 @@ class AgentLLM:
                                 "사용할 신청서 파일을 첨부해 다시 요청해 주세요."
                             )
                         answer = (
-                            "\n".join(lines) or "초안 생성 결과를 확인하지 못했습니다."
+                            "\n\n".join(lines) or "초안 생성 결과를 확인하지 못했습니다."
                         )
                     diagnostic(
                         "agent_finished",
@@ -892,7 +932,7 @@ class AgentLLM:
                         answer_characters=len(answer),
                         workflow="draft_create",
                     )
-                    return answer
+                    return DraftCreationReply(answer, interaction) if interaction else answer
                 if plan.intent == "draft_create":
                     return "초안 생성 요청을 확인하지 못했습니다. 작성할 신청서와 함께 다시 요청해 주세요."
                 if "create_document_draft" in registry:
