@@ -1,12 +1,13 @@
 import json
 import importlib.util
+import os
 import sys
 import unittest
 from pathlib import Path
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 
@@ -441,22 +442,21 @@ class FormFieldExtractionTests(unittest.TestCase):
         self.assertEqual(requests[0][0]["rows"], [["항목 0", ""]])
         self.assertNotIn("content", requests[0][0])
 
-    def test_single_oversized_block_has_actionable_form_error(self):
+    def test_single_oversized_block_is_reported_without_model_call(self):
         self.state["form_blocks"][0]["content"] = "설명 " * 1000
         self.llm.context = 4096
 
         with patch(
             "app.services.llm.ljh.doc_draft_workflow.get_agent_llm",
             return_value=self.llm,
-        ):
-            with self.assertRaises(ToolFailure) as raised:
-                extract_form_fields_node(self.state)
+        ), patch("app.services.llm.ljh.doc_draft_workflow.httpx.Client") as client:
+            result = extract_form_fields_node(self.state)
 
-        self.assertEqual(raised.exception.result.error.code, "result_too_large")
-        self.assertIn("신청서", raised.exception.result.error.message)
-        self.assertIn("나누어 업로드", raised.exception.result.error.message)
+        self.assertEqual(result["form_field_extraction_status"], "no_fields")
+        self.assertIn("입력이 분석 한도를 초과", result["form_extraction_warnings"][0])
+        client.assert_not_called()
 
-    def test_oversized_table_row_context_still_returns_size_error(self):
+    def test_oversized_table_row_is_excluded_without_model_call(self):
         self.state["form_blocks"][0].update(
             block_type="table",
             table_data={"rows": [["설명 " * 1000, "", "회사명", ""]]},
@@ -469,10 +469,10 @@ class FormFieldExtractionTests(unittest.TestCase):
         ), patch(
             "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
         ) as client:
-            with self.assertRaises(ToolFailure) as raised:
-                extract_form_fields_node(self.state)
+            result = extract_form_fields_node(self.state)
 
-        self.assertEqual(raised.exception.result.error.code, "result_too_large")
+        self.assertEqual(result["form_field_extraction_status"], "no_fields")
+        self.assertIn("해당 행 전체", result["form_extraction_warnings"][0])
         client.assert_not_called()
 
     def test_chunk_cannot_cite_a_block_from_another_chunk(self):
@@ -797,7 +797,7 @@ class FormFieldExtractionTests(unittest.TestCase):
         self.assertIn('"chunk": "1/1"', output)
         self.assertNotIn(private_value, output)
 
-    def test_output_limited_model_response_returns_form_size_error(self):
+    def test_output_limited_model_response_reports_unreadable_block(self):
         self.llm.context = 4096
         private_value = "PRIVATE-CONTENT"
         self.state["form_blocks"][0]["content"] = private_value
@@ -819,11 +819,10 @@ class FormFieldExtractionTests(unittest.TestCase):
         with self.assertLogs(
             "app.services.llm.ljh.doc_draft_workflow", level="ERROR"
         ) as captured:
-            with self.assertRaises(ToolFailure) as raised:
-                self.run_extraction([field], done_reason="length")
+            result = self.run_extraction([field], done_reason="length")
 
-        self.assertEqual(raised.exception.result.error.code, "result_too_large")
-        self.assertIn("더 작게 나누어", raised.exception.result.error.message)
+        self.assertEqual(result["form_field_extraction_status"], "no_fields")
+        self.assertIn("출력 한도에서 잘려", result["form_extraction_warnings"][0])
         output = "\n".join(captured.output)
         self.assertIn("refinement_depth=0 stop_reason=unsplittable", output)
         self.assertIn('"block_type": "paragraph"', output)
@@ -848,9 +847,9 @@ class FormFieldExtractionTests(unittest.TestCase):
         with self.assertLogs(
             "app.services.llm.ljh.doc_draft_workflow", level="ERROR"
         ) as captured:
-            with self.assertRaises(ToolFailure):
-                self.run_extraction([], done_reason="length")
+            result = self.run_extraction([], done_reason="length")
 
+        self.assertIn("해당 행 전체", result["form_extraction_warnings"][0])
         output = "\n".join(captured.output)
         self.assertIn("stop_reason=unsplittable", output)
         self.assertIn('"block_type": "table"', output)
@@ -971,12 +970,11 @@ class FormFieldExtractionTests(unittest.TestCase):
             "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
             side_effect=client_factory,
         ):
-            with self.assertRaises(ToolFailure) as raised:
-                extract_form_fields_node(self.state)
+            result = extract_form_fields_node(self.state)
 
         self.assertEqual(limits, [512, 1024])
-        self.assertEqual(raised.exception.result.error.code, "result_too_large")
-        self.assertIn("재시도해도", raised.exception.result.error.message)
+        self.assertEqual(result["form_field_extraction_status"], "no_fields")
+        self.assertIn("출력 한도에서 잘려", result["form_extraction_warnings"][0])
         output = "\n".join(captured.output)
         self.assertIn("retry_stop=retry_exhausted", output)
         self.assertIn("max_output_tokens=1024", output)
@@ -1019,11 +1017,11 @@ class FormFieldExtractionTests(unittest.TestCase):
                     "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
                     side_effect=client_factory,
                 ):
-                    with self.assertRaises(ToolFailure) as raised:
-                        extract_form_fields_node(self.state)
+                    result = extract_form_fields_node(self.state)
 
                 self.assertEqual(len(requests), 1)
-                self.assertEqual(raised.exception.result.error.code, "result_too_large")
+                self.assertEqual(result["form_field_extraction_status"], "no_fields")
+                self.assertTrue(result["form_extraction_warnings"])
                 self.assertIn(f"retry_stop={expected_stop}", "\n".join(captured.output))
 
     def test_output_retry_is_limited_by_remaining_context(self):
@@ -1061,7 +1059,7 @@ class FormFieldExtractionTests(unittest.TestCase):
         self.assertEqual(limits, [512, 620])
         self.assertEqual(result["form_field_extraction_status"], "no_fields")
 
-    def test_output_limited_single_row_splits_columns_with_full_row_context(self):
+    def test_output_limited_single_row_splits_columns_with_bounded_context(self):
         row = ["회사명", "", "대표자", "", "주소", "", "비고"]
         rows = [["참고"] for _ in range(7)]
         rows[4] = row
@@ -1095,7 +1093,12 @@ class FormFieldExtractionTests(unittest.TestCase):
             )
             fields = []
             if target_in_range and not limited:
-                self.assertEqual(block["rows"], [row])
+                offset = block["column_offset"]
+                self.assertEqual(
+                    block["rows"][0],
+                    row[max(0, start - 1):min(len(row), end + 1)],
+                )
+                self.assertEqual(offset, max(0, start - 1))
                 fields = [
                     {
                         "label": row[column - 1],
@@ -1146,10 +1149,73 @@ class FormFieldExtractionTests(unittest.TestCase):
         )
         column_requests = [block for block in requests if "column_start" in block]
         self.assertTrue(column_requests)
-        self.assertTrue(all(block["rows"] == [row] for block in column_requests))
+        self.assertTrue(all(
+            block["rows"][0] == row[
+                block["column_offset"]:min(len(row), block["column_end"] + 1)
+            ]
+            for block in column_requests
+        ))
         self.assertTrue(
             any(block["column_start"] == 0 and block["column_end"] == 3 for block in column_requests)
         )
+
+    def test_exhausted_column_quarantines_its_row_but_keeps_another_row(self):
+        self.llm.context = 4096
+        self.state["form_blocks"][0].update(
+            block_type="table",
+            table_data={"rows": [["Good label", ""], ["", "Unsafe", *([""] * 22)]]},
+            source_locator={"table_index": 0},
+        )
+        real_client = httpx.Client
+        requests = []
+
+        def respond(request):
+            payload = json.loads(request.content)
+            prompt = payload["messages"][1]["content"]
+            block = json.loads(prompt.split("신청서 블록:\n", 1)[1])["blocks"][0]
+            row = block["row_offset"]
+            start = block.get("column_start", 0)
+            end = block.get("column_end", 24)
+            limit = payload["options"]["num_predict"]
+            requests.append((row, start, end, limit))
+            limited = len(block["rows"]) > 1 or (
+                row == 1 and (end - start > 1 or start == 1)
+            )
+            fields = []
+            if not limited and row == 0:
+                fields = [
+                    {"label": "Good label", "value_status": "blank",
+                     "source_block_indexes": [0], "target_block_index": 0,
+                     "target_row": 0, "target_column": 1},
+                    {"label": "Unlocated", "value_status": "blank",
+                     "source_block_indexes": [0]},
+                ]
+            elif not limited and row == 1 and start == 0:
+                fields = [{
+                    "label": "Unsafe", "value_status": "blank",
+                    "source_block_indexes": [0], "target_block_index": 0,
+                    "target_row": 1, "target_column": 0,
+                }]
+            return httpx.Response(200, json={
+                "done": True, "done_reason": "length" if limited else "stop",
+                "prompt_eval_count": 500, "eval_count": limit if limited else 50,
+                "message": {"content": json.dumps({"fields": fields})},
+            })
+
+        def client_factory(**kwargs):
+            return real_client(**kwargs, transport=httpx.MockTransport(respond))
+
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="WARNING"), patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm
+        ), patch("app.services.llm.ljh.doc_draft_workflow.httpx.Client", side_effect=client_factory):
+            result = extract_form_fields_node(self.state)
+
+        self.assertEqual([field["field_label"] for field in result["form_fields"]], ["Good label"])
+        self.assertEqual(result["form_fields"][0]["fill_target"]["row"], 0)
+        self.assertTrue(any("해당 행 전체" in item for item in result["form_extraction_warnings"]))
+        self.assertTrue(any("Unlocated" in item for item in result["form_extraction_warnings"]))
+        self.assertEqual([r[3] for r in requests if r[:3] == (1, 1, 2)], [512, 1024])
+        self.assertFalse(any(row == 1 and start >= 2 for row, start, _, _ in requests))
 
     def test_column_fragment_rejects_fields_without_owned_cell(self):
         self.state["form_blocks"][0].update(
@@ -1275,9 +1341,9 @@ class FormFieldExtractionTests(unittest.TestCase):
         with self.assertLogs(
             "app.services.llm.ljh.doc_draft_workflow", level="ERROR"
         ) as captured:
-            with self.assertRaises(ToolFailure):
-                self.run_extraction([], done_reason="length")
+            result = self.run_extraction([], done_reason="length")
 
+        self.assertEqual(result["form_field_extraction_status"], "no_fields")
         output = "\n".join(captured.output)
         self.assertIn("refinement_depth=4 stop_reason=refinement_limit", output)
         self.assertIn('"line_count": 2', output)
@@ -1651,6 +1717,127 @@ class DraftGenerationBatchTests(unittest.TestCase):
             [f"Field {index:03d}" for index in range(5)],
         )
 
+    def test_invalid_evidence_skips_only_affected_items_across_batches(self):
+        from docx import Document as DocxDocument
+        from tempfile import TemporaryDirectory
+
+        real_client = httpx.Client
+        state = self.fields_state(5)
+        state["field_evidence"][2] = []
+        state["form_fields"][3]["value_status"] = "filled"
+        state["form_fields"][3]["existing_value"] = "Existing value"
+        for index, field in enumerate(state["form_fields"]):
+            field["fill_target"] = {
+                "kind": "table_cell", "row": index, "column": 1,
+                "source_locator": {"table_index": 0},
+            }
+        returned_indexes = [[0], [0, 3], [0], [-1], [0]]
+
+        def respond(request):
+            payload = json.loads(request.content)
+            prompt = json.loads(payload["messages"][1]["content"])
+            sections = []
+            for field in prompt["fields"]:
+                index = int(field["label"].split()[-1])
+                sections.append({
+                    "content": f"generated {index}",
+                    "evidence_indexes": returned_indexes[index],
+                    "missing_information": [],
+                })
+            return httpx.Response(200, json={
+                "done": True, "message": {"content": json.dumps({"sections": sections})},
+            })
+
+        with self.assertLogs(
+            "app.services.llm.ljh.doc_draft_workflow", level="WARNING"
+        ) as captured, patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(
+                **kwargs, transport=httpx.MockTransport(respond)
+            ),
+        ):
+            result = generate_grounded_sections_node(state)
+
+        sections = result["sections"]
+        self.assertEqual([section["position"] for section in sections], list(range(5)))
+        for index in (1, 2, 3):
+            self.assertEqual(sections[index]["content"], "")
+            self.assertIsNone(sections[index]["fill_target"])
+            self.assertEqual(sections[index]["sources"], [])
+            self.assertEqual(sections[index]["status"], "needs_input")
+            self.assertIn("근거 번호", sections[index]["missing_information"][0])
+            self.assertIn(sections[index]["missing_information"][0], result["missing_information"])
+        self.assertEqual(sections[0]["content"], "generated 0")
+        self.assertEqual(sections[4]["content"], "generated 4")
+        self.assertEqual(sections[4]["sources"], [self.source])
+        self.assertEqual(len(result["missing_information"]), 3)
+        self.assertEqual(len(captured.output), 3)
+        self.assertTrue(all("draft_section_generation_evidence_mismatch" in entry for entry in captured.output))
+        self.assertNotIn("generated", "\n".join(captured.output))
+
+        with TemporaryDirectory() as directory:
+            template = Path(directory) / "application.docx"
+            original = DocxDocument()
+            original.add_table(rows=5, cols=2)
+            original.tables[0].cell(3, 1).text = "Existing value"
+            original.save(template)
+            saved_sections = [
+                {**section, "sources": [source.model_dump(mode="json") for source in section["sources"]]}
+                for section in sections
+            ]
+            data, _, _, _, applied = render_draft_file(template, "Draft", saved_sections)
+        rendered = DocxDocument(BytesIO(data))
+        self.assertEqual(applied, 2)
+        self.assertEqual(
+            [rendered.tables[0].cell(index, 1).text for index in range(5)],
+            ["generated 0", "", "", "Existing value", "generated 4"],
+        )
+
+    def test_all_invalid_evidence_produces_no_filled_file(self):
+        from docx import Document as DocxDocument
+        from tempfile import TemporaryDirectory
+
+        real_client = httpx.Client
+        state = self.fields_state(1)
+        state["form_fields"][0]["fill_target"] = {
+            "kind": "table_cell", "row": 0, "column": 1,
+            "source_locator": {"table_index": 0},
+        }
+
+        def respond(_request):
+            return httpx.Response(200, json={
+                "done": True, "message": {"content": json.dumps({
+                    "sections": [{"content": "unverified", "evidence_indexes": [1]}]
+                })},
+            })
+
+        with self.assertLogs(
+            "app.services.llm.ljh.doc_draft_workflow", level="WARNING"
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(
+                **kwargs, transport=httpx.MockTransport(respond)
+            ),
+        ):
+            result = generate_grounded_sections_node(state)
+
+        self.assertEqual(result["sections"][0]["content"], "")
+        self.assertTrue(result["missing_information"])
+        with TemporaryDirectory() as directory:
+            template = Path(directory) / "application.docx"
+            original = DocxDocument()
+            original.add_table(rows=1, cols=2)
+            original.save(template)
+            data, _, _, _, applied = render_draft_file(
+                template, "Draft", result["sections"]
+            )
+        self.assertEqual(applied, 0)
+        self.assertEqual(DocxDocument(BytesIO(data)).tables[0].cell(0, 1).text, "")
+
 
 class FormInputGuidanceTests(unittest.TestCase):
     def setUp(self):
@@ -1801,6 +1988,343 @@ class DraftExtractionWarningTests(unittest.TestCase):
         self.assertIn(self.warning, result.missing_information)
         self.assertIn("초안을 생성하지 않았습니다", result.missing_information[0])
         self.assertEqual(result.data["form_candidates"], [])
+
+
+class NativeHancomCoordinatesTests(unittest.TestCase):
+    def test_native_table_field_keeps_native_source_and_writable_cell(self):
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        native_id = uuid4()
+        helper.state["selected_form"]["name"] = "application.hwpx"
+        helper.state["form_blocks"][0].update(
+            block_type="table",
+            native_block_id=native_id,
+            block_id=native_id,
+            table_data={"rows": [["회사명", ""]], "writable_cells": [[0, 1]]},
+            source_locator={"section_index": 0, "table_index_in_section": 2},
+        )
+        field = {
+            "label": "회사명", "value_status": "blank",
+            "source_block_indexes": [0], "target_block_index": 0,
+            "target_row": 0, "target_column": 1,
+        }
+        result = helper.run_extraction([field])["form_fields"][0]
+        self.assertEqual(result["fill_target"]["source_locator"]["table_index_in_section"], 2)
+        self.assertIsNone(result["sources"][0].block_id)
+        self.assertEqual(result["sources"][0].native_block_id, native_id)
+        helper.state["form_blocks"][0]["table_data"]["writable_cells"] = []
+        result = helper.run_extraction([field])["form_fields"][0]
+        self.assertIsNone(result["fill_target"])
+
+    def test_native_prompt_limits_writable_cells_to_the_current_fragment(self):
+        from app.services.llm.ljh.doc_draft_workflow import _form_extraction_prompt
+
+        block = {
+            "block_index": 1, "block_type": "table", "row_offset": 1,
+            "rows": [["a", "", ""]], "column_start": 1, "column_end": 2,
+            "writable_cells": [[0, 1], [1, 0], [1, 1], [1, 2], [2, 1]],
+        }
+        prompt = _form_extraction_prompt([block], [])
+        data = json.loads(prompt.split("신청서 블록:\n", 1)[1])
+        self.assertEqual(data["blocks"][0]["writable_cells"], [[1, 1]])
+        self.assertEqual(data["blocks"][0]["column_offset"], 0)
+
+    def test_native_single_column_prompt_omits_distant_cells(self):
+        from app.services.llm.ljh.doc_draft_workflow import _form_extraction_prompt
+
+        row = [f"cell-{index}-" + "x" * 100 for index in range(24)]
+        row[12] = ""
+        block = {
+            "block_index": 3, "block_type": "table", "row_offset": 6,
+            "rows": [row], "column_start": 12, "column_end": 13,
+            "writable_cells": [[6, 12], [6, 20]],
+        }
+        prompt = _form_extraction_prompt([block], [])
+        fragment = json.loads(prompt.split("신청서 블록:\n", 1)[1])["blocks"][0]
+        self.assertEqual(fragment["column_offset"], 11)
+        self.assertEqual(fragment["rows"], [row[11:14]])
+        self.assertEqual(fragment["writable_cells"], [[6, 12]])
+        self.assertNotIn(row[0], prompt)
+        self.assertNotIn(row[23], prompt)
+
+    def test_large_input_row_splits_columns_without_mixing_other_blocks(self):
+        from app.services.llm.ljh.doc_draft_workflow import (
+            _chunk_form_prompt_blocks, _form_extraction_prompt,
+        )
+
+        row = [f"cell-{index}-" + "x" * 120 for index in range(24)]
+        blocks = [
+            {"block_index": 0, "block_type": "paragraph", "content": "other"},
+            {"block_index": 3, "block_type": "table", "row_offset": 6, "rows": [row]},
+        ]
+        chunks, oversized = _chunk_form_prompt_blocks(blocks, [], 2200)
+        self.assertEqual(oversized, [])
+        fragments = [chunk[0] for chunk in chunks if "column_start" in chunk[0]]
+        self.assertGreater(len(fragments), 1)
+        self.assertTrue(all(len(chunk) == 1 for chunk in chunks if "column_start" in chunk[0]))
+        self.assertTrue(all(len(_form_extraction_prompt(chunk, [])) <= 2200 for chunk in chunks))
+        covered = [
+            column for block in fragments
+            for column in range(block["column_start"], block["column_end"])
+        ]
+        self.assertEqual(covered, list(range(24)))
+
+    def test_column_fragment_rejects_label_outside_visible_context(self):
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        helper.state["form_blocks"][0].update(
+            block_type="table",
+            table_data={"rows": [[""] * 23 + ["Distant label"]]},
+        )
+        field = {
+            "label": "Distant label", "writing_rules": [],
+            "source_block_indexes": [0], "value_status": "blank",
+            "target_block_index": 0, "target_row": 0, "target_column": 0,
+        }
+        real_client = httpx.Client
+
+        def respond(request):
+            payload = json.loads(request.content)
+            prompt = payload["messages"][1]["content"]
+            block = json.loads(prompt.split("신청서 블록:\n", 1)[1])["blocks"][0]
+            limited = "column_start" not in block
+            fields = [field] if not limited and block["column_start"] == 0 else []
+            return httpx.Response(200, json={
+                "done": True, "done_reason": "length" if limited else "stop",
+                "message": {"content": json.dumps({"fields": fields})},
+            })
+
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="WARNING") as captured, patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=helper.llm
+        ), patch("app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+                 side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond))):
+            result = extract_form_fields_node(helper.state)
+
+        self.assertEqual(result["form_field_extraction_status"], "no_fields")
+        self.assertIn("target_kind=column_label", "\n".join(captured.output))
+        self.assertNotIn("Distant label", "\n".join(captured.output))
+
+    def test_inconsistent_filled_status_does_not_hide_a_verified_blank_target(self):
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        helper.state["selected_form"]["name"] = "application.hwpx"
+        helper.state["form_blocks"][0].update(
+            block_type="table", native_block_id=uuid4(),
+            table_data={"rows": [["회사명", ""]], "writable_cells": [[0, 1]]},
+            source_locator={"section_index": 0, "table_index_in_section": 0},
+        )
+        field = {
+            "label": "회사명", "value_status": "filled", "existing_value": None,
+            "source_block_indexes": [0], "target_block_index": 0,
+            "target_row": 0, "target_column": 1,
+        }
+        result = helper.run_extraction([field])["form_fields"][0]
+        self.assertEqual(result["value_status"], "unclear")
+        self.assertIsNotNone(result["fill_target"])
+
+    def test_merged_and_nested_cells_are_addressed_in_native_order(self):
+        from hwpx import HwpxDocument
+        from tempfile import TemporaryDirectory
+        from app.services.llm.ljh.doc_draft_hancom import native_form_tables
+
+        doc = HwpxDocument.new()
+        outer = doc.add_table(2, 3)
+        outer.cell(0, 0).set_text("회사명")
+        outer.merge_cells(0, 0, 0, 1)
+        outer.cell(1, 0).set_text("담당자")
+        inner = outer.cell(1, 2).add_table(1, 2)
+        inner.cell(0, 0).set_text("내부 항목")
+        doc.add_table(1, 2).cell(0, 0).set_text("다음 표")
+        output = BytesIO()
+        doc.save_to_stream(output)
+        tables, skipped = native_form_tables(output.getvalue(), ".hwpx")
+        self.assertEqual(skipped, 0)
+        self.assertEqual([table["table_index"] for table in tables], [0, 1, 2])
+        outer_data, inner_data = (table["table_data"] for table in tables[:2])
+        self.assertNotIn([0, 1], outer_data["writable_cells"])
+        self.assertNotIn([1, 2], outer_data["writable_cells"])
+        self.assertIn([1, 1], outer_data["writable_cells"])
+        self.assertIn([0, 1], inner_data["writable_cells"])
+        self.assertEqual(inner_data["rows"][0][0], "내부 항목")
+        with TemporaryDirectory() as directory:
+            template = Path(directory) / "application.hwpx"
+            template.write_bytes(output.getvalue())
+            target = {
+                "kind": "table_cell", "row": 0, "column": 1,
+                "source_locator": {"section_index": 0, "table_index_in_section": 1},
+            }
+            section = {"field_label": "내부 항목", "content": "값", "fill_target": target}
+            payload, _, _, _, applied = render_draft_file(template, "Draft", [section])
+            result = HwpxDocument.open(payload)
+            self.assertEqual(applied, 1)
+            self.assertEqual(result.tables[0].cell(1, 2).tables[0].cell(0, 1).text, "값")
+            self.assertEqual(result.tables[0].cell(0, 0).text, "회사명")
+            for row, column in ((0, 1), (1, 2)):
+                section["fill_target"] = {
+                    **target, "row": row, "column": column,
+                    "source_locator": {"section_index": 0, "table_index_in_section": 0},
+                }
+                with self.assertRaises(ToolFailure):
+                    render_draft_file(template, "Draft", [section])
+
+    def test_original_hwp_and_hwpx_cells_are_filled_without_overwriting_other_cells(self):
+        from hwpx import HwpxDocument
+        from tempfile import TemporaryDirectory
+        from app.services.llm.ljh.doc_draft_hancom import as_hwpx, native_form_tables
+
+        for suffix in (".hwp", ".hwpx"):
+            with self.subTest(suffix=suffix), TemporaryDirectory() as directory:
+                template = Path(directory) / ("application" + suffix)
+                doc = HwpxDocument.new()
+                table = doc.add_table(1, 2)
+                table.cell(0, 0).set_text("회사명")
+                doc.save_to_path(template, fallback="error")
+                original = template.read_bytes()
+                tables, skipped = native_form_tables(original, suffix)
+                self.assertEqual(skipped, 0)
+                self.assertIn([0, 1], tables[0]["table_data"]["writable_cells"])
+                target = {
+                    "kind": "table_cell", "row": 0, "column": 1,
+                    "source_locator": {"section_index": 0, "table_index_in_section": 0},
+                }
+                section = {"field_label": "회사명", "content": "가나다\n둘째 줄\n마지막 줄", "fill_target": target}
+                payload, _, actual_suffix, _, applied = render_draft_file(template, "Draft", [section])
+                self.assertEqual((actual_suffix, applied), (suffix, 1))
+                self.assertEqual(template.read_bytes(), original)
+                if suffix == ".hwp":
+                    self.assertTrue(payload.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"))
+                reopened = HwpxDocument.open(as_hwpx(payload, suffix))
+                self.assertEqual(reopened.tables[0].cell(0, 0).text.strip(), "회사명")
+                self.assertEqual(reopened.tables[0].cell(0, 1).text.strip(), "가나다\n둘째 줄\n마지막 줄")
+                section["fill_target"] = {**target, "column": 0}
+                with self.assertRaises(ToolFailure):
+                    render_draft_file(template, "Draft", [section])
+
+    @unittest.skipUnless(os.getenv("RUN_DB_TESTS") == "1", "Requires local PostgreSQL")
+    def test_native_block_persistence_and_file_creation(self):
+        import hashlib
+        from tempfile import TemporaryDirectory
+        from hwpx import HwpxDocument
+        from sqlalchemy import insert, select
+        from sqlalchemy.orm import sessionmaker
+        from app.database import get_engine
+        from app.models import (
+            Announcement, Document, DocumentBlock, DocumentVersion, DraftSectionSource,
+            Folder, NativeFormBlock, Preparation, User,
+        )
+        from app.services.llm.ljh.doc_draft_persistence import (
+            create_draft_file_node, persist_draft_node,
+        )
+        from app.services.llm.ljh.doc_draft_workflow import load_selected_form_node
+
+        user, folder, prep, doc_id, version_id, block_id = [uuid4() for _ in range(6)]
+        notice = "NATIVE_TEST_" + uuid4().hex
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        helper.state["context"] = helper.state["context"].model_copy(
+            update={"user_id": user, "announcement_id": notice}
+        )
+        connection = get_engine().connect()
+        transaction = connection.begin()
+        try:
+            with TemporaryDirectory() as directory:
+                root = Path(directory)
+                template = root / "original.hwpx"
+                document = HwpxDocument.new()
+                table = document.add_table(1, 2)
+                table.cell(0, 0).set_text("회사명")
+                document.save_to_path(template)
+                before = template.read_bytes()
+                connection.execute(insert(User).values(id=user, username="native-" + user.hex, password_hash="test"))
+                connection.execute(insert(Announcement).values(id=notice, title="Native form test"))
+                root_folder = connection.scalar(
+                    select(Folder.id).where(Folder.owner_id == user, Folder.parent_id.is_(None))
+                )
+                connection.execute(insert(Folder).values(id=folder, owner_id=user, parent_id=root_folder, name="Test"))
+                connection.execute(insert(Preparation).values(id=prep, owner_id=user, folder_id=folder, announcement_id=notice))
+                connection.execute(insert(Document).values(
+                    id=doc_id, owner_id=user, folder_id=folder, preparation_id=prep,
+                    source_type="user_upload", name="original.hwpx", relative_path="original.hwpx",
+                ))
+                connection.execute(insert(DocumentVersion).values(
+                    id=version_id, document_id=doc_id, version_number=1,
+                    sha256=hashlib.sha256(before).hexdigest(), storage_key="original.hwpx",
+                    mime_type="application/vnd.hancom.hwpx", byte_size=len(before),
+                    is_current=True, extraction_status="completed",
+                ))
+                connection.execute(insert(DocumentBlock).values(
+                    id=block_id, version_id=version_id, block_index=0,
+                    block_type="table", content="PDF coordinates",
+                    table_data={"rows": [["회사명", ""]]}, source_locator={},
+                    extraction_method="direct",
+                ))
+                factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint", expire_on_commit=False)
+                scope = SimpleNamespace(id=prep, folder_id=folder)
+                with patch("app.database.get_session_factory", return_value=factory), patch(
+                    "app.services.llm.ljh.doc_draft_workflow._require_current_scope", return_value=scope
+                ), patch(
+                    "app.services.llm.ljh.doc_draft_persistence._require_current_scope", return_value=scope
+                ), patch(
+                    "app.services.document_readiness.completed_embedding_version_ids", return_value={version_id}
+                ), patch("app.services.notice_store.storage_path", side_effect=lambda key: root / key):
+                    load_state = {"context": helper.state["context"], "form_document_id": doc_id}
+                    loaded = load_selected_form_node(load_state)
+                    again = load_selected_form_node(load_state)
+                    native = loaded["form_blocks"][0]
+                    self.assertEqual(native["native_block_id"], again["form_blocks"][0]["native_block_id"])
+                    self.assertEqual(
+                        connection.scalar(select(NativeFormBlock.id).where(NativeFormBlock.version_id == version_id)),
+                        native["native_block_id"],
+                    )
+                    self.assertEqual(
+                        connection.scalar(select(DocumentBlock.id).where(DocumentBlock.version_id == version_id)),
+                        block_id,
+                    )
+                    helper.state.update(loaded)
+                    extracted = helper.run_extraction([{
+                        "label": "회사명", "value_status": "blank",
+                        "source_block_indexes": [native["block_index"]],
+                        "target_block_index": native["block_index"],
+                        "target_row": 0, "target_column": 1,
+                    }])
+                    field = extracted["form_fields"][0]
+                    sections = [{
+                        "field_key": field["field_key"], "field_label": field["field_label"],
+                        "position": 0, "writing_rules": {}, "value_status": "blank",
+                        "fill_target": field["fill_target"], "content": "가나다",
+                        "sources": field["sources"], "missing_information": [], "status": "generated",
+                    }]
+                    saved = persist_draft_node(helper.state["context"], {
+                        "preparation_id": prep, "selected_form": loaded["selected_form"],
+                        "sections": sections, "missing_information": [],
+                    })
+                    foreign_source = field["sources"][0].model_copy(update={"version_id": uuid4()})
+                    with self.assertRaises(ToolFailure):
+                        persist_draft_node(
+                            helper.state["context"].model_copy(update={"request_id": uuid4()}),
+                            {
+                                "preparation_id": prep, "selected_form": loaded["selected_form"],
+                                "sections": [{**sections[0], "sources": [foreign_source]}],
+                                "missing_information": [],
+                            },
+                        )
+                    stored_source = connection.execute(
+                        select(DraftSectionSource).where(DraftSectionSource.version_id == version_id)
+                    ).first()
+                    self.assertEqual(stored_source.native_block_id, native["native_block_id"])
+                    output = create_draft_file_node(helper.state["context"], UUID(saved["draft_id"]), saved["sections"])
+                    generated = connection.execute(
+                        select(DocumentVersion.storage_key).where(
+                            DocumentVersion.document_id == UUID(output["output_document_id"]),
+                            DocumentVersion.is_current.is_(True),
+                        )
+                    ).scalar_one()
+                    filled = HwpxDocument.open(root / generated)
+                    self.assertEqual(filled.tables[0].cell(0, 1).text, "가나다")
+                    self.assertEqual(template.read_bytes(), before)
+        finally:
+            transaction.rollback()
+            connection.close()
 
 
 class DraftDocxTests(unittest.TestCase):

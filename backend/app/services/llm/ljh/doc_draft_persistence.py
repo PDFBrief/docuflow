@@ -23,6 +23,7 @@ def persist_draft_node(context: AgentContext, result: DraftWorkflowState) -> dic
         Document,
         DocumentBlock,
         DocumentVersion,
+        NativeFormBlock,
         Draft,
         DraftRevision,
         DraftSection,
@@ -112,18 +113,22 @@ def persist_draft_node(context: AgentContext, result: DraftWorkflowState) -> dic
         }
         for section in result["sections"]:
             for source in section["sources"]:
-                if source.block_id is None:
+                if (source.block_id is None) == (source.native_block_id is None):
                     raise ToolFailure(
                         "unavailable",
                         "출처 위치가 없어 초안을 안전하게 저장할 수 없습니다.",
                     )
+                if source.native_block_id is not None and source.source_type != "template":
+                    raise ToolFailure("permission_denied", "한글 원본 좌표는 신청서 출처로만 사용할 수 있습니다.")
+                block_model = NativeFormBlock if source.native_block_id else DocumentBlock
+                block_id = source.native_block_id or source.block_id
                 source_row = db.execute(
                     select(Document, DocumentVersion)
                     .join(DocumentVersion, DocumentVersion.document_id == Document.id)
                     .join(
-                        DocumentBlock,
-                        (DocumentBlock.version_id == DocumentVersion.id)
-                        & (DocumentBlock.id == source.block_id),
+                        block_model,
+                        (block_model.version_id == DocumentVersion.id)
+                        & (block_model.id == block_id),
                     )
                     .where(
                         Document.id == source.document_id,
@@ -237,6 +242,7 @@ def persist_draft_node(context: AgentContext, result: DraftWorkflowState) -> dic
                     section_id=section_models[section["field_key"]].id,
                     version_id=source.version_id,
                     block_id=source.block_id,
+                    native_block_id=source.native_block_id,
                     source_type=source_type,
                     excerpt=source.excerpt,
                 )
@@ -305,7 +311,13 @@ def create_draft_file_node(
         title = draft.title
         output_id = draft.output_document_id
         revision = draft.revision
+        form_version_id = form_version.id
+        form_checksum = form_version.sha256
 
+    if template_path.suffix.lower() in {".hwp", ".hwpx"} and (
+        hashlib.sha256(template_path.read_bytes()).hexdigest() != form_checksum
+    ):
+        raise ToolFailure("revision_conflict", "신청서 원본이 저장된 버전과 일치하지 않습니다.")
     content, full_text, suffix, mime_type, applied = render_draft_file(
         template_path, title, sections
     )
@@ -333,6 +345,16 @@ def create_draft_file_node(
             )
             if draft is None:
                 raise ToolFailure("not_found", "??? ??? ?? ? ????.")
+            current_form = db.scalar(
+                select(DocumentVersion)
+                .where(DocumentVersion.id == form_version_id, DocumentVersion.is_current.is_(True))
+                .with_for_update()
+            )
+            if (
+                draft.revision != revision or draft.form_version_id != form_version_id
+                or current_form is None or current_form.sha256 != form_checksum
+            ):
+                raise ToolFailure("revision_conflict", "파일 생성 중 초안 또는 신청서가 변경되었습니다.")
 
             generated = None
             existing_version = None
