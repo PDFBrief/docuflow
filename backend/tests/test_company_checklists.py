@@ -108,16 +108,35 @@ class EligibilityTests(unittest.TestCase):
         candidates = checklists.requirement_candidates(requirements, {"p1": {"document": "a.pdf", "page": 2}})
         # The same quote twice is one candidate; an invalid requirement is none.
         self.assertEqual([c["quote"] for c in candidates], ["2) 조건 B를 갖춘 기업", "지원금 100만원", "C에 해당하는 기업 제외"])
-        self.assertEqual(candidates[0]["evidence"], [{"text": "B 보유", "document": "a.pdf", "page": 2}])
+        self.assertEqual(candidates[0]["evidence"], [{"text": "B 보유", "document": "a.pdf", "page": 2, "status": "partial"}])
         def classify(payload):
             return {"classifications": [
                 {"item_id": "R1", "role": "required", "title": "B 보유 기업"},
-                {"item_id": "R2", "role": "other", "title": "지원금"},
+                {"item_id": "R2", "role": "document", "title": "지원금"},
                 {"item_id": "R3", "role": "exclusion", "title": "C 해당 제외"}]}
         criteria = run(checklists.classify_requirements(candidates, ask=answering(classify)))
-        self.assertEqual(criteria, [
-            {"title": "B 보유 기업", "criterion": "2) 조건 B를 갖춘 기업", "condition_type": "required"},
-            {"title": "C 해당 제외", "criterion": "C에 해당하는 기업 제외", "condition_type": "exclusion"}])
+        # A document to submit is not a condition: the submission checklist covers it.
+        self.assertEqual([(c["title"], c["criterion"], c["condition_type"], c["quotes"]) for c in criteria], [
+            ("B 보유 기업", "2) 조건 B를 갖춘 기업", "required", ["2) 조건 B를 갖춘 기업"]),
+            ("C 해당 제외", "C에 해당하는 기업 제외", "exclusion", ["C에 해당하는 기업 제외"])])
+
+    def test_exclusions_listed_in_one_paragraph_are_one_condition(self):
+        def c(title, kind, paragraph):
+            return {"title": title, "criterion": title + " 원문", "condition_type": kind, "quotes": [title + " 원문"], "paragraph": paragraph}
+        merged = checklists.group_exclusions([c("A업", "exclusion", "n1"), c("조건", "required", "n1"), c("B업", "exclusion", "n1"),
+                                              c("C업", "exclusion", "n1"), c("D업", "exclusion", "n1"), c("E", "exclusion", "n2")])
+        self.assertEqual([m["title"] for m in merged], ["A업, B업, C업 외 1개", "조건", "E"])
+        self.assertEqual(merged[0]["quotes"], ["A업 원문", "B업 원문", "C업 원문", "D업 원문"])
+
+    def test_not_met_needs_evidence_verified_for_the_requirement(self):
+        def item(status):
+            return {"id": "Q1", "title": "t", "criterion": "c", "condition_type": "exclusion",
+                    "evidence": [{"id": "Q1-1", "text": "e", "document": None, "page": None, "status": status}]}
+        judged = {"item_id": "Q1", "verdict": "not_met", "evidence_ids": ["Q1-1"], "reason": "해당함"}
+        self.assertEqual(checklists.settle_eligibility(item("partial"), judged)["verdict"], "unknown")
+        self.assertEqual(checklists.settle_eligibility(item("supported"), judged)["verdict"], "not_met")
+        met = {**judged, "verdict": "met"}
+        self.assertEqual(checklists.settle_eligibility(item("partial"), met)["verdict"], "met")
 
     def test_repeated_classification_leaves_the_requirement_out(self):
         candidates = [{"id": "R1", "quote": "조건 A", "title": "", "evidence": []}]
@@ -292,7 +311,7 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(extracted, [2])
         self.assertEqual(judged, [3])
         self.assertEqual((len(notice), len(cached)), (1, 1))
-        self.assertEqual(len(repository.searches), 6)   # every criterion searched in A, both calls
+        self.assertEqual(repository.searches, [])   # no search: only evidence A verified is used
         self.assertEqual(first["eligibility_summary"], second["eligibility_summary"])
         self.assertIn("조건 3개 중", first["summary_for_user"])
 
@@ -327,7 +346,7 @@ class ToolTests(unittest.TestCase):
             run(tools.get_eligibility_table("owner-1"))
         self.assertEqual(classified, [2])
         self.assertEqual(judged[0][0]["evidence"][0]["text"], "A 충족 근거")   # A's own evidence
-        self.assertEqual(repository.searches, ["B 조건 B"] * 2)                 # search only for B, each call
+        self.assertEqual(repository.searches, [])                               # B stays without evidence
         self.assertIn("판정한 조건: A, B.", result["summary_for_user"])
 
     def test_no_criteria_in_the_notice_gives_a_sentence_not_an_empty_table(self):

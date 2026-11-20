@@ -613,12 +613,14 @@ class InformationRetrievalTools:
         criteria, stored = await self._eligibility_criteria(owner_id, inputs)
         evidence = []
         for criterion in criteria:
-            # What A verified for this requirement first; a search only when A kept nothing.
-            found = stored.get(checklists.letters(criterion["criterion"])) or []
-            if not found:
-                rows = await self.company_repository.search(
-                    owner_id=owner_id, query=checklists.criterion_query(criterion), limit=3, include_pending=True)
-                found = checklists.company_evidence(rows)
+            # Only what company A found and verified for these requirements: a search by the
+            # condition's words returned unrelated passages that the model then "judged".
+            found, seen = [], set()
+            for quote in criterion.get("quotes") or [criterion["criterion"]]:
+                for item in stored.get(checklists.letters(quote)) or []:
+                    if item["text"] not in seen:
+                        seen.add(item["text"])
+                        found.append(item)
             evidence.append(found[:checklists.EVIDENCE_PER_ITEM])
         items = checklists.eligibility_items(criteria, evidence)
         payload = {"ok": True, "document_id": inputs["document_id"], "document_status": inputs["document_status"],
