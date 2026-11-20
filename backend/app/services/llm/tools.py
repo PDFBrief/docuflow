@@ -93,10 +93,11 @@ class AgentTool:
         if not isinstance(result, ToolResult):
             raise TypeError("Tool handlers must return ToolResult.")
         content = result.model_dump_json()
-        if len(content) > 20000:
-            content = ToolResult.failure(
-                "result_too_large", "결과가 너무 큽니다. 조회 범위를 줄여주세요."
-            ).model_dump_json()
+        # if len(content) > 20000:
+        #     content = ToolResult.failure(
+        #         "result_too_large", "결과가 너무 큽니다. 조회 범위를 줄여주세요."
+        #     ).model_dump_json()
+        log.info("Content length: %d", len(content))
         return content
 
     def _unexpected_error(self) -> str:
