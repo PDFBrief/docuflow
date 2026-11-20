@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
+import Markdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import type { Doc } from '../../types/workspace'
 import { Button } from '../../components/common/Button'
 import { fetchCompanyInformation, prepareCompanyInformation, stopCompanyInformation, fetchCompanyInformationResult, companyInformationResultUrl } from '../../services/preparations'
@@ -54,6 +56,12 @@ export function CompanyInformationPanel({ noticeId, documents, uploading, proces
   const counts = status?.requirementCounts
   // While a round runs, the newest saved round is what the screen and a draft use.
   const savedDuringRun = busy && status?.readyForDraft ? status.availableDocumentId : null
+  // One document is shown at a time, below the whole panel (text and buttons) so it gets the full width.
+  const viewerLabel = !result ? null
+    : savedDuringRun && result.id === savedDuringRun ? '저장된 회사정보 문서'
+    : status?.resultDocumentId && result.id === status.resultDocumentId && status.partialResultAvailable ? '미완성 회사정보 문서'
+    : status?.resultDocumentId && result.id === status.resultDocumentId && status.status === 'ready' ? '회사정보 문서'
+    : null
   const stopNote = !busy && status?.untilComplete?.stopped ? stopReasons[status.untilComplete.stopped] : undefined
   const percent = status?.status === 'needs_review' ? 100 : status?.progress?.percent ?? (status?.status === 'ready' ? 100 : busy && status.status === 'running' ? undefined : 0)
   const progressLabel = status?.status === 'needs_review' ? '처리 종료 · 근거 확인 필요' : status?.progress?.label ?? labels[status?.status ?? 'not_created']
@@ -140,7 +148,6 @@ export function CompanyInformationPanel({ noticeId, documents, uploading, proces
           {loadingResult ? '불러오는 중…' : '저장된 결과 보기'}
         </Button>
       </div>}
-      {savedDuringRun && result?.id === savedDuringRun && <pre className="company-information-result" aria-label="저장된 회사정보 문서">{result.content}</pre>}
       {status?.error && <p>{status.error}</p>}
       {status?.partialResultAvailable && status.resultDocumentId && <div className="company-information-incomplete" role="status">
         <p>처리 종료 시점까지의 결과입니다. 미검증 후보가 포함될 수 있으며, 완성된 문서로 취급하지 않습니다.</p>
@@ -150,7 +157,6 @@ export function CompanyInformationPanel({ noticeId, documents, uploading, proces
           </Button>
           <a href={companyInformationResultUrl(noticeId, status.resultDocumentId) + '.md'}>미완성 문서 다운로드</a>
         </div>
-        {result?.id === status.resultDocumentId && <pre className="company-information-result" aria-label="미완성 회사정보 문서">{result.content}</pre>}
       </div>}
       {status?.status === 'ready' && status.resultDocumentId && <div className="company-information-result-actions">
         <Button className="explorer-button" onClick={() => { void showResult(status.resultDocumentId) }} disabled={loadingResult}>
@@ -158,7 +164,6 @@ export function CompanyInformationPanel({ noticeId, documents, uploading, proces
         </Button>
         <a href={companyInformationResultUrl(noticeId, status.resultDocumentId) + '.md'}>문서 다운로드</a>
       </div>}
-      {status?.status === 'ready' && status.resultDocumentId && result?.id === status.resultDocumentId && <pre className="company-information-result" aria-label="회사정보 문서">{result.content}</pre>}
       {processingDocuments > 0 && <p role="status">업로드한 문서 {processingDocuments}개를 분석하고 있습니다. 분석이 끝나면 회사정보를 준비할 수 있어요.</p>}
       {failedDocuments > 0 && <p>처리에 실패한 문서가 {failedDocuments}개 있습니다. 삭제하거나 다시 올린 뒤 준비해 주세요.</p>}
       {error && <p role="alert">{error}</p>}
@@ -175,5 +180,10 @@ export function CompanyInformationPanel({ noticeId, documents, uploading, proces
             끝까지 생성
           </Button>}
     </div>
+    {viewerLabel && result && <div className="company-information-result chat-markdown" role="document" aria-label={viewerLabel}>
+      <Markdown remarkPlugins={[remarkGfm]} skipHtml
+        components={{ a: ({ children, href }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> }}
+      >{result.content}</Markdown>
+    </div>}
   </section>
 }

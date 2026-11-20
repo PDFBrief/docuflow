@@ -13,6 +13,7 @@ COMPANY_TOOL_NAMES = (
     "get_missing_company_information",
     "get_eligibility_table",
     "get_submission_checklist",
+    "search_notice",
 )
 
 

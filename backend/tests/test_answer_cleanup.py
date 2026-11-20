@@ -67,3 +67,14 @@ def test_closing_offer_is_dropped_but_requests_and_greetings_are_kept():
         assert clean_answer(answer) == answer
     # The truncation notice is added after the offer is dropped.
     assert clean_answer("첫째입니다.\n필요하시면 말씀해 주세요.", truncated=True) == "첫째입니다.\n\n" + TRUNCATION_NOTICE
+
+
+def test_advice_to_use_a_tool_is_dropped():
+    answer = "업로드됨 3개입니다. 제출서류 확인 목록 툴을 활용하시면 됩니다."
+    assert clean_answer(answer) == "업로드됨 3개입니다."
+    assert clean_answer("자격 판정 도구를 사용해 보세요.\n충족 2개입니다.") == "충족 2개입니다."
+
+
+def test_search_status_is_shown_as_relevance_not_as_a_met_condition():
+    shown = for_model({"results": [{"verification_status": "verified"}]})
+    assert shown["results"][0]["verification_status"] == "공고 요구사항 관련 근거로 확인됨"

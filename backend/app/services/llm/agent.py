@@ -96,6 +96,7 @@ SYSTEM_PROMPT = (
     "도구 실행이 필요하면 정식 tool_calls를 사용하고 호출 JSON을 일반 답변으로 출력하지 마세요. "
     "검증 미완료를 자료 부재로 단정하지 마세요. "
     "근거 개수나 검증 상태 같은 처리 정보는 사용자가 묻지 않으면 답변에 쓰지 마세요. "
+    "검색 결과의 검증 상태는 근거가 공고 요구사항과 관련 있다는 뜻일 뿐이므로, 검색 결과만으로 자격 충족이나 준비 완료를 결론 내리지 마세요. "
     "검증 미완료는 시스템이 아직 확인하지 못한 것이므로 사용자에게 자료 제출을 요구하지 말고, 도구 결과에 안내 문장이 있으면 그 내용대로 안내하세요. "
     "답변에는 도구 이름, 함수 이름, 영문 상태 코드, 필드명, ID를 쓰지 마세요. "
     "사용자가 화면에서 직접 할 수 있는 행동만 안내하세요. "
@@ -189,6 +190,8 @@ VERIFICATION_REQUEST = re.compile(
 def route_information_request(plan: "RequestIntent", content: str,
                               can_check_submission: bool = False) -> "RequestIntent":
     """Never let a small model answer a non-draft information request from its own knowledge."""
+    if plan.intent == "notice_search" and (not plan.query or len(plan.query) < 2):
+        return plan.model_copy(update={"query": content.strip()[:300]})
     if plan.intent in ("company_search", "other") and VERIFICATION_REQUEST.search(content) \
             and not DRAFT_REQUEST.search(content):
         return plan.model_copy(update={"intent": "company_status", "query": None})
@@ -219,6 +222,41 @@ class AgentMessage(BaseModel):
     content: str = Field(min_length=1, max_length=20000)
 
 
+# What each tool lets the user do, in the user's words. Internal helpers have no entry
+# and are never listed; a tool that is not registered for this chat is not listed either.
+CAPABILITIES = {
+    "search_company_information": "올린 회사 자료에서 필요한 내용 찾기",
+    "get_missing_company_information": "공고 요구사항 중 회사 자료로 답하지 못한 항목 확인",
+    "get_company_information_status": "회사정보 준비 상태 확인",
+    "get_eligibility_table": "공고의 지원 자격 조건별 충족 여부 판정",
+    "get_submission_checklist": "공고가 요구한 제출서류와 올린 파일 비교",
+    "search_notice": "공고 원문에서 내용 찾기·요약",
+    "search_announcement": "공고 내용 찾기",
+    "get_announcement_detail": "공고 내용 찾기",
+    "create_document_draft": "공고 양식에 맞춘 신청서 초안 작성",
+    "get_draft": "작성한 초안 확인·수정",
+    "edit_draft": "작성한 초안 확인·수정",
+    "find_uploaded_documents": "올린 파일 찾기",
+    "replace_uploaded_document_text": "올린 문서의 특정 문구나 항목 값 바꾸기",
+}
+
+
+def capability_answer(registry) -> str:
+    labels = list(dict.fromkeys(CAPABILITIES[name] for name in registry if name in CAPABILITIES))
+    if not labels:
+        return "지금은 이 공고에 대해 사용할 수 있는 기능이 없습니다."
+    return ("이 공고의 신청 준비를 위해 다음을 도와드릴 수 있습니다.\n"
+            + "\n".join(f"- {label}" for label in labels)
+            + "\n\n원하는 작업을 문장으로 요청해 주세요.")
+
+
+# Intents whose tool takes the planned search words.
+SEARCH_INTENTS = {"company_search", "notice_search"}
+
+# Intents whose tool returns a finished answer; the model does not rewrite it.
+SERVER_ANSWERED = {"eligibility_check", "submission_checklist"}
+
+
 class RequestIntent(BaseModel):
     """A bounded intent classification, never arbitrary tool names or arguments."""
 
@@ -230,6 +268,8 @@ class RequestIntent(BaseModel):
         "eligibility_check",
         "submission_checklist",
         "conversation",
+        "capabilities",
+        "notice_search",
         "uploaded_document_edit",
         "draft_create",
         "other",
@@ -252,6 +292,10 @@ INTENT_PROMPT = (
     "submission_checklist: 이 공고에 내야 하는 제출서류가 무엇인지, 다 준비·업로드했는지, 빠진 서류가 있는지 묻는 요청. "
     "특정 서류나 자격 항목 하나의 내용·값을 묻는다면 company_search입니다. "
     "conversation: 인사·감사·당혹 표현·새 검색 대상 없는 답변 정정. "
+    "capabilities: 도우미가 할 수 있는 일이나 사용할 수 있는 기능·도구를 묻는 요청. "
+    "notice_search: 회사 자료가 아니라 공고 자체의 내용을 묻는 요청. 지원 내용, 일정, 신청 방법, 신청서 서식과 작성 항목, "
+    "평가 기준 등이며 query에는 공고에서 찾을 대상을 넣으세요. "
+    "현재 메시지에 조회 대상이 없으면 이전 대화의 대상을 가져와 검색어를 만들지 마세요. "
     "uploaded_document_edit: 사용자가 업로드한 파일에서 특정 문자열이나 이름을 바꿔 달라는 실행 요청. "
     "현재 사용자가 실제 변경을 명시적으로 지시한 긍정 요청만 실행 요청입니다. "
     "바꾸지 마·수정하지 마 등 금지 요청, 수정 방법 설명, 테스트 표·인용된 예시는 수정 실행이 아니며 conversation입니다. "
@@ -695,6 +739,7 @@ class AgentLLM:
                 "company_status": "get_company_information_status",
                 "eligibility_check": "get_eligibility_table",
                 "submission_checklist": "get_submission_checklist",
+                "notice_search": "search_notice",
             }
             if not greeting and (
                 any(name in registry for name in read_routes.values())
@@ -746,6 +791,13 @@ class AgentLLM:
                     intent=plan.intent,
                     query=plan.query,
                 )
+                if plan.intent == "capabilities":
+                    # Answered from the registered tools: nothing for the model to invent.
+                    answer = capability_answer(registry)
+                    diagnostic("agent_finished", request_id=request_id, calls_used=0,
+                               model_requests=model_requests, answer_characters=len(answer),
+                               workflow="capabilities")
+                    return answer
                 content = messages[-1].content
                 unquoted = re.sub(
                     r"'[^'\n]*'|\"[^\"\n]*\"|‘[^’\n]*’|“[^”\n]*”|`[^`\n]*`",
@@ -985,28 +1037,56 @@ class AgentLLM:
                     name = read_routes[plan.intent]
                     if name not in registry:
                         return "해당 정보를 조회할 도구가 제공되지 않아 확인하지 못했습니다."
+                    if plan.intent in SERVER_ANSWERED:
+                        # A table is written from its data; the model would only retell it, and
+                        # mixes up its columns doing so.
+                        tool = registry[name]
+                        raw = await tool.aexecute(tool.input_model())
+                        result = ToolResult.model_validate_json(raw)
+                        answer = result.data.get("answer_for_user") if result.status == "success" else None
+                        if isinstance(answer, str) and answer.strip():
+                            diagnostic(
+                                "agent_finished",
+                                request_id=request_id,
+                                calls_used=1,
+                                model_requests=model_requests,
+                                answer_characters=len(answer),
+                                workflow=plan.intent,
+                            )
+                            return answer
                     # Exclude stale assistant claims from the evidence-bearing turn.
                     initial_state["messages"] = [
                         request["messages"][0],
                         messages[-1].model_dump(),
                     ]
-                    initial_state["response"] = {
-                        "role": "assistant",
-                        "content": "",
-                        "tool_calls": [
-                            {
-                                "function": {
-                                    "name": name,
-                                    "arguments": (
-                                        {"query": plan.query}
-                                        if plan.intent == "company_search"
-                                        else {}
-                                    ),
+                    if plan.intent in SERVER_ANSWERED:
+                        # No finished answer (an error or an old tool): the model explains this
+                        # result instead of running the tool a second time.
+                        initial_state["messages"] += [
+                            {"role": "assistant", "content": "",
+                             "tool_calls": [{"function": {"name": name, "arguments": {}}}]},
+                            {"role": "tool", "tool_name": name, "content": raw},
+                        ]
+                        initial_state["calls_used"] = 1
+                        start_node = "call_model"
+                    else:
+                        initial_state["response"] = {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": name,
+                                        "arguments": (
+                                            {"query": plan.query}
+                                            if plan.intent in SEARCH_INTENTS
+                                            else {}
+                                        ),
+                                    }
                                 }
-                            }
-                        ],
-                    }
-                    start_node = "execute_tools"
+                            ],
+                        }
+                        start_node = "execute_tools"
                 elif plan.intent == "conversation":
                     # Corrections/confusion are conversation, not fresh document searches.
                     registry = {}

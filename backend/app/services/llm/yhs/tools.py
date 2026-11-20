@@ -292,7 +292,7 @@ class InformationRetrievalTools:
         payload = {
             "ok": True, "query": query, "total": len(results), "results": results,
             "candidate_count": len(results), "results_omitted": False,
-            "warning": "검색 미리보기이며 본문 전체가 아닙니다. 검토가 필요한 문서의 내용은 확정된 사실로 단정하지 마세요. 확인 대기 항목은 아직 검증되지 않았고, 관련 없음으로 판정된 항목은 근거로 쓰지 마세요.",
+            "warning": "검색 미리보기이며 본문 전체가 아닙니다. 검토가 필요한 문서의 내용은 확정된 사실로 단정하지 마세요. 확인 대기 항목은 아직 검증되지 않았고, 관련 없음으로 판정된 항목은 근거로 쓰지 마세요. 검증 상태는 관련성 확인이며 조건을 충족했다는 판정이 아닙니다.",
         }
         # Measure the complete common ToolResult, including JSON escaping.
         # Keep room below AgentTool's final 20,000-character safety limit.
@@ -633,8 +633,25 @@ class InformationRetrievalTools:
         summary = checklists.eligibility_summary(rows)
         payload.update(items=rows, eligibility_summary=summary,
                        summary_for_user=checklists.eligibility_sentence(summary, rows),
+                       answer_for_user=checklists.eligibility_answer(rows, summary),
                        note="공고에서 뽑은 자격 조건을 회사 자료와 비교한 결과입니다. 최종 자격은 운영기관 확인이 필요합니다.")
         return _fit(payload)
+
+    async def search_notice(self, owner_id: str, query: str) -> dict:
+        """Tool 9. 공고 원문 검색: 현재 공고 첨부에서 질문과 가까운 단락과 그 앞뒤 단락."""
+        rows = await self._notice_paragraphs([query])
+        if rows is None:
+            return {"ok": False, "error": "announcement_gateway_not_connected"}
+        results = [{"document": row.get("document"), "page": row.get("page"), "text": row["text"]} for row in rows]
+        payload = {"ok": True, "query": query, "total": len(results), "results": results,
+                   "note": ("현재 공고 첨부의 원문 단락입니다. 이 원문에 있는 내용만 쓰고 문서명과 쪽을 밝히세요. "
+                            "질문과 관련된 내용이 없으면 공고 첨부에서 찾지 못했다고 답하세요.")}
+        if not results:
+            payload["summary_for_user"] = "공고 첨부에서 관련 내용을 찾지 못했습니다."
+        while result_size(payload) > 16000 and results:
+            results.pop()
+            payload["total"] = len(results)
+        return payload
 
     async def get_submission_checklist(self, owner_id: str) -> dict:
         """Tool 8. 제출서류 체크리스트: 공고가 요구한 서류마다 업로드됨 / 확인 필요 / 없음."""
@@ -660,6 +677,7 @@ class InformationRetrievalTools:
         summary = checklists.submission_summary(rows)
         payload = {"ok": True, "items": rows, "submission_summary": summary, "uploaded_files": len(files),
                    "summary_for_user": checklists.submission_sentence(summary, rows),
+                   "answer_for_user": checklists.submission_answer(rows, summary),
                    "note": "공고 첨부에서 찾은 제출서류 기준입니다. 서식·발급 서류는 공고 원문의 최신 안내를 함께 확인하세요."}
         return _fit(payload)
 
