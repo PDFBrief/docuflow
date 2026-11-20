@@ -1305,7 +1305,11 @@ class DraftCreationRoutingTests(unittest.TestCase):
                 self.draft.assert_called_once()
                 self.lookup.assert_not_called()
                 self.assertEqual(len(self.requests), 1)
-                self.assertIn("/api/preparations/p/files/f", answer)
+                self.assertNotIn("/api/preparations/p/files/f", answer)
+                self.assertEqual(
+                    answer.interaction["downloadUrl"],
+                    "/api/preparations/p/files/f",
+                )
 
     def test_multiple_attachments_are_only_selected_by_unambiguous_name(self):
         self.run_draft("신청서 초안을 만들어줘", attachments=("a.pdf", "b.pdf"))
@@ -1351,7 +1355,8 @@ class DraftCreationRoutingTests(unittest.TestCase):
         self.assertIn("초안을 저장했습니다", answer)
         self.assertNotIn("매출 정보가 부족합니다", answer)
         self.assertEqual(answer.interaction["groups"][0]["items"][0]["message"], "매출 정보가 부족합니다.")
-        self.assertIn("/api/preparations/p/files/f", answer)
+        self.assertNotIn("/api/preparations/p/files/f", answer)
+        self.assertEqual(answer.interaction["downloadUrl"], "/api/preparations/p/files/f")
 
     def test_draft_review_separates_and_groups_complete_details(self):
         long_warning = "확인 필요 " * 4000
@@ -1368,7 +1373,8 @@ class DraftCreationRoutingTests(unittest.TestCase):
             data={"draft_id": str(uuid4()), "download_url": "/api/draft", "sections": sections},
             missing_information=[analysis, "위치 문제", "근거 문제", long_warning],
         ))
-        self.assertIn("/api/draft", answer)
+        self.assertNotIn("/api/draft", answer)
+        self.assertEqual(answer.interaction["downloadUrl"], "/api/draft")
         self.assertNotIn(analysis, answer)
         self.assertLess(len(answer), 1000)
         self.assertEqual(answer.interaction["type"], "draft_review")

@@ -245,6 +245,12 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
                     components={{ a: ({ children, href }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> }}
                   >{message.content}</Markdown></div>
                 : <p>{message.content}</p>}
+              {message.role === 'assistant' && message.interaction?.type === 'draft_review' &&
+                message.interaction.downloadUrl &&
+                <a className="chat-draft-download" href={message.interaction.downloadUrl}>
+                  <Icon name="download" size={16} />
+                  <span>초안 파일 다운로드</span>
+                </a>}
               {message.interaction?.type === 'draft_review' && !!message.interaction.groups?.length &&
                 <details className="chat-draft-review">
                   <summary>확인 필요 사항 ({message.interaction.groups.reduce((count, group) => count + group.items.length, 0)}건)</summary>

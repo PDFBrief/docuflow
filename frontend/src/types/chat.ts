@@ -3,6 +3,7 @@ export type ChatInteraction = {
   questionId?: string
   kind?: string
   status?: string
+  downloadUrl?: string | null
   choices?: { label: string; answer: string }[]
   groups?: {
     category: 'analysis' | 'location' | 'evidence' | 'information'

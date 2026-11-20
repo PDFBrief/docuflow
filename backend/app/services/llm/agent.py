@@ -877,27 +877,26 @@ class AgentLLM:
                         interaction = None
                         if result.data.get("draft_id"):
                             lines.append("신청서 초안을 저장했습니다.")
-                            if result.data.get("download_url"):
-                                lines.append(
-                                    f"[초안 파일 다운로드]({result.data['download_url']})"
-                                )
-                            else:
+                            download_url = result.data.get("download_url")
+                            if not download_url:
                                 lines.append(
                                     result.data.get("file_warning")
                                     or "초안 파일은 생성하지 못했습니다."
                                 )
+                            interaction = {
+                                "type": "draft_review",
+                                "downloadUrl": download_url,
+                                "groups": [],
+                            }
                             if result.missing_information:
                                 from app.services.llm.ljh.doc_draft_tool import _review_groups
 
                                 lines.append("일부 내용을 확인해야 합니다. 아래에서 상세 내역을 확인해 주세요.")
-                                interaction = {
-                                    "type": "draft_review",
-                                    "groups": _review_groups(
-                                        result.data.get("sections", []),
-                                        result.missing_information,
-                                        result.data.get("file_warning"),
-                                    ),
-                                }
+                                interaction["groups"] = _review_groups(
+                                    result.data.get("sections", []),
+                                    result.missing_information,
+                                    result.data.get("file_warning"),
+                                )
                         else:
                             warning_count = result.data.get("form_analysis_warning_count", 0)
                             if warning_count and warning_count <= len(result.missing_information):
