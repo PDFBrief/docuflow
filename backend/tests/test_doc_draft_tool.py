@@ -442,22 +442,21 @@ class FormFieldExtractionTests(unittest.TestCase):
         self.assertEqual(requests[0][0]["rows"], [["항목 0", ""]])
         self.assertNotIn("content", requests[0][0])
 
-    def test_single_oversized_block_has_actionable_form_error(self):
+    def test_single_oversized_block_is_reported_without_model_call(self):
         self.state["form_blocks"][0]["content"] = "설명 " * 1000
         self.llm.context = 4096
 
         with patch(
             "app.services.llm.ljh.doc_draft_workflow.get_agent_llm",
             return_value=self.llm,
-        ):
-            with self.assertRaises(ToolFailure) as raised:
-                extract_form_fields_node(self.state)
+        ), patch("app.services.llm.ljh.doc_draft_workflow.httpx.Client") as client:
+            result = extract_form_fields_node(self.state)
 
-        self.assertEqual(raised.exception.result.error.code, "result_too_large")
-        self.assertIn("신청서", raised.exception.result.error.message)
-        self.assertIn("나누어 업로드", raised.exception.result.error.message)
+        self.assertEqual(result["form_field_extraction_status"], "no_fields")
+        self.assertIn("입력이 분석 한도를 초과", result["form_extraction_warnings"][0])
+        client.assert_not_called()
 
-    def test_oversized_table_row_context_still_returns_size_error(self):
+    def test_oversized_table_row_is_excluded_without_model_call(self):
         self.state["form_blocks"][0].update(
             block_type="table",
             table_data={"rows": [["설명 " * 1000, "", "회사명", ""]]},
@@ -470,10 +469,10 @@ class FormFieldExtractionTests(unittest.TestCase):
         ), patch(
             "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
         ) as client:
-            with self.assertRaises(ToolFailure) as raised:
-                extract_form_fields_node(self.state)
+            result = extract_form_fields_node(self.state)
 
-        self.assertEqual(raised.exception.result.error.code, "result_too_large")
+        self.assertEqual(result["form_field_extraction_status"], "no_fields")
+        self.assertIn("해당 행 전체", result["form_extraction_warnings"][0])
         client.assert_not_called()
 
     def test_chunk_cannot_cite_a_block_from_another_chunk(self):
@@ -798,7 +797,7 @@ class FormFieldExtractionTests(unittest.TestCase):
         self.assertIn('"chunk": "1/1"', output)
         self.assertNotIn(private_value, output)
 
-    def test_output_limited_model_response_returns_form_size_error(self):
+    def test_output_limited_model_response_reports_unreadable_block(self):
         self.llm.context = 4096
         private_value = "PRIVATE-CONTENT"
         self.state["form_blocks"][0]["content"] = private_value
@@ -820,11 +819,10 @@ class FormFieldExtractionTests(unittest.TestCase):
         with self.assertLogs(
             "app.services.llm.ljh.doc_draft_workflow", level="ERROR"
         ) as captured:
-            with self.assertRaises(ToolFailure) as raised:
-                self.run_extraction([field], done_reason="length")
+            result = self.run_extraction([field], done_reason="length")
 
-        self.assertEqual(raised.exception.result.error.code, "result_too_large")
-        self.assertIn("더 작게 나누어", raised.exception.result.error.message)
+        self.assertEqual(result["form_field_extraction_status"], "no_fields")
+        self.assertIn("출력 한도에서 잘려", result["form_extraction_warnings"][0])
         output = "\n".join(captured.output)
         self.assertIn("refinement_depth=0 stop_reason=unsplittable", output)
         self.assertIn('"block_type": "paragraph"', output)
@@ -849,9 +847,9 @@ class FormFieldExtractionTests(unittest.TestCase):
         with self.assertLogs(
             "app.services.llm.ljh.doc_draft_workflow", level="ERROR"
         ) as captured:
-            with self.assertRaises(ToolFailure):
-                self.run_extraction([], done_reason="length")
+            result = self.run_extraction([], done_reason="length")
 
+        self.assertIn("해당 행 전체", result["form_extraction_warnings"][0])
         output = "\n".join(captured.output)
         self.assertIn("stop_reason=unsplittable", output)
         self.assertIn('"block_type": "table"', output)
@@ -972,12 +970,11 @@ class FormFieldExtractionTests(unittest.TestCase):
             "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
             side_effect=client_factory,
         ):
-            with self.assertRaises(ToolFailure) as raised:
-                extract_form_fields_node(self.state)
+            result = extract_form_fields_node(self.state)
 
         self.assertEqual(limits, [512, 1024])
-        self.assertEqual(raised.exception.result.error.code, "result_too_large")
-        self.assertIn("재시도해도", raised.exception.result.error.message)
+        self.assertEqual(result["form_field_extraction_status"], "no_fields")
+        self.assertIn("출력 한도에서 잘려", result["form_extraction_warnings"][0])
         output = "\n".join(captured.output)
         self.assertIn("retry_stop=retry_exhausted", output)
         self.assertIn("max_output_tokens=1024", output)
@@ -1020,11 +1017,11 @@ class FormFieldExtractionTests(unittest.TestCase):
                     "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
                     side_effect=client_factory,
                 ):
-                    with self.assertRaises(ToolFailure) as raised:
-                        extract_form_fields_node(self.state)
+                    result = extract_form_fields_node(self.state)
 
                 self.assertEqual(len(requests), 1)
-                self.assertEqual(raised.exception.result.error.code, "result_too_large")
+                self.assertEqual(result["form_field_extraction_status"], "no_fields")
+                self.assertTrue(result["form_extraction_warnings"])
                 self.assertIn(f"retry_stop={expected_stop}", "\n".join(captured.output))
 
     def test_output_retry_is_limited_by_remaining_context(self):
@@ -1062,7 +1059,7 @@ class FormFieldExtractionTests(unittest.TestCase):
         self.assertEqual(limits, [512, 620])
         self.assertEqual(result["form_field_extraction_status"], "no_fields")
 
-    def test_output_limited_single_row_splits_columns_with_full_row_context(self):
+    def test_output_limited_single_row_splits_columns_with_bounded_context(self):
         row = ["회사명", "", "대표자", "", "주소", "", "비고"]
         rows = [["참고"] for _ in range(7)]
         rows[4] = row
@@ -1096,7 +1093,12 @@ class FormFieldExtractionTests(unittest.TestCase):
             )
             fields = []
             if target_in_range and not limited:
-                self.assertEqual(block["rows"], [row])
+                offset = block["column_offset"]
+                self.assertEqual(
+                    block["rows"][0],
+                    row[max(0, start - 1):min(len(row), end + 1)],
+                )
+                self.assertEqual(offset, max(0, start - 1))
                 fields = [
                     {
                         "label": row[column - 1],
@@ -1147,10 +1149,73 @@ class FormFieldExtractionTests(unittest.TestCase):
         )
         column_requests = [block for block in requests if "column_start" in block]
         self.assertTrue(column_requests)
-        self.assertTrue(all(block["rows"] == [row] for block in column_requests))
+        self.assertTrue(all(
+            block["rows"][0] == row[
+                block["column_offset"]:min(len(row), block["column_end"] + 1)
+            ]
+            for block in column_requests
+        ))
         self.assertTrue(
             any(block["column_start"] == 0 and block["column_end"] == 3 for block in column_requests)
         )
+
+    def test_exhausted_column_quarantines_its_row_but_keeps_another_row(self):
+        self.llm.context = 4096
+        self.state["form_blocks"][0].update(
+            block_type="table",
+            table_data={"rows": [["Good label", ""], ["", "Unsafe", *([""] * 22)]]},
+            source_locator={"table_index": 0},
+        )
+        real_client = httpx.Client
+        requests = []
+
+        def respond(request):
+            payload = json.loads(request.content)
+            prompt = payload["messages"][1]["content"]
+            block = json.loads(prompt.split("신청서 블록:\n", 1)[1])["blocks"][0]
+            row = block["row_offset"]
+            start = block.get("column_start", 0)
+            end = block.get("column_end", 24)
+            limit = payload["options"]["num_predict"]
+            requests.append((row, start, end, limit))
+            limited = len(block["rows"]) > 1 or (
+                row == 1 and (end - start > 1 or start == 1)
+            )
+            fields = []
+            if not limited and row == 0:
+                fields = [
+                    {"label": "Good label", "value_status": "blank",
+                     "source_block_indexes": [0], "target_block_index": 0,
+                     "target_row": 0, "target_column": 1},
+                    {"label": "Unlocated", "value_status": "blank",
+                     "source_block_indexes": [0]},
+                ]
+            elif not limited and row == 1 and start == 0:
+                fields = [{
+                    "label": "Unsafe", "value_status": "blank",
+                    "source_block_indexes": [0], "target_block_index": 0,
+                    "target_row": 1, "target_column": 0,
+                }]
+            return httpx.Response(200, json={
+                "done": True, "done_reason": "length" if limited else "stop",
+                "prompt_eval_count": 500, "eval_count": limit if limited else 50,
+                "message": {"content": json.dumps({"fields": fields})},
+            })
+
+        def client_factory(**kwargs):
+            return real_client(**kwargs, transport=httpx.MockTransport(respond))
+
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="WARNING"), patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm
+        ), patch("app.services.llm.ljh.doc_draft_workflow.httpx.Client", side_effect=client_factory):
+            result = extract_form_fields_node(self.state)
+
+        self.assertEqual([field["field_label"] for field in result["form_fields"]], ["Good label"])
+        self.assertEqual(result["form_fields"][0]["fill_target"]["row"], 0)
+        self.assertTrue(any("해당 행 전체" in item for item in result["form_extraction_warnings"]))
+        self.assertTrue(any("Unlocated" in item for item in result["form_extraction_warnings"]))
+        self.assertEqual([r[3] for r in requests if r[:3] == (1, 1, 2)], [512, 1024])
+        self.assertFalse(any(row == 1 and start >= 2 for row, start, _, _ in requests))
 
     def test_column_fragment_rejects_fields_without_owned_cell(self):
         self.state["form_blocks"][0].update(
@@ -1276,9 +1341,9 @@ class FormFieldExtractionTests(unittest.TestCase):
         with self.assertLogs(
             "app.services.llm.ljh.doc_draft_workflow", level="ERROR"
         ) as captured:
-            with self.assertRaises(ToolFailure):
-                self.run_extraction([], done_reason="length")
+            result = self.run_extraction([], done_reason="length")
 
+        self.assertEqual(result["form_field_extraction_status"], "no_fields")
         output = "\n".join(captured.output)
         self.assertIn("refinement_depth=4 stop_reason=refinement_limit", output)
         self.assertIn('"line_count": 2', output)
@@ -1962,6 +2027,82 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
         prompt = _form_extraction_prompt([block], [])
         data = json.loads(prompt.split("신청서 블록:\n", 1)[1])
         self.assertEqual(data["blocks"][0]["writable_cells"], [[1, 1]])
+        self.assertEqual(data["blocks"][0]["column_offset"], 0)
+
+    def test_native_single_column_prompt_omits_distant_cells(self):
+        from app.services.llm.ljh.doc_draft_workflow import _form_extraction_prompt
+
+        row = [f"cell-{index}-" + "x" * 100 for index in range(24)]
+        row[12] = ""
+        block = {
+            "block_index": 3, "block_type": "table", "row_offset": 6,
+            "rows": [row], "column_start": 12, "column_end": 13,
+            "writable_cells": [[6, 12], [6, 20]],
+        }
+        prompt = _form_extraction_prompt([block], [])
+        fragment = json.loads(prompt.split("신청서 블록:\n", 1)[1])["blocks"][0]
+        self.assertEqual(fragment["column_offset"], 11)
+        self.assertEqual(fragment["rows"], [row[11:14]])
+        self.assertEqual(fragment["writable_cells"], [[6, 12]])
+        self.assertNotIn(row[0], prompt)
+        self.assertNotIn(row[23], prompt)
+
+    def test_large_input_row_splits_columns_without_mixing_other_blocks(self):
+        from app.services.llm.ljh.doc_draft_workflow import (
+            _chunk_form_prompt_blocks, _form_extraction_prompt,
+        )
+
+        row = [f"cell-{index}-" + "x" * 120 for index in range(24)]
+        blocks = [
+            {"block_index": 0, "block_type": "paragraph", "content": "other"},
+            {"block_index": 3, "block_type": "table", "row_offset": 6, "rows": [row]},
+        ]
+        chunks, oversized = _chunk_form_prompt_blocks(blocks, [], 2200)
+        self.assertEqual(oversized, [])
+        fragments = [chunk[0] for chunk in chunks if "column_start" in chunk[0]]
+        self.assertGreater(len(fragments), 1)
+        self.assertTrue(all(len(chunk) == 1 for chunk in chunks if "column_start" in chunk[0]))
+        self.assertTrue(all(len(_form_extraction_prompt(chunk, [])) <= 2200 for chunk in chunks))
+        covered = [
+            column for block in fragments
+            for column in range(block["column_start"], block["column_end"])
+        ]
+        self.assertEqual(covered, list(range(24)))
+
+    def test_column_fragment_rejects_label_outside_visible_context(self):
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        helper.state["form_blocks"][0].update(
+            block_type="table",
+            table_data={"rows": [[""] * 23 + ["Distant label"]]},
+        )
+        field = {
+            "label": "Distant label", "writing_rules": [],
+            "source_block_indexes": [0], "value_status": "blank",
+            "target_block_index": 0, "target_row": 0, "target_column": 0,
+        }
+        real_client = httpx.Client
+
+        def respond(request):
+            payload = json.loads(request.content)
+            prompt = payload["messages"][1]["content"]
+            block = json.loads(prompt.split("신청서 블록:\n", 1)[1])["blocks"][0]
+            limited = "column_start" not in block
+            fields = [field] if not limited and block["column_start"] == 0 else []
+            return httpx.Response(200, json={
+                "done": True, "done_reason": "length" if limited else "stop",
+                "message": {"content": json.dumps({"fields": fields})},
+            })
+
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="WARNING") as captured, patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=helper.llm
+        ), patch("app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+                 side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond))):
+            result = extract_form_fields_node(helper.state)
+
+        self.assertEqual(result["form_field_extraction_status"], "no_fields")
+        self.assertIn("target_kind=column_label", "\n".join(captured.output))
+        self.assertNotIn("Distant label", "\n".join(captured.output))
 
     def test_inconsistent_filled_status_does_not_hide_a_verified_blank_target(self):
         helper = FormFieldExtractionTests()
