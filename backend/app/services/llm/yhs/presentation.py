@@ -54,7 +54,7 @@ CHECK_SUMMARY_LABELS = {
 REQUIREMENT_SUMMARY_LABELS = {
     "total": "공고 요구사항 수", "supported": "근거 있음", "partial": "일부 근거",
     "missing_evidence": "근거 없음", "unchecked": "아직 확인하지 못함",
-    "excluded": "회사자료로 확인할 항목 아님", "checklist": "그중 직접 확인할 체크리스트",
+    "excluded": "회사자료로 확인할 항목 아님", "checklist": "그중 공고문에서 확인할 제출서류·제외 조건",
     "missing_titles": "근거 없는 요구사항 예시", "unchecked_titles": "확인하지 못한 요구사항 예시",
 }
 

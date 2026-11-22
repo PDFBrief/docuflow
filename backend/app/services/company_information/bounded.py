@@ -399,7 +399,7 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                         # applicant to tick, never searched or verified. 'not_applicable' keeps every
                         # completion rule treating them as done; the report lists them separately.
                         screened_map[str(i)] = {'requirement': requirement, 'status': 'not_applicable', 'done': True,
-                                                'reason': '체크리스트 항목: 회사 자료 검색·검증 없이 목록으로 표시합니다.'}
+                                                'reason': '제출서류·신청 제외 조건: 회사 자료 검색·검증 없이 결과 문서에서 뺍니다.'}
                     elif applicant_filter.enabled() and applicant_filter.excluded(requirement):
                         # Excluded by the applicant filter: listed as excluded, never searched or verified.
                         reason = requirement['applicant_filter'].get('reason', '')
