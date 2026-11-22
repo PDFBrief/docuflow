@@ -428,6 +428,9 @@ def request_system(stage):
                    'notice_ids는 해당 원문 ID, requirement_quote는 그 출처 quote_options의 ID 하나다. 원문을 직접 복사하거나 문장을 새로 만들지 않는다. '
                    '요구나 유용한 사업 문맥이 없는 부분은 sections=[]다. 출처 없는 항목을 만들지 않는다. '
                    'announcement_sources는 원문 ID 목록이고 원문 문장은 quote_options의 text에 있다. notice_ids에는 선택한 quote의 source_id를 넣는다.',
+        # Applicant filter (applicant_filter.py): measured as v3 in scripts/eval_screening.py. Keep in sync.
+        'applicant_filter': '각 item의 source_quote는 지원사업 공고의 한 구절이다. provider는 이 구절이 담은 정보를 누가 제공하는지다. notice: 공고 기관이 알려주는 정보다. 구절 안에 이미 값이나 내용이 있어 신청 기업은 읽기만 하면 된다. 지원 내용·금액·한도, 일정, 선정 방식과 규모, 시설·운영 안내, 고지·서약 문구, 참고용 예시 자료가 여기에 속한다. applicant: 신청 기업이 자기 회사의 현황·실적·보유 자원·계획으로 채우거나 증명해야 한다. 서식의 빈칸, 평가 항목, 신청 기업에 대한 자격·제외 조건이 여기에 속한다. procedure: 신청 기업이 따라야 할 절차나 형식으로 회사 자료는 필요 없다. 제출 방법, 파일 형식·크기, 시스템 사용법, 서명·날짜 칸이 여기에 속한다. 구절이 신청 기업에 대한 조건이나 물음이면 공고가 조건을 알려주더라도 applicant다. question은 provider가 applicant일 때만 회사 자료에서 찾을 질문 하나이고, 그 밖에는 빈 문자열이다. answerable_from_notice는 question의 답이 이 구절 안에 이미 있으면 true다. reason은 60자 이내 한 문장이다. 여러 items를 각각 독립적으로 판정하고 각 id를 정확히 한 번 포함한다.',
+        'applicant_check': '각 item의 source_quote는 지원사업 공고의 한 구절이다. about_applicant는 이 구절이 신청 기업 자신에 대한 것이면 true다. 신청 기업이 갖춰야 하거나 해당하면 안 되는 조건, 신청 기업이 평가받는 항목, 신청 기업이 자기 정보를 적어야 하는 칸이 여기에 속한다. 공고 기관이 제공하는 지원·혜택·시설, 일정, 선정 방식, 고지 문구, 제출·이용 방법 안내이면 false다. reason은 40자 이내 한 문장이다. 여러 items를 각각 독립적으로 판정하고 각 id를 정확히 한 번 포함한다.',
         'rerank': '공고 요구사항과 회사 원문을 대조해 각 source_id를 정확히 한 번 평가한다. '
                   'direct=요구사항에 직접 답하는 근거, partial=일부만 답하는 근거, irrelevant=답하지 않는 자료다. '
                   '단어가 겹치거나 회사 자료라는 이유만으로 direct로 판단하지 않는다. 불확실하면 partial 또는 irrelevant다.',
