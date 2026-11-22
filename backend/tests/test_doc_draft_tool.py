@@ -134,6 +134,37 @@ class FormFieldExtractionTests(unittest.TestCase):
         self.assertEqual(field["value_status"], "unclear")
         self.assertIsNone(field["existing_value"])
 
+    def test_blank_labels_are_excluded_without_losing_valid_fields(self):
+        fields = [
+            {"label": label, "writing_rules": [], "value_status": "blank", "source_block_indexes": [0]}
+            for label in ("", " \t ", "회사명")
+        ]
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="WARNING"):
+            result = self.run_extraction(fields)
+        self.assertEqual(result["form_field_extraction_status"], "ready")
+        self.assertEqual([field["field_label"] for field in result["form_fields"]], ["회사명"])
+        self.assertIn("항목명이 비어 있는 항목 2개", result["form_extraction_warnings"][0])
+
+    def test_blank_label_conflicting_with_valid_target_is_not_filled(self):
+        self.state["selected_form"]["name"] = "application.pdf"
+        self.state["selected_form"]["fillable_fields"] = ["company", "address"]
+        fields = [
+            {"label": label, "value_status": "blank", "source_block_indexes": [0], "target_acro_field": target}
+            for label, target in (("  ", "company"), ("회사명", "company"), ("주소", "address"))
+        ]
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="WARNING"):
+            result = self.run_extraction(fields)
+        self.assertEqual([field["field_label"] for field in result["form_fields"]], ["주소"])
+        self.assertTrue(any("겹쳐" in warning for warning in result["form_extraction_warnings"]))
+
+    def test_only_blank_labels_return_no_fields_with_warning(self):
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="WARNING"):
+            result = self.run_extraction([
+                {"label": " ", "value_status": "blank", "source_block_indexes": [0]}
+            ])
+        self.assertEqual(result["form_field_extraction_status"], "no_fields")
+        self.assertIn("항목명이 비어", result["form_extraction_warnings"][0])
+
     def test_unknown_source_block_is_reported_without_creating_fields(self):
         with self.assertLogs(
             "app.services.llm.ljh.doc_draft_workflow", level="WARNING"
@@ -1620,8 +1651,70 @@ class DraftGenerationBatchTests(unittest.TestCase):
         return {
             "context": self.context,
             "form_fields": fields,
-            "field_evidence": [[self.source] for _ in fields],
+            "field_evidence": [[self.source.model_copy(update={
+                "source_type": "applicant",
+                "excerpt": f"Field {index:03d}: Draft for Field {index:03d}\nField {index:03d}: generated {index}",
+            })] for index in range(count)],
         }
+
+    def test_empty_query_is_skipped_while_other_field_is_searched_and_generated(self):
+        from unittest.mock import MagicMock
+        from app.services.llm.ljh.doc_draft_workflow import retrieve_evidence_node
+
+        state = self.fields_state(2)
+        state["form_fields"][0]["field_label"] = " \t"
+        state["form_fields"][0]["writing_rules"] = [" ", "\n"]
+        state["selected_form"] = {"version_id": uuid4()}
+        db = MagicMock()
+        db.execute.return_value.all.return_value = []
+        session = MagicMock()
+        session.__enter__.return_value = db
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="WARNING"), patch(
+            "app.database.get_session_factory", return_value=lambda: session
+        ), patch("app.services.llm.ljh.doc_draft_workflow._require_current_scope",
+            return_value=SimpleNamespace(id=uuid4())
+        ), patch("app.services.summary_embedding.embed_summary",
+            return_value={"embedding": [0.1], "dimensions": 1}
+        ) as embed:
+            retrieved = retrieve_evidence_node(state)
+        self.assertEqual(retrieved["field_evidence"][0], [])
+        self.assertEqual(embed.call_count, 1)
+        self.assertEqual(embed.call_args.args[0], "Field 001")
+
+        state.update(retrieved)
+        state["field_evidence"][1] = self.fields_state(2)["field_evidence"][1]
+        real_client = httpx.Client
+
+        def respond(request):
+            payload = json.loads(request.content)
+            prompt = json.loads(payload["messages"][1]["content"])
+            self.assertEqual([field["label"] for field in prompt["fields"]], ["Field 001"])
+            return httpx.Response(200, json={"done": True, "message": {
+                "content": json.dumps({"sections": [{
+                    "content": "generated 1", "evidence_indexes": [0],
+                }]})
+            }})
+
+        with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+        ):
+            result = generate_grounded_sections_node(state)
+        blank, valid = result["sections"]
+        self.assertEqual(blank["content"], "")
+        self.assertIsNone(blank["fill_target"])
+        self.assertIn("항목명과 작성 규칙이 비어", blank["missing_information"][0])
+        self.assertEqual(valid["content"], "generated 1")
+        self.assertIn(blank["missing_information"][0], result["missing_information"])
+
+    def test_all_empty_queries_do_not_invoke_generation_model(self):
+        state = self.fields_state(1)
+        state["form_fields"][0]["field_label"] = " "
+        with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm") as get_llm:
+            result = generate_grounded_sections_node(state)
+        get_llm.assert_not_called()
+        self.assertEqual(result["sections"][0]["status"], "needs_input")
+        self.assertIn("항목명과 작성 규칙이 비어", result["missing_information"][0])
 
     def test_more_than_100_fields_are_generated_in_ordered_batches(self):
         real_client = httpx.Client
@@ -1684,6 +1777,10 @@ class DraftGenerationBatchTests(unittest.TestCase):
             }
         address = "부산광역시 가람구 샘빛로 42"
         narrative = "지역 농산물로 식품을 제조하고 유통합니다."
+        state["field_evidence"] = [
+            [self.source.model_copy(update={"source_type": "applicant", "excerpt": f"소재지: {address}"})],
+            [self.source.model_copy(update={"source_type": "company", "excerpt": f"사업 내용: {narrative}"})],
+        ]
 
         def respond(request):
             payload = json.loads(request.content)
@@ -1747,6 +1844,79 @@ class DraftGenerationBatchTests(unittest.TestCase):
             {item["message"] for item in section["review_items"]},
             set(section["missing_information"]),
         )
+
+    def test_synonyms_and_spacing_use_model_selection_but_require_complete_source_values(self):
+        state = self.fields_state(6)
+        cases = [
+            ("소재지", "주소: 부산광역시 가람구 샘빛로 42", "부산광역시 가람구 샘빛로 42", "주소", "applicant"),
+            ("생 산 품", "생산품: 가공식품", "가공식품", "", "company"),
+            ("소재지", "주소: 부산광역시 가람구 샘빛로 42", "부산광역시 가람구", "주소", "applicant"),
+            ("소재지", "담당자: 홍길동", "홍길동", "주소", "applicant"),
+            ("소재지", "주소: 부산광역시 가람구 샘빛로 42", "부산광역시 가람구 샘빛로 42", "", "applicant"),
+            ("소재지", "주소: 부산광역시", "부산광역시", "주소", "announcement"),
+        ]
+        for index, (label, excerpt, _, _, source_type) in enumerate(cases):
+            state["form_fields"][index]["field_label"] = label
+            state["field_evidence"][index] = [self.source.model_copy(update={
+                "source_type": source_type, "excerpt": excerpt,
+            })]
+        next_case = iter(cases)
+        real_client = httpx.Client
+
+        def respond(request):
+            payload = json.loads(request.content)
+            schema = payload["format"]["$defs"]["GeneratedSection"]
+            self.assertIn("evidence_label", schema["required"])
+            self.assertIn("evidence_indexes", schema["required"])
+            self.assertEqual(schema["properties"]["evidence_indexes"]["items"]["enum"], [0])
+            fields = json.loads(payload["messages"][1]["content"])["fields"]
+            return httpx.Response(200, json={"done": True, "message": {
+                "content": json.dumps({"sections": [
+                    {"content": value, "evidence_label": evidence_label, "evidence_indexes": [0]}
+                    for _, _, value, evidence_label, _ in (next(next_case) for _ in fields)
+                ]}),
+            }})
+
+        with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+        ):
+            sections = generate_grounded_sections_node(state)["sections"]
+
+        self.assertEqual([section["content"] for section in sections], [
+            "부산광역시 가람구 샘빛로 42", "가공식품", "", "", "", "",
+        ])
+        for section in sections[2:]:
+            self.assertEqual(section["review_items"][0]["category"], "evidence")
+
+    def test_company_summary_uses_original_paragraph_as_evidence(self):
+        from unittest.mock import MagicMock
+        from app.services.llm.ljh.doc_draft_workflow import retrieve_evidence_node
+
+        state = self.fields_state(1)
+        state["form_fields"][0]["sources"] = []
+        state["selected_form"] = {"version_id": uuid4()}
+        state["company_summary_ready_for_draft"] = True
+        paragraph_id, document_id, version_id, block_id = (uuid4() for _ in range(4))
+        db = MagicMock()
+        db.execute.side_effect = [
+            SimpleNamespace(all=lambda: []),
+            SimpleNamespace(first=lambda: (document_id, version_id, block_id, 1, "주소: 원본주소")),
+        ]
+        session = MagicMock()
+        session.__enter__.return_value = db
+        with patch("app.database.get_session_factory", return_value=lambda: session), patch(
+            "app.services.llm.ljh.doc_draft_workflow._require_current_scope",
+            return_value=SimpleNamespace(id=uuid4()),
+        ), patch("app.services.summary_embedding.embed_summary", return_value={
+            "embedding": [0.1], "dimensions": 1,
+        }), patch("app.services.company_information_service.search_units", return_value={
+            "items": [{"content": "주소: 요약주소", "sourceRefs": [{"paragraph_id": str(paragraph_id)}]}],
+        }):
+            sources = retrieve_evidence_node(state)["field_evidence"][0]
+        self.assertEqual(len(sources), 1)
+        self.assertEqual(sources[0].excerpt, "주소: 원본주소")
+        self.assertEqual(sources[0].block_id, block_id)
 
     def test_output_limited_batch_is_split_and_merged_in_order(self):
         real_client = httpx.Client
@@ -1851,7 +2021,7 @@ class DraftGenerationBatchTests(unittest.TestCase):
             self.assertEqual(sections[index]["review_items"][0]["category"], "evidence")
         self.assertEqual(sections[0]["content"], "generated 0")
         self.assertEqual(sections[4]["content"], "generated 4")
-        self.assertEqual(sections[4]["sources"], [self.source])
+        self.assertEqual(sections[4]["sources"], state["field_evidence"][4])
         self.assertEqual(len(result["missing_information"]), 3)
         self.assertEqual(len(captured.output), 3)
         self.assertTrue(all("draft_section_generation_evidence_mismatch" in entry for entry in captured.output))
@@ -2029,7 +2199,9 @@ class DraftExtractionWarningTests(unittest.TestCase):
             "form_load_status": "ready", "selected_form": self.candidate,
         }), patch("app.services.llm.ljh.doc_draft_tool.extract_form_fields_node", return_value=extracted), patch(
             "app.services.llm.ljh.doc_draft_tool.retrieve_evidence_node",
-            return_value={"field_evidence": [[self.source]]},
+            return_value={"field_evidence": [[self.source.model_copy(update={
+                "source_type": "applicant", "excerpt": "회사명: 확인된 회사명",
+            })]]},
         ), patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm), patch(
             "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
             side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
