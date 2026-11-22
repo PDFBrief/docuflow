@@ -15,7 +15,14 @@ INFRASTRUCTURE_ERROR_NAMES = {'ReadTimeout', 'WriteTimeout', 'ConnectTimeout', '
                               'HTTPStatusError', 'TimeoutError', 'ConnectionError'}
 
 
-OUTLINE_CACHE_VERSION = 'notice-outline-v3'  # v2: applicant filter verdicts; v3: section-based extraction
+OUTLINE_CACHE_VERSION = 'notice-outline-v4'  # v2: applicant filter verdicts; v3: section-based extraction; v4: screening criteria
+
+
+def search_text_of(question, requirement):
+    """Embedding/rerank text. Screening questions are phrased about the notice; section-extracted
+    requirements also carry a company-oriented query from the extractor, so both are searched."""
+    extra = (requirement or {}).get('query', '').strip() if (requirement or {}).get('section_kind') else ''
+    return '\n'.join(dict.fromkeys(t for t in (question.strip(), extra) if t)) or question
 
 
 def notice_outline_path(args, scoped):
@@ -431,14 +438,15 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                     section = {'owner_id': owner, 'title': requirement['title'], 'requirement': requirement, 'source_hits': [], 'evidence': [], 'accepted': []}
                     if 'candidates' not in task:
                         query = item['question']
+                        search_text = search_text_of(query, requirement)
                         try:
-                            vector = bounded_embed(query)
+                            vector = bounded_embed(search_text)
                         except Exception as error:
                             if not isinstance(error,BudgetLimit):generation_errors.append({'stage':'embedding','error_type':type(error).__name__})
                             records.append({'requirement': requirement, 'status': 'budget_exhausted' if isinstance(error,BudgetLimit) else 'validation_error',
                                             'parts': [], 'reason': str(error), 'scan_complete': False})
                             continue
-                        queries.append({'owner_id': owner, 'query': query, **vector})
+                        queries.append({'owner_id': owner, 'query': search_text, **vector})
                         expected=state.setdefault('expected', {'model':vector['model'],'dimensions':vector['dimensions']})
                         if expected != {'model':vector['model'],'dimensions':vector['dimensions']}:
                             raise ValueError('Query embedding model/dimensions changed during A generation')
@@ -461,7 +469,7 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                             if key not in seen:
                                 candidates.append(hit); seen.add(key)
                         # The parts to verify sharpen reranking beyond the one-line question.
-                        rerank_query = '\n'.join([query, *item['required_parts']])
+                        rerank_query = '\n'.join([search_text, *item['required_parts']])
                         selected, reserve, reranked = cross_reranker.rerank(rerank_query, candidates, cross_reranker.SELECTED,
                                                                             budget.remaining('coverage')[1])
                         # Only IDs of the remainder are persisted; the state is saved after every step.

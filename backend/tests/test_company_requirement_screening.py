@@ -36,6 +36,18 @@ class ScreeningTests(unittest.TestCase):
         self.assertEqual(len(data['requests']),2)
         self.assertTrue(all('input' in r and 'answer' in r and 'system' in r for r in data['requests'].values()))
 
+    def test_cleaned_criteria_are_used_while_the_quote_stays_exact(self):
+        quote='부채비율이 500% 미만인\n기업\n(8) | 점'
+        notices=[dict(id='n',version_id='v',text='자격\n'+quote)]
+        req={**self.req,'requirement_quote':quote,'criteria':['부채비율이 500% 미만인 기업']}
+        seen=[]
+        def generate(stage,payload,schema):
+            seen.append(payload);return verdict()
+        result=self.run_screen([req],notices,generate)
+        self.assertEqual(seen[0]['criteria'],[{'id':'P1','text':'부채비율이 500% 미만인 기업'}])
+        self.assertEqual(seen[0]['requirement']['source_quote'],quote)
+        self.assertEqual(result['requirements'][0]['required_parts'],['부채비율이 500% 미만인 기업'])
+
     def test_bad_item_does_not_discard_good_batch_item(self):
         other={**self.req,'title':'Other','requirement_quote':'Following instruction'}
         calls=[]
