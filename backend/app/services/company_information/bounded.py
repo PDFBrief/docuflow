@@ -15,7 +15,7 @@ INFRASTRUCTURE_ERROR_NAMES = {'ReadTimeout', 'WriteTimeout', 'ConnectTimeout', '
                               'HTTPStatusError', 'TimeoutError', 'ConnectionError'}
 
 
-OUTLINE_CACHE_VERSION = 'notice-outline-v1'
+OUTLINE_CACHE_VERSION = 'notice-outline-v2'  # v2: applicant filter verdicts stored with the outline
 
 
 def notice_outline_path(args, scoped):
@@ -24,12 +24,16 @@ def notice_outline_path(args, scoped):
     if directory is None:
         return None
     from .builder import request_system, estimate_tokens
+    from . import applicant_filter
     import os
     # Results of a dedicated extraction model are cached apart from the general model's.
     model = os.getenv('COMPANY_INFORMATION_OUTLINE_MODEL') or generation_model_key()
+    # The filter runs on the general model; its prompts and on/off state are part of the result.
+    filtering = [generation_model_key(), request_system('applicant_filter'), request_system('applicant_check')] \
+        if applicant_filter.enabled() else None
     key = hashlib.sha256(json.dumps([OUTLINE_CACHE_VERSION, [[str(r['id']), r['text']] for r in scoped],
         model, args.generation_context, args.chain_max_sections, request_system('outline'),
-        estimate_tokens('가')], ensure_ascii=False).encode()).hexdigest()
+        estimate_tokens('가'), filtering], ensure_ascii=False).encode()).hexdigest()
     return Path(directory) / 'outline' / (key + '.json')
 
 
@@ -87,6 +91,7 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
     from .screening import screen_requirements
     from .progress_logging import emit, operation
     from .payload import build_source_payload, export_payload
+    from . import applicant_filter
     args.output.mkdir(parents=True, exist_ok=True)
     owners = sorted({str(r['owner_id']) for d in reports for r in d.get('paragraph_matches',[])} |
                     {str(d['owner_id']) for d in reports if d.get('owner_id')})
@@ -140,6 +145,12 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
             else:
                 requirements = prioritize_requirements(
                     extract_requirements(scoped, args, extract_generate, reviews, progress), scoped)
+                if applicant_filter.enabled():
+                    # Once per notice and cached with the outline: exempt from the work budget.
+                    requirements = applicant_filter.filter_requirements(requirements, extract_generate, reviews)
+                    emit(args,'outline','applicant_filter',budget_exempt=True,
+                         kept=sum(not applicant_filter.excluded(r) for r in requirements),
+                         excluded=sum(applicant_filter.excluded(r) for r in requirements))
                 if shared is not None:
                     save(shared, {'requirements': requirements, 'extraction_reviews': list(reviews)})
             versions_by_notice = {str(row['id']): str(row.get('version_id') or '') for row in scoped}
@@ -355,6 +366,15 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
             for start in range(0, total, SCREEN_CHUNK):
                 indexes = list(range(start, min(start + SCREEN_CHUNK, total)))
                 todo = [i for i in indexes if str(i) not in screened_map]
+                if applicant_filter.enabled():
+                    # Excluded by the applicant filter: listed as excluded, never searched or verified.
+                    for i in todo:
+                        if applicant_filter.excluded(requirements_list[i]):
+                            reason = requirements_list[i]['applicant_filter'].get('reason', '')
+                            screened_map[str(i)] = {'requirement': requirements_list[i], 'status': 'not_applicable',
+                                                    'reason': ('회사자료로 작성·입증할 항목이 아니라고 판정했습니다. ' + reason).strip(),
+                                                    'done': True}
+                    todo = [i for i in todo if str(i) not in screened_map]
                 if todo:
                     if budget.remaining('screening')[1] < budget.expected_call_seconds():
                         for i in todo:
