@@ -125,4 +125,63 @@ class DataTests(unittest.TestCase):
         self.assertEqual(prediction_error_kind(ValueError('출력 한도 도달')), 'output_truncated')
         self.assertEqual(prediction_error_kind(ValueError('인용과 출처 ID가 다릅니다.')), 'source_error')
 
+    def test_resume_keeps_64_predictions_and_leaves_only_9(self):
+        from pipeline import resume_predictions
+        from core import canonical, write_json
+        rows, saved = [], []
+        for i in range(73):
+            row = copy.deepcopy(self.rows[0])
+            row['id'] = f'sample-{i}'
+            rows.append(row)
+            if i < 64:
+                saved.append({key: row[key] for key in ('id', 'notice_id', 'split_group')})
+                saved[-1].update(gold=row['answer'], raw=canonical(row['answer']),
+                    prediction=row['answer'], valid=True, counts=citation_counts(row['answer'], row['answer']))
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory) / 'evaluation'
+            write_json(folder / 'predictions.json', saved)
+            before = (folder / 'predictions.json').read_bytes()
+            with self.assertRaises(ValueError): resume_predictions(folder, rows, {'model': 'same'})
+            actual, legacy, completed = resume_predictions(folder, rows, {'model': 'same'}, True)
+            self.assertEqual(len(actual), 64)
+            self.assertEqual(len(rows[len(actual):]), 9)
+            self.assertTrue(legacy)
+            self.assertFalse(completed)
+            self.assertEqual(before, (folder / 'predictions.json').read_bytes())
+            self.assertEqual(len(list(folder.glob('predictions-before-resume-*.json'))), 1)
+            with self.assertRaises(ValueError): resume_predictions(folder, rows, {'model': 'changed'}, True)
+
+    def test_resume_rejects_changed_gold_and_prefix_without_writing(self):
+        from pipeline import resume_predictions
+        from core import canonical, write_json
+        row = self.rows[0]
+        saved = {key: row[key] for key in ('id', 'notice_id', 'split_group')}
+        saved.update(gold={'sections': []}, raw=canonical(row['answer']), prediction=row['answer'], valid=True)
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            write_json(folder / 'predictions.json', [saved])
+            before = (folder / 'predictions.json').read_bytes()
+            with self.assertRaises(ValueError): resume_predictions(folder, [row], {}, True)
+            self.assertEqual(before, (folder / 'predictions.json').read_bytes())
+            self.assertFalse((folder / 'evaluation-state.json').exists())
+
+    def test_completed_evaluation_skips_model_loading_on_resume(self):
+        from unittest.mock import patch
+        from pipeline import evaluate
+        from core import canonical, write_json
+        row = self.rows[0]
+        record = {key: row[key] for key in ('id', 'notice_id', 'split_group')}
+        record.update(gold=row['answer'], raw=canonical(row['answer']), prediction=row['answer'],
+                      valid=True, counts=citation_counts(row['answer'], row['answer']))
+        identity = {'kind': 'baseline', 'split': 'test', 'model_revision': 'same', 'data_digest': 'same'}
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory) / 'evaluation/baseline-test'
+            write_json(folder / 'predictions.json', [record])
+            write_json(folder / 'metrics.json', {**identity, 'samples': 1})
+            with patch('pipeline.prepared', return_value=({'test': [row]}, {})), \
+                 patch('pipeline.evaluation_identity', return_value=identity), \
+                 patch('pipeline.load_model') as loader:
+                evaluate({'output_dir': directory}, split='test', resume=True)
+                loader.assert_not_called()
+
 if __name__ == '__main__': unittest.main()
