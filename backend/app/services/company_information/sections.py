@@ -276,6 +276,41 @@ def quote_of(cited, texts):
     return first['row'], first['text']
 
 
+# Screening criteria: the quote span stays exact; only the condition list handed to the
+# screener is cleaned. Wrapped sentences are rejoined and score/table-only cells dropped.
+BULLET = re.compile(r'^(?:[\u2460-\u2473]|[-\u2022\u00b7\u2023*\u203b\u25cb\u274d\u25ce\u25a1\u25a0\u25a3\u25c6]|m\s'
+                    r'|\d{1,2}[.)]\s*|\(\d{1,2}\)|[\uac00-\ud558][.)]\s)')
+SCORE_CELL = re.compile(r'[\s\d.,~%()\-\u2013\u223c점이상미만하초과배구간]*')
+
+
+def hangul(text):
+    """Hangul letters that are not part of a score band word (이상, 미만, 점 ...)."""
+    return len(re.findall(r'[\uac00-\ud7a3]', re.sub(r'이상|미만|이하|초과|배점|점', '', text)))
+
+
+def criteria_of(quote):
+    """Conditions to verify: wrapped lines rejoined, score cells removed, near-empty lines dropped."""
+    joined, table = [], []
+    for raw in quote.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if '|' in line:
+            cells = [c.strip() for c in line.split('|')]
+            line = ' '.join(c for c in cells if c and not SCORE_CELL.fullmatch(re.sub(r'^[\u2460-\u2473]', '', c)))
+            if line:
+                joined.append(line); table.append(True)
+            continue
+        if joined and not table[-1] and not BULLET.match(line):
+            joined[-1] += ' ' + line
+        else:
+            joined.append(line); table.append(False)
+    found = [re.sub(r'\s+', ' ', line) for line in joined if hangul(line) >= 3]
+    if not found:
+        found = [line.strip() for line in quote.splitlines() if any(c.isalpha() for c in line)]
+    return list(dict.fromkeys(found))
+
+
 def normalized(title):
     return re.sub(r'[\W_]+', '', title.replace('(해당 시)', ''))
 
@@ -318,7 +353,8 @@ def extract_requirements(rows, generate, reviews, progress=None):
         row, quote = quote_of(item['cited'], texts)
         requirement = {'category': CATEGORY[item['kind']], 'title': item['title'], 'query': item['query'],
                        'notice_ids': [row], 'requirement_quote': quote, 'group': group(item),
-                       'section_kind': item['kind'], 'section': item['section']}
+                       'section_kind': item['kind'], 'section': item['section'],
+                       'criteria': criteria_of(quote)}
         if item.get('condition'):
             requirement['condition'] = item['condition']
         seen[key] = requirement

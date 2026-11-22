@@ -126,6 +126,44 @@ class SectionExtractionTest(unittest.TestCase):
             self.assertTrue(s.enabled())
 
 
+class CriteriaTest(unittest.TestCase):
+    """Screening criteria are cleaned; the quote shown in the result stays the exact span."""
+    def test_wrapped_sentence_is_rejoined_and_score_cells_are_dropped(self):
+        quote = ('❍ 신청일 기준 최근 결산 부채비율이 500% 미만인\n기업으로서 자본잠식 상태가 아닌 기업\n'
+                 '(8) | 점\n| | | 이상 | | 미만 |')
+        self.assertEqual(s.criteria_of(quote),
+                         ['❍ 신청일 기준 최근 결산 부채비율이 500% 미만인 기업으로서 자본잠식 상태가 아닌 기업'])
+
+    def test_bullets_stay_separate_and_score_bands_are_removed(self):
+        self.assertEqual(s.criteria_of('(30) | 청년직원 비율\n| ① 10%이상 | 15점 | ② 5%이상 | 10점'), ['청년직원 비율'])
+        self.assertEqual(s.criteria_of('- 국세·지방세 체납 기업\n- 부채비율 1,000% 이상 기업\n1. 업력 3년 이상'),
+                         ['- 국세·지방세 체납 기업', '- 부채비율 1,000% 이상 기업', '1. 업력 3년 이상'])
+
+    def test_falls_back_to_the_quote_lines(self):
+        self.assertEqual(s.criteria_of('(8) | 점'), ['(8) | 점'])
+
+    def test_extracted_requirements_carry_criteria_without_changing_the_quote(self):
+        requirements, _ = extract()
+        rows = {r['id']: r['text'] for r in ROWS}
+        for requirement in requirements:
+            self.assertTrue(requirement['criteria'])
+            self.assertIn(requirement['requirement_quote'], rows[requirement['notice_ids'][0]])
+        self.assertFalse(any('15점' in c for r in requirements for c in r['criteria']))
+
+
+class SearchTextTest(unittest.TestCase):
+    def test_section_requirements_also_search_with_the_company_query(self):
+        try:
+            from app.services.company_information.bounded import search_text_of
+        except ImportError as error:  # bounded needs httpx; runs in the backend venv
+            self.skipTest(str(error))
+        section = {'section_kind': 'eligibility', 'query': '회사의 부채비율, 재무상태표'}
+        self.assertEqual(search_text_of('부채비율 기준은 무엇인가요?', section),
+                         '부채비율 기준은 무엇인가요?\n회사의 부채비율, 재무상태표')
+        self.assertEqual(search_text_of('질문', {'query': '줄 단위 추출'}), '질문')
+        self.assertEqual(search_text_of('질문', {'section_kind': 'form', 'query': '질문'}), '질문')
+
+
 class BoundedWiringTest(unittest.TestCase):
     def test_modules_imported_in_the_bounded_chain_are_never_reassigned(self):
         """Regression: 'sections' (module) was later reused as the verified-items list -> AttributeError."""

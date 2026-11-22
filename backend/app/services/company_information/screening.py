@@ -29,7 +29,10 @@ def screen_requirements(requirements, notices, owner, args, generate, progress=N
         quote = requirement.get('requirement_quote', '')
         source = next((rows[str(i)] for i in requirement.get('notice_ids', [])
                        if str(i) in rows and quote.strip() and quote in rows[str(i)]['text']), None)
-        clauses = list(dict.fromkeys(line.strip() for line in quote.splitlines() if any(c.isalpha() for c in line)))
+        # Section-extracted requirements carry cleaned criteria (wrapped lines rejoined, score cells
+        # dropped); the exact quote still goes to the screener as source_quote.
+        clauses = list(dict.fromkeys(requirement.get('criteria') or
+                                     (line.strip() for line in quote.splitlines() if any(c.isalpha() for c in line))))
         # Context informs interpretation; only quoted criteria may establish a requirement.
         context = []
         if source:
