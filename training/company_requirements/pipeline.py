@@ -106,10 +106,83 @@ def load_model(config, training=False, adapter=False):
     return model, dtype
 
 
-def evaluate(config, kind='baseline', split='validation', model=None, tokenizer=None, destination=None):
+def evaluation_identity(config, manifest, kind, split):
+    import hashlib
+    identity = {key: manifest[key] for key in ('config_fingerprint', 'contract', 'data_digest')}
+    identity.update(kind=kind, split=split, model_revision=config['base_revision'])
+    if kind == 'finetuned':
+        folder = Path(config['output_dir']) / 'adapter'
+        files = sorted(p for p in folder.iterdir() if p.name == 'adapter_config.json' or p.suffix in ('.safetensors', '.bin'))
+        if not any(p.suffix in ('.safetensors', '.bin') for p in files):
+            raise ValueError('저장된 학습 어댑터 가중치가 없습니다.')
+        hashes = {}
+        for path in files:
+            sha = hashlib.sha256()
+            with path.open('rb') as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                    sha.update(chunk)
+            hashes[path.name] = sha.hexdigest()
+        identity['adapter_hashes'] = hashes
+    return identity
+
+
+def resume_predictions(folder, rows, identity, resume=False):
+    """Validate the exact saved prefix; never skip or repair an unknown sample."""
+    if folder.exists() and not resume:
+        raise ValueError('평가 결과를 덮어쓰지 않습니다. 중단된 평가는 --resume으로 재개하세요: ' + str(folder))
+    path = folder / 'predictions.json'
+    metadata = folder / 'evaluation-state.json'
+    legacy = folder.exists() and not metadata.exists()
+    if metadata.exists():
+        state = json.loads(metadata.read_text(encoding='utf-8'))
+        if state['identity'] != identity:
+            raise ValueError('기존 평가의 데이터·모델·프롬프트 또는 어댑터가 다릅니다. 재개를 중단합니다.')
+        legacy = state.get('legacy_results_adopted', False)
+    saved = json.loads(path.read_text(encoding='utf-8')) if path.exists() else []
+    if not isinstance(saved, list) or len(saved) > len(rows):
+        raise ValueError('저장된 평가 결과의 형식·개수가 잘못되었습니다.')
+    for record, row in zip(saved, rows):
+        if any(record.get(key) != row.get(key) for key in ('id', 'notice_id', 'split_group')) or record.get('gold') != row['answer']:
+            raise ValueError('저장 결과의 표본 순서·정답이 현재 시험 자료와 다릅니다.')
+        if not isinstance(record.get('raw'), str) or not isinstance(record.get('valid'), bool):
+            raise ValueError('저장 결과가 불완전합니다.')
+        if record['valid']:
+            parsed = json.loads(record['raw'])
+            validate_answer(parsed, row['input'])
+            if parsed != record.get('prediction'):
+                raise ValueError('저장된 원시 출력과 prediction이 다릅니다.')
+        expected = citation_counts(row['answer'], record['prediction'] if record['valid'] else {'sections': []})
+        if expected != record.get('counts'):
+            raise ValueError('저장된 평가 점수가 원본 결과와 다릅니다.')
+        record.setdefault('error_kind', 'legacy_validation_error' if not record['valid'] else None)
+    metrics_path = folder / 'metrics.json'
+    if metrics_path.exists():
+        metrics = json.loads(metrics_path.read_text(encoding='utf-8'))
+        if len(saved) != len(rows) or metrics.get('samples') != len(rows) or any(
+            metrics.get(key) != identity[key] for key in ('kind', 'split', 'model_revision', 'data_digest')):
+            raise ValueError('완료된 평가 지표가 현재 결과·설정과 다릅니다.')
+    folder.mkdir(parents=True, exist_ok=True)
+    if resume and saved and not metrics_path.exists():
+        import shutil
+        shutil.copy2(path, folder / f'predictions-before-resume-{time.time_ns()}.json')
+    write_json(metadata, {'identity': identity, 'legacy_results_adopted': legacy,
+                         'note': '이전 버전 결과는 표본·정답·원시출력·점수를 대조해 인계했습니다. 당시 어댑터 해시는 기록되지 않아 소급 입증할 수 없습니다.' if legacy else None})
+    return saved, legacy, metrics_path.exists()
+
+
+def evaluate(config, kind='baseline', split='validation', model=None, tokenizer=None, destination=None, resume=False):
+    splits, manifest = prepared(config)
+    folder = Path(destination or (Path(config['output_dir']) / 'evaluation' / f'{kind}-{split}'))
+    identity = evaluation_identity(config, manifest, kind, split)
+    predictions, legacy, completed = resume_predictions(folder, splits[split], identity, resume)
+    if completed:
+        print('이미 완료된 평가를 유지합니다:', folder, flush=True)
+        print((folder / 'metrics.json').read_text(encoding='utf-8'))
+        return
+    resumed_count = len(predictions)
+    print(f'평가 재개: 저장 {resumed_count} / 전체 {len(splits[split])}, 남은 {len(splits[split])-resumed_count}', flush=True)
     import torch
     from transformers import set_seed
-    splits, manifest = prepared(config)
     set_seed(config['seed'])
     tokenizer = tokenizer or tokenizer_for(config)
     owned_model = model is None
@@ -118,13 +191,8 @@ def evaluate(config, kind='baseline', split='validation', model=None, tokenizer=
     model.eval()
     old_cache = model.config.use_cache
     model.config.use_cache = True
-    predictions = []
-    folder = Path(destination or (Path(config['output_dir']) / 'evaluation' / f'{kind}-{split}'))
-    if folder.exists():
-        raise ValueError('평가 결과를 덮어쓰지 않습니다: ' + str(folder))
-    folder.mkdir(parents=True)
     try:
-        for row in splits[split]:
+        for row in splits[split][resumed_count:]:
             inputs = tokenizer(render_prompt(tokenizer, row), return_tensors='pt', add_special_tokens=False).to('cuda:0')
             if inputs['input_ids'].shape[1] + config['max_new_tokens'] > config['max_length']:
                 raise ValueError('입력 길이 변경 감지: ' + row['id'])
@@ -160,6 +228,7 @@ def evaluate(config, kind='baseline', split='validation', model=None, tokenizer=
                 'valid': valid, 'truncated': truncated, 'error': error, 'error_kind': error_kind, 'raw': raw, 'prediction': answer,
                 'gold': row['answer'], 'counts': counts, 'elapsed_seconds': elapsed, 'new_tokens': len(generated)})
             write_json(folder / 'predictions.json', predictions)
+            print(f'평가 저장: {len(predictions)} / {len(splits[split])} | {row["id"]} | valid={valid}', flush=True)
         metrics = aggregate_metrics(predictions)
         from collections import Counter
         metrics['error_counts'] = dict(Counter(r['error_kind'] for r in predictions if r['error_kind']))
@@ -167,6 +236,8 @@ def evaluate(config, kind='baseline', split='validation', model=None, tokenizer=
         metrics.update(kind=kind, split=split, model_revision=config['base_revision'],
                        data_digest=manifest['data_digest'], mean_seconds=sum(r['elapsed_seconds'] for r in predictions)/len(predictions),
                        constrained_decoding=False, smoke_test=manifest['smoke_test'])
+        metrics.update(resumed_samples=resumed_count, newly_evaluated_samples=len(predictions)-resumed_count,
+                       legacy_results_adopted=legacy)
         write_json(folder / 'metrics.json', metrics)
         with (folder / 'review.csv').open('w', encoding='utf-8-sig', newline='') as stream:
             writer = csv.DictWriter(stream, fieldnames=['id', 'gold', 'prediction', 'valid', 'missing_requirements',
@@ -260,6 +331,6 @@ def main():
     if args.action == 'prepare': prepare(config)
     elif args.action == 'train': train(config, args.resume)
     elif args.action == 'merge': merge(config)
-    else: evaluate(config, 'baseline' if args.action == 'baseline' else 'finetuned', args.split)
+    else: evaluate(config, 'baseline' if args.action == 'baseline' else 'finetuned', args.split, resume=args.resume)
 
 if __name__ == '__main__': main()

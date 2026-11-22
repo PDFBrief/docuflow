@@ -153,3 +153,15 @@ Vultr/Ollama 모델명은 `company-requirements-v1`처럼 별도로 등록합니
 - reviewed=true를 일괄 지정하지 않습니다. allow_ai_reviewed=True는 ai_review_status/ai_review_version/ai_review_notes가 모두 있는 행만 허용합니다.
 - held_for_context.jsonl의 39개는 학습에서 제외합니다. 원본 첨부 시각 대조·tokenizer 검사는 별도로 필요합니다.
 - CUDA 13.0 호환 bitsandbytes 0.49.0 및 실제 NF4 순전파/역전파 사전검사를 포함합니다.
+
+## 중단된 최종 평가 재개
+- 같은 계정 Drive에 저장된 실험을 사용합니다. 재학습·데이터 재분할·이전 결과 삭제는 하지 않습니다.
+- 노트북의 파일 준비/설치/GPU·Drive 연결 후 `런타임 중단 후 기존 시험 평가 복원` 셀을 실행합니다.
+- RESUME_EXISTING_EVALUATION=True, RESUME_RUN_NAME=실제 기존 폴더명(예: requirements-v3-run-1).
+- 9단계를 RUN_FINAL_TEST=True로 실행합니다. baseline/evaluate 모두 --resume을 사용하므로 완료된 원본 평가는 그대로 유지하고 나머지만 평가합니다.
+- CLI: python pipeline.py evaluate --config config.json --split test --resume
+- 재개 시 저장 표본의 ID·순서·정답·원시 출력·점수를 검사합니다. 기존 predictions는 별도 백업하며 새 결과는 임시파일 작성 후 교체합니다.
+- 이후 평가부터 모델·설정·데이터·계약·어댑터 해시를 evaluation-state.json에 기록합니다.
+- 이전 평가의 어댑터 해시는 소급 확인할 수 없으므로 legacy_results_adopted를 결과에 명시합니다. 같은 실험 폴더의 변경되지 않은 어댑터를 사용하세요.
+- 원본 프롬프트·데이터·모델을 바꾸면 같은 평가로 이어 붙이지 않습니다.
+- CPU 평가는 추가하지 않았습니다. GPU 런타임을 사용하세요.
