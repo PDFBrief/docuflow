@@ -94,7 +94,8 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
     from .screening import screen_requirements
     from .progress_logging import emit, operation
     from .payload import build_source_payload, export_payload
-    from . import applicant_filter, sections
+    from . import applicant_filter
+    from . import sections as section_reader  # "sections" is the verified-items list below
     args.output.mkdir(parents=True, exist_ok=True)
     owners = sorted({str(r['owner_id']) for d in reports for r in d.get('paragraph_matches',[])} |
                     {str(d['owner_id']) for d in reports if d.get('owner_id')})
@@ -147,14 +148,14 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                 emit(args,'outline','shared_cache_hit',requirements=len(requirements),budget_exempt=True)
             else:
                 requirements = None
-                if sections.enabled():
+                if section_reader.enabled():
                     # Read by section; a malformed answer falls back to the line-by-line outline.
                     try:
                         requirements = prioritize_requirements(
-                            sections.extract_requirements(scoped, extract_generate, reviews, progress), scoped)
+                            section_reader.extract_requirements(scoped, extract_generate, reviews, progress), scoped)
                         emit(args,'outline','section_extraction',budget_exempt=True,
-                             write=sum(not sections.is_checklist(r) for r in requirements),
-                             checklist=sum(sections.is_checklist(r) for r in requirements))
+                             write=sum(not section_reader.is_checklist(r) for r in requirements),
+                             checklist=sum(section_reader.is_checklist(r) for r in requirements))
                     except ValueError as error:  # SectionExtractionError or a model answer that failed validation
                         if isinstance(error, BudgetLimit):
                             raise
@@ -386,7 +387,7 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                 todo = [i for i in indexes if str(i) not in screened_map]
                 for i in todo:
                     requirement = requirements_list[i]
-                    if sections.is_checklist(requirement):
+                    if section_reader.is_checklist(requirement):
                         # Submission documents and exclusions no company file shows: listed for the
                         # applicant to tick, never searched or verified. 'not_applicable' keeps every
                         # completion rule treating them as done; the report lists them separately.
