@@ -54,6 +54,8 @@ def summarize_requirements(records) -> dict | None:
 
     summary = {"total": len(records)}
     summary.update({group: sum(counts[s] for s in statuses) for group, statuses in REQUIREMENT_GROUPS.items()})
+    # Part of "excluded": listed for the applicant to tick, not searched in the uploads.
+    summary["checklist"] = sum((r.get("requirement") or {}).get("group") == "checklist" for r in records)
     summary["missing_titles"] = titles("missing_evidence")
     summary["unchecked_titles"] = titles("unchecked")
     return summary
