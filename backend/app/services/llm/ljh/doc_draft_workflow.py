@@ -1777,6 +1777,10 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
             ).all()
             # 양식 자체에 이미 적힌 값도 근거로 이어서 사용할 수 있습니다.
             sources: list[ToolSource] = list(field["sources"])
+            company_status = "not_ready"
+            company_items = 0
+            missing_refs = 0
+            missing_paragraphs = 0
             for doc, version, paragraph, _link, block in rows:
                 source = ToolSource(
                     document_id=doc.id,
@@ -1802,12 +1806,20 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                         model,
                         limit=3,
                     )
-                except HTTPException:
+                    company_status = "ok"
+                except HTTPException as exc:
                     # 문서 목록을 불러온 뒤 회사 요약의 원본이 바뀌었을 수 있습니다.
                     company = {"items": []}
+                    company_status = "http_error"
+                    log.warning(
+                        "draft_company_evidence_search_failed request_id=%s field_position=%d status_code=%d",
+                        ctx.request_id, index, exc.status_code,
+                    )
+                company_items = len(company["items"])
                 for item in company["items"]:
                     refs = item.get("sourceRefs") or []
                     if not refs:
+                        missing_refs += 1
                         continue
                     ref = refs[0]
                     paragraph_id = UUID(str(ref["paragraph_id"]))
@@ -1848,6 +1860,17 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                         )
                         if source not in sources:
                             sources.append(source)
+                    else:
+                        missing_paragraphs += 1
+            counts = Counter(source.source_type for source in sources)
+            log.info(
+                "draft_evidence_retrieved request_id=%s field_position=%d "
+                "template_count=%d applicant_count=%d announcement_count=%d company_count=%d "
+                "company_search=%s company_result_count=%d company_missing_ref_count=%d company_missing_paragraph_count=%d",
+                ctx.request_id, index, counts["template"], counts["applicant"],
+                counts["announcement"], counts["company"], company_status, company_items,
+                missing_refs, missing_paragraphs,
+            )
             per_field.append(sources)
     return {"field_evidence": per_field}
 
@@ -2096,6 +2119,14 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                     value for value in item.evidence_indexes
                     if value < 0 or value >= len(evidence[index])
                 ]
+                log.info(
+                    "draft_section_model_result request_id=%s batch=%d field_position=%d "
+                    "evidence_count=%d selected_count=%d invalid_reference_count=%d "
+                    "content_present=%s evidence_label_present=%s missing_count=%d",
+                    state["context"].request_id, batch_number, index, len(evidence[index]),
+                    len(item.evidence_indexes), len(invalid_indexes), bool(item.content.strip()),
+                    bool(item.evidence_label.strip()), len(item.missing_information),
+                )
                 if invalid_indexes:
                     log.warning(
                         "draft_section_generation_evidence_mismatch request_id=%s model=%s batch=%d field_position=%d evidence_count=%d invalid_reference_count=%d",
@@ -2130,6 +2161,7 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
     sections, missing = [], list(state.get("form_extraction_warnings", []))
     for index, (field, item, sources) in enumerate(zip(fields, generated_sections, evidence)):
         review_items: list[DraftReviewItem] = []
+        verification = "not_checked"
         if index in empty_queries:
             used = []
             absent = ["항목명과 작성 규칙이 비어 있어 근거를 검색하지 못했습니다. 원본에서 직접 확인해 주세요."]
@@ -2152,11 +2184,14 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                 and item.content.strip()
                 and not _grounded_content(field, item.content, used, item.evidence_label)
             ):
+                verification = "failed"
                 message = f"{field['field_label']}: 원문에서 항목과 값을 함께 확인하지 못해 작성하지 않음"
                 absent.append(message)
                 review_items.append({"category": "evidence", "message": message})
                 used = []
                 item = None
+            elif field["value_status"] != "filled" and item.content.strip():
+                verification = "passed"
             elif not item.content.strip() and not absent:
                 message = f"{field['field_label']}: 작성할 값을 확인하지 못했습니다."
                 absent.append(message)
@@ -2170,6 +2205,13 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                 message = f"{field['field_label']}: 원본 신청서에서 빈칸 위치를 특정하지 못해 파일에 채우지 못함"
                 absent.append(message)
                 review_items.append({"category": "location", "message": message})
+        log.info(
+            "draft_section_verified request_id=%s field_position=%d target_present=%s "
+            "evidence_count=%d used_count=%d verification=%s content_accepted=%s review_count=%d",
+            state["context"].request_id, index, bool(field.get("fill_target")), len(sources),
+            len(used), verification, bool(item is not None and item.content.strip() and (used or field["existing_value"])),
+            len(review_items),
+        )
         absent = list(dict.fromkeys(absent))
         sections.append(
             {

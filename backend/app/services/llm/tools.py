@@ -97,8 +97,11 @@ class AgentTool:
         #     content = ToolResult.failure(
         #         "result_too_large", "결과가 너무 큽니다. 조회 범위를 줄여주세요."
         #     ).model_dump_json()
-        log.info("Content length: %d", len(content))
-        log.info("Content: %s", content)
+        if self.name == "create_document_draft":
+            log.info("draft_tool_result_serialized request_id=%s content_length=%d", self.context.request_id, len(content))
+        else:
+            log.info("Content length: %d", len(content))
+            log.info("Content: %s", content)
         return content
 
     def _unexpected_error(self) -> str:

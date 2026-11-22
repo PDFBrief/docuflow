@@ -1905,7 +1905,9 @@ class DraftGenerationBatchTests(unittest.TestCase):
         ]
         session = MagicMock()
         session.__enter__.return_value = db
-        with patch("app.database.get_session_factory", return_value=lambda: session), patch(
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="INFO") as logs, patch(
+            "app.database.get_session_factory", return_value=lambda: session
+        ), patch(
             "app.services.llm.ljh.doc_draft_workflow._require_current_scope",
             return_value=SimpleNamespace(id=uuid4()),
         ), patch("app.services.summary_embedding.embed_summary", return_value={
@@ -1917,6 +1919,116 @@ class DraftGenerationBatchTests(unittest.TestCase):
         self.assertEqual(len(sources), 1)
         self.assertEqual(sources[0].excerpt, "주소: 원본주소")
         self.assertEqual(sources[0].block_id, block_id)
+        entry = "\n".join(logs.output)
+        self.assertIn("field_position=0", entry)
+        self.assertIn("company_search=ok", entry)
+        self.assertIn("company_result_count=1", entry)
+        self.assertIn("company_count=1", entry)
+        self.assertNotIn("원본주소", entry)
+        self.assertNotIn("요약주소", entry)
+
+    def test_company_search_error_is_distinguishable_from_no_results(self):
+        from fastapi import HTTPException
+        from unittest.mock import MagicMock
+        from app.services.llm.ljh.doc_draft_workflow import retrieve_evidence_node
+
+        state = self.fields_state(1)
+        state["selected_form"] = {"version_id": uuid4()}
+        state["company_summary_ready_for_draft"] = True
+        db = MagicMock()
+        db.execute.return_value.all.return_value = []
+        session = MagicMock()
+        session.__enter__.return_value = db
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="INFO") as logs, patch(
+            "app.database.get_session_factory", return_value=lambda: session
+        ), patch("app.services.llm.ljh.doc_draft_workflow._require_current_scope",
+            return_value=SimpleNamespace(id=uuid4())
+        ), patch("app.services.summary_embedding.embed_summary",
+            return_value={"embedding": [0.1], "dimensions": 1}
+        ), patch("app.services.company_information_service.search_units",
+            side_effect=HTTPException(status_code=409, detail="private error")
+        ):
+            retrieve_evidence_node(state)
+        entry = "\n".join(logs.output)
+        self.assertIn("draft_company_evidence_search_failed", entry)
+        self.assertIn("status_code=409", entry)
+        self.assertIn("company_search=http_error", entry)
+        self.assertNotIn("private error", entry)
+
+    def test_generation_logs_distinguish_empty_output_and_failed_verification(self):
+        state = self.fields_state(2)
+        state["form_fields"][0]["field_label"] = "private label"
+        state["form_fields"][1]["field_label"] = "another private label"
+        state["field_evidence"] = [[self.source.model_copy(update={
+            "source_type": "applicant", "excerpt": "private source",
+        })] for _ in range(2)]
+        real_client = httpx.Client
+
+        def respond(_request):
+            return httpx.Response(200, json={"done": True, "message": {
+                "content": json.dumps({"sections": [
+                    {"content": "", "evidence_indexes": []},
+                    {"content": "private value", "evidence_indexes": [0]},
+                ]}),
+            }})
+
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="INFO") as logs, patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm
+        ), patch("app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond))
+        ):
+            result = generate_grounded_sections_node(state)
+        self.assertEqual([section["content"] for section in result["sections"]], ["", ""])
+        entries = [record.getMessage() for record in logs.records]
+        first = next(x for x in entries if "draft_section_model_result" in x and "field_position=0" in x)
+        second = next(x for x in entries if "draft_section_verified" in x and "field_position=1" in x)
+        self.assertIn("evidence_count=1 selected_count=0", first)
+        self.assertIn("content_present=False", first)
+        self.assertIn("verification=failed", second)
+        self.assertIn("content_accepted=False", second)
+        self.assertNotIn("private", "\n".join(entries))
+
+    def test_file_render_log_reports_positions_values_and_applied_count(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import MagicMock
+        from app.services.llm.ljh.doc_draft_persistence import create_draft_file_node
+
+        preparation_id, version_id = uuid4(), uuid4()
+        draft = SimpleNamespace(
+            preparation_id=preparation_id, form_version_id=version_id,
+            title="private title", output_document_id=None, revision=1,
+        )
+        version = SimpleNamespace(
+            id=version_id, document_id=uuid4(), is_current=True,
+            storage_key="private key", sha256="checksum",
+        )
+        db = MagicMock()
+        db.scalar.return_value = draft
+        db.get.side_effect = [version, SimpleNamespace()]
+        session = MagicMock()
+        session.__enter__.return_value = db
+        sections = [
+            {"fill_target": {"kind": "table_cell"}, "content": ""},
+            {"fill_target": {"kind": "table_cell"}, "content": "private value"},
+            {"fill_target": None, "content": "private value"},
+        ]
+        with TemporaryDirectory() as directory:
+            template = Path(directory) / "application.docx"
+            template.write_bytes(b"fixture")
+            with self.assertLogs("app.services.llm.ljh.doc_draft_persistence", level="INFO") as logs, patch(
+                "app.database.get_session_factory", return_value=lambda: session
+            ), patch("app.services.notice_store.storage_path", return_value=template), patch(
+                "app.services.llm.ljh.doc_draft_persistence._require_current_scope",
+                return_value=SimpleNamespace(id=preparation_id),
+            ), patch("app.services.llm.ljh.doc_draft_persistence.render_draft_file",
+                return_value=(b"", "", ".docx", "application/test", 0)
+            ):
+                result = create_draft_file_node(self.context, uuid4(), sections)
+        self.assertIsNone(result["output_document_id"])
+        entry = "\n".join(logs.output)
+        self.assertIn("section_count=3 target_count=2 content_count=2", entry)
+        self.assertIn("target_with_content_count=1 applied_count=0", entry)
+        self.assertNotIn("private", entry)
 
     def test_output_limited_batch_is_split_and_merged_in_order(self):
         real_client = httpx.Client
