@@ -126,6 +126,20 @@ class SectionExtractionTest(unittest.TestCase):
             self.assertTrue(s.enabled())
 
 
+class BoundedWiringTest(unittest.TestCase):
+    def test_modules_imported_in_the_bounded_chain_are_never_reassigned(self):
+        """Regression: 'sections' (module) was later reused as the verified-items list -> AttributeError."""
+        import ast
+        source = (Path(__file__).resolve().parents[1] / 'app/services/company_information/bounded.py').read_text(encoding='utf-8')
+        function = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == '_run_bounded_chain')
+        imported = {alias.asname or alias.name for node in ast.walk(function) if isinstance(node, ast.ImportFrom)
+                    for alias in node.names}
+        assigned = {node.id for node in ast.walk(function) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
+        assigned |= {node.name for node in ast.walk(function) if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node is not function}
+        self.assertIn('section_reader', imported)
+        self.assertEqual(imported & assigned, set())
+
+
 class ChecklistReportTest(unittest.TestCase):
     def test_checklist_is_listed_apart_from_excluded_notice_text(self):
         def record(title, status, **requirement):
