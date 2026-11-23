@@ -1,6 +1,10 @@
 ﻿"""근거 기반 문서 초안 툴의 공개 진입점입니다."""
 
 from uuid import UUID
+from contextlib import contextmanager
+import logging
+import time
+from collections.abc import Callable
 
 from app.services.llm.contracts import AgentContext, ToolResult, ToolSource
 from app.services.llm.tools import AgentTool
@@ -22,6 +26,33 @@ from .doc_draft_workflow import (
     route_after_form_load,
     route_after_generation,
 )
+
+log = logging.getLogger(__name__)
+
+
+@contextmanager
+def _draft_stage(context: AgentContext, stage: str):
+    started = time.perf_counter()
+    status = "failed"
+    log.info("draft_stage_started request_id=%s stage=%s", context.request_id, stage)
+    try:
+        yield
+        status = "completed"
+    finally:
+        log.info(
+            "draft_stage_finished request_id=%s stage=%s status=%s elapsed_ms=%d",
+            context.request_id, stage, status,
+            round((time.perf_counter() - started) * 1000),
+        )
+
+
+def _timed_node(
+    context: AgentContext, stage: str, node: Callable[[DraftWorkflowState], dict]
+) -> Callable[[DraftWorkflowState], dict]:
+    def run(state: DraftWorkflowState) -> dict:
+        with _draft_stage(context, stage):
+            return node(state)
+    return run
 
 
 def _review_groups(
@@ -70,11 +101,11 @@ def create_draft_handler(
     from langgraph.graph import END, START, StateGraph
 
     graph = StateGraph(DraftWorkflowState)
-    graph.add_node("inventory", authorize_and_inventory_node)
-    graph.add_node("load_form", load_selected_form_node)
-    graph.add_node("extract_fields", extract_form_fields_node)
-    graph.add_node("retrieve_evidence", retrieve_evidence_node)
-    graph.add_node("generate", generate_grounded_sections_node)
+    graph.add_node("inventory", _timed_node(context, "inventory", authorize_and_inventory_node))
+    graph.add_node("load_form", _timed_node(context, "load_form", load_selected_form_node))
+    graph.add_node("extract_fields", _timed_node(context, "extract_fields", extract_form_fields_node))
+    graph.add_node("retrieve_evidence", _timed_node(context, "retrieve_evidence", retrieve_evidence_node))
+    graph.add_node("generate", _timed_node(context, "generate", generate_grounded_sections_node))
     graph.add_edge(START, "inventory")
     graph.add_conditional_edges(
         "inventory",
@@ -112,10 +143,12 @@ def create_draft_handler(
         }
     )
     if result.get("sections"):
-        saved = persist_draft_node(context, result)
-        file_info = create_draft_file_node(
-            context, UUID(saved["draft_id"]), saved["sections"]
-        )
+        with _draft_stage(context, "persist_draft"):
+            saved = persist_draft_node(context, result)
+        with _draft_stage(context, "render_file"):
+            file_info = create_draft_file_node(
+                context, UUID(saved["draft_id"]), saved["sections"]
+            )
         missing = saved["missing_information"]
         file_warning = None
         if file_info["output_document_id"] is None:
