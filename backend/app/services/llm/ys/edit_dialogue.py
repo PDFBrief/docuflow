@@ -5,13 +5,14 @@ import os
 import re
 from uuid import UUID, uuid4, uuid5
 
-from app.services.llm.contracts import AgentContext, ResolvedEditTarget, ToolFailure
+from app.services.llm.contracts import AgentContext, ResolvedEditTarget, ToolFailure, ToolResult
 from .edit_dialogue_store import DialogueReply, DialogueStore
 from .edit_dialogue_schemas import (FOLLOWUP_PROMPT, VALUE_ANSWER_PROMPT, FollowupPlan, QuestionValueAnswer, PartialEditPlan,
     cancellation, choose, validate_followup)
 from .edit_preflight import inspect_plan, question, choice
 from .uploaded_schemas import AFFIRMATIVE_EDIT, ReplaceUploadedTextInput, non_editing_reason
 from .uploaded_documents import format_edit_result, replace_uploaded_document_text
+from .uploaded_pdf import FIELD_MATCH_VERSION
 
 
 def public_question(value):
@@ -45,7 +46,15 @@ def apply_answer(state, answer):
             return {"phase": "ask", "question": {**pending, "id": str(uuid4())}}
         context.update(uploaded_attachments=answer["fresh_attachments"], stale_attachments=answer.get("fresh_attachments_stale", False))
         return {"phase": "inspect", "context": context, "targets": [], "selected_regions": {}, "refresh_versions": False}
+    if kind == "filename" and selected == "all" and any(item["value"] == "all" for item in pending["choices"]):
+        filenames = [item["value"] for item in pending["choices"] if item["value"] != "all"]
+        return {"phase": "inspect", "plan": {**plan, "filename": None},
+            "batch_filenames": filenames, "targets": [], "selected_regions": {},
+            "revision": state.get("revision", 0) + 1}
     if kind == "location":
+        if any(candidate.get("field_label") and candidate.get("field_match_version") != FIELD_MATCH_VERSION
+               for candidate in pending["candidates"]):
+            return {"phase": "failed", "answer": "이 카드의 후보 위치를 다시 확인해야 합니다. 수정 요청을 다시 보내 주세요."}
         if selected is None and data.get("page_number"):
             candidates = [c for c in pending["candidates"] if c["page_number"] == data["page_number"]]
         elif selected == "all":
@@ -103,6 +112,49 @@ class EditDialogue:
             return DialogueReply(cached["content"], cached.get("interaction"))
         return self.run(recorded["state"])
 
+    def execute_batch(self, state, context, frozen):
+        failures = state["preflight_failures"]
+        results = [dict(target, status="failed", message=failures[target["document_id"]])
+                   for target in state["targets"] if target["document_id"] in failures]
+        failed = len(results)
+        total, updated, unchanged, truncated = failed, 0, 0, False
+        filenames_by_id = {UUID(target["document_id"]): target["filename"] for target in state["targets"]}
+        for filename in state["batch_filenames"]:
+            selected = tuple(target for target in frozen if filenames_by_id[target.document_id] == filename
+                             and str(target.document_id) not in failures)
+            if not selected:
+                continue
+            selected_ids = {target.document_id for target in selected}
+            file_context = context.model_copy(update={
+                "request_id": uuid5(context.request_id, filename),
+                "resolved_edit_targets": selected,
+                "uploaded_attachments": tuple(ref for ref in context.uploaded_attachments if ref.document_id in selected_ids),
+            })
+            try:
+                result = replace_uploaded_document_text(file_context,
+                    ReplaceUploadedTextInput.model_validate({**state["plan"], "filename": filename}),
+                    session_factory=self.store.factory)
+            except ToolFailure as error:
+                for _ in selected:
+                    results.append(dict(filename=filename, status="failed", message=error.result.error.message))
+                total += len(selected)
+                failed += len(selected)
+                continue
+            data = result.data
+            total += data["total"]
+            updated += data["updated"]
+            unchanged += data["unchanged"]
+            failed += data["failed"]
+            results.extend(data["documents"])
+            truncated |= data["results_truncated"]
+        data = dict(total=total, updated=updated, unchanged=unchanged, failed=failed,
+                    documents=results[:20], results_truncated=truncated or len(results) > 20,
+                    target_scope="selected_files")
+        if failed:
+            error = ToolResult.failure("unavailable", "일부 파일을 수정하지 못했습니다.").error
+            return ToolResult(status="error", data=data, error=error)
+        return ToolResult(status="success", data=data)
+
     def run(self, state):
         state = dict(state)
         if state["phase"] == "inspect":
@@ -123,8 +175,11 @@ class EditDialogue:
                 "request_id": uuid5(UUID(state["task_id"]), "plan:" + str(state.get("revision", 0))),
                 "resolved_edit_targets": frozen})
             try:
-                result = replace_uploaded_document_text(context, ReplaceUploadedTextInput.model_validate(state["plan"]),
-                    session_factory=self.store.factory)
+                if state.get("batch_filenames"):
+                    result = self.execute_batch(state, context, frozen)
+                else:
+                    result = replace_uploaded_document_text(context, ReplaceUploadedTextInput.model_validate(state["plan"]),
+                        session_factory=self.store.factory)
                 state.update(phase="completed" if result.status == "success" else "failed", answer=format_edit_result(result))
             except ToolFailure as error:
                 state.update(phase="failed", answer=error.result.error.message)
