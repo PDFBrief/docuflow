@@ -9,7 +9,7 @@ STATUS_LABELS = {
     # "Evidence found", not "requirement met": the cited text may say an item is missing.
     'supported': '근거 있음',
     'partial': '일부 근거',
-    'missing_evidence': '근거 없음',
+    'missing_evidence': '직접 작성',
     'budget_exhausted': '시간 한도로 미확인',
     'validation_error': '확인 중 오류',
     'screening_unresolved': '판정 보류',
@@ -18,8 +18,10 @@ STATUS_ORDER = ['supported', 'partial', 'missing_evidence', 'budget_exhausted', 
 EXCLUDED = ('not_applicable', 'invalid_requirement')
 # Listed by title at the end instead of one empty section each.
 COLLAPSED = ('budget_exhausted',)
+# Items the uploaded documents do not answer are listed by title only, as a to-write list:
+# an empty section per item with a "not found" sentence adds nothing for the reader.
+LISTED = ('missing_evidence',)
 STATUS_NOTES = {
-    'missing_evidence': '업로드한 자료에서 이 항목에 답하는 내용을 찾지 못했습니다.',
     'validation_error': '확인 중 오류가 발생했습니다.',
     'screening_unresolved': '회사자료로 확인할 항목인지 판정하지 못했습니다.',
 }
@@ -115,12 +117,11 @@ def _evidence_lines(record, sources, repeated):
         where = source.get('document_name', '업로드 자료')
         if source.get('page_number') is not None:
             where += f" {source['page_number']}쪽"
-        mark = '' if part.get('status') == 'supported' else ' (일부)'
         label = clean_cells(part.get('part', ''))
         # The part is usually the notice line itself; repeating it adds nothing.
-        prefix = '' if ' '.join(label.split()) == ' '.join(notice.split()) else f'{one_line(label, 80)}{mark}: '
-        if not prefix and mark:
-            prefix = '(일부) '
+        # Full vs partial support is kept in the data, not printed: a "(일부)" mark reads as
+        # doubt about the whole document.
+        prefix = '' if ' '.join(label.split()) == ' '.join(notice.split()) else f'{one_line(label, 80)}: '
         numbers[part.get('part')] = len(lines) + 1
         lines.append(f"{len(lines) + 1}. {prefix}“{one_line(clean_cells(quote), 600)}” — {where}")
     return numbers, lines
@@ -147,17 +148,22 @@ def render_requirements(requirements, sources, repeated=frozenset()):
         rendered.append((record, status, numbers, evidence))
     effective = lambda st: 'missing_evidence' if st == 'missing_evidence_unquotable' else st
     counts = {s: sum(effective(st) == s for _, st, _, _ in rendered) for s in STATUS_ORDER}
-    summary = ' · '.join(f'{STATUS_LABELS[s]} {n}' for s, n in counts.items() if n)
+    # Evidence strength is not labelled for the reader ("근거 있음" / "일부 근거" made every other
+    # item look unsupported); the summary only says what was written and what is left to write.
+    written = counts.pop('supported') + counts.pop('partial')
+    summary = ' · '.join([f'회사 자료로 작성 {written}'] * bool(written) +
+                         [f'{STATUS_LABELS[s]} {n}' for s, n in counts.items() if n])
     lines = ['', f'공고 요구사항 {len(shown)}개 — {summary}' if shown else '확인할 공고 요구사항이 없습니다.']
     notes = ([f'제출서류·신청 제외 조건 {len(checklist)}개는 공고문에서 확인'] if checklist else []) + \
             ([f'회사자료로 확인할 항목이 아닌 {len(excluded)}개 제외'] if excluded else [])
     if notes:
         lines[-1] += ' (' + ', '.join(notes) + ')'
     rank = {status: i for i, status in enumerate(STATUS_ORDER)}
-    detailed = [item for item in rendered if effective(item[1]) not in COLLAPSED]
+    detailed = [item for item in rendered if effective(item[1]) not in COLLAPSED + LISTED]
     for record, status, numbers, evidence in sorted(detailed, key=lambda item: rank.get(effective(item[1]), len(rank))):
         requirement = record.get('requirement', {})
-        lines += ['', f"## {requirement.get('title') or '요구사항'} — {STATUS_LABELS.get(effective(status), status)}"]
+        label = '' if effective(status) in ('supported', 'partial') else f" — {STATUS_LABELS.get(effective(status), status)}"
+        lines += ['', f"## {requirement.get('title') or '요구사항'}{label}"]
         notice = clean_cells(requirement.get('requirement_quote', ''))
         if notice:
             lines += ['', f"공고: {one_line(notice)}"]
@@ -175,6 +181,11 @@ def render_requirements(requirements, sources, repeated=frozenset()):
             lines += ['', '근거 원문:'] + evidence
         elif STATUS_NOTES.get(status):
             lines += ['', STATUS_NOTES[status]]
+    to_write = [record for record, status, _, _ in rendered if effective(status) in LISTED]
+    if to_write:
+        lines += ['', f'## 직접 작성할 항목 ({len(to_write)}개)', '']
+        lines += [f"- {one_line(r.get('requirement', {}).get('title') or r.get('requirement', {}).get('requirement_quote', ''), 80)}"
+                  for r in to_write]
     unchecked = [record for record, status, _, _ in rendered if effective(status) in COLLAPSED]
     if unchecked:
         lines += ['', f'## 아직 확인하지 못한 항목 ({len(unchecked)}개)', '',
