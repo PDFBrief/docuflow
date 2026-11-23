@@ -4,23 +4,23 @@ from pydantic import Field, model_validator
 from app.services.llm.contracts import ToolInput
 
 
-CHANGE_WORDS = re.compile(r"수정|변경|교체|편집|바꾸|바꿔|고치|고쳐|건드리|손대|replace|modify|edit|update", re.IGNORECASE)
+CHANGE_WORDS = re.compile(r"수정|변경|교체|편집|입력|바꾸|바꿔|고치|고쳐|건드리|손대|replace|modify|edit|update", re.IGNORECASE)
 NO_WRITE = re.compile(
-    r"(?:수정|변경|교체|편집|저장|실행|적용|작성|생성)\s*(?:은|는|을|를)?\s*"
+    r"(?:수정|변경|교체|편집|입력|저장|실행|적용|작성|생성)\s*(?:은|는|을|를)?\s*"
     r"(?:(?:하|해\s*주|해)지\s*(?:마|말|않|못)|금지|없이|안\s*(?:해|함|하|했|할)|[:：]?\s*[xX×](?!\w))"
     r"|(?:바꾸|바꿔\s*주|고치|고쳐\s*주|건드리|손대)\s*지\s*(?:마|말|않|못)"
-    r"|(?:안|못)\s*(?:바꿔|바꾸|고쳐|수정|변경|교체|편집)"
+    r"|(?:안|못)\s*(?:바꿔|바꾸|고쳐|수정|변경|교체|편집|입력)"
     r"|(?:do\s+not|don['’]t|never)\s+(?:actually\s+)?(?:change|modify|edit|replace|update|write|save)",
     re.IGNORECASE,
 )
 GUIDANCE = re.compile(
-    r"(?:수정|변경|교체|편집|바꾸는|바꿀)\s*(?:방법|절차)|(?:방법|절차).*?(?:알려|설명)"
+    r"(?:수정|변경|교체|편집|입력|바꾸는|바꿀)\s*(?:방법|절차)|(?:방법|절차).*?(?:알려|설명)"
     r"|(?:방법|절차)만|설명만|(?:예시|예제|테스트)\s*(?:문장|질문|케이스)|실행\s*하지\s*말고.*설명"
     r"|\b(?:explain|how\s+to|example|test\s+case)\b", re.IGNORECASE,
 )
 AFFIRMATIVE_EDIT = re.compile(
     r"(?:바꿔(?:\s*(?:줘|주세요|주십시오))?|바꾸(?:어)?\s*(?:줘|주세요|세요)|고쳐\s*(?:줘|주세요)"
-    r"|(?:변경|수정|교체|편집|설정|통일)(?:해\s*(?:줘|주세요|주십시오)|하세요|해라|해|\s*부탁(?:드립니다|드려요)))"
+    r"|(?:변경|수정|교체|편집|설정|통일|입력)(?:해\s*(?:줘|주세요|주십시오)|하세요|해라|해|\s*부탁(?:드립니다|드려요)))"
     r"[.!?。\s]*$",
 )
 
@@ -34,7 +34,7 @@ def non_editing_reason(content):
     quoted = r"'[^'\n]*'|\"[^\"\n]*\"|‘[^’\n]*’|“[^”\n]*”|`[^`\n]*`"
     masked = re.sub(quoted, " <값> ", content)
     affirmative_end = re.search(
-        r"(?:바꿔\s*줘|바꿔\s*주세요|바꾸어\s*줘|변경해\s*줘|수정해\s*줘|교체해\s*줘|변경해\s*주세요|수정해\s*주세요)[.!\s]*$", masked)
+        r"(?:바꿔\s*줘|바꿔\s*주세요|바꾸어\s*줘|변경해\s*줘|수정해\s*줘|교체해\s*줘|변경해\s*주세요|수정해\s*주세요|입력해\s*(?:줘|주세요|주십시오))[.!\s]*$", masked)
     instructions = masked if affirmative_end else content
     guidance = bool(GUIDANCE.search(instructions))
     if NO_WRITE.search(instructions):

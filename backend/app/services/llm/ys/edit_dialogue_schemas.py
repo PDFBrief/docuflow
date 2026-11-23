@@ -54,7 +54,12 @@ PARTIAL_PROMPT = (
     "항목을 바꿔 달라고만 하고 새 값을 말하지 않았다면 replacement_text는 반드시 null입니다. "
     "예: '문서.pdf의 대표자를 바꿔줘'는 filename='문서.pdf', field_hint='대표자', "
     "original_text=null, replacement_text=null, page_number=null입니다. "
+    "'문서.pdf의 성명(법인명) 칸에 김민수를 입력해줘'는 field_hint='성명(법인명)', "
+    "original_text=null, replacement_text='김민수'입니다. "
+    "'문서.pdf의 이름에 김민수로 바꿔'는 field_hint='이름', original_text=null, replacement_text='김민수'입니다. "
     "항목명·전체 명령문·지침의 예시를 새 값으로 넣지 마세요. 대표자란의 '란'은 기존 값이 아닙니다. "
+    "'이름을 김민수에서 박민수로 바꿔줘'처럼 이름 자체를 바꾸는 요청에서는 field_hint=''입니다. "
+    "'담당자 이름을'이나 '이름란을'처럼 위치를 지정하면 해당 항목명을 유지하세요. "
     "명시된 기존 값이 없으면 original_text=null입니다. '내용을'만 있고 항목명이 없으면 field_hint=''입니다. "
     "서버가 준 첨부파일명 목록이 한 종류이고 사용자가 첨부파일을 가리키면 그 파일명을 사용할 수 있습니다. "
     "파일이 여러 종류이면 선택을 추측하지 말고 filename=null입니다. 페이지 지정 없으면 page_number=null입니다."
@@ -88,9 +93,15 @@ def validated_initial(plan, content, attachment_names=()):
         data["original_text"] = None
     assignment = False
     if hint and data["replacement_text"]:
-        if re.search(re.escape(hint) + r"\s*(?:란|항목)?\s*(?:값)?\s*(?:을|를|은|는)?\s*(?:(?:모두|전부|다)\s*)?['\"‘“]?" +
+        if re.search(re.escape(hint) + r"['\"’”]?\s*(?:란|칸|필드|항목)?\s*(?:값)?\s*(?:을|를|은|는|에)?\s*(?:(?:모두|전부|다)\s*)?['\"‘“]?" +
                 re.escape(data["replacement_text"]) + r"['\"’”]?\s*(?:으로|로)\s*(?:바꿔|바꾸|변경|수정|교체|설정)", content):
             data["original_text"] = None
+            assignment = True
+        named_input = (
+            re.escape(hint) + r"['\"’”]?\s*(?:(?:칸|필드|항목)\s*)?에\s*['\"‘“]?"
+            + re.escape(data["replacement_text"]) + r"['\"’”]?\s*(?:을|를|으로|로)?\s*입력"
+        )
+        if not data["original_text"] and re.search(named_input, content):
             assignment = True
     for key in ("filename", "original_text", "replacement_text", "field_hint"):
         value = data[key]
@@ -99,12 +110,17 @@ def validated_initial(plan, content, attachment_names=()):
     original = data["original_text"]
     if original and not re.search(re.escape(original) + r"['\"’”]?\s*(?:에서|을|를|→|->)", content):
         raise ValueError("변경 전 문자열은 '기존 값에서 새 값으로'처럼 지정해 주세요.")
+    if original and data["field_hint"] == "이름":
+        generic_name_change = r"(?:^|(?:에서|전체에서|전체의)\s+|(?:문서|파일)의\s+)이름\s*(?:을|은)\s*['\"‘“]?" + re.escape(original)
+        if re.search(generic_name_change + r"['\"’”]?\s*(?:에서|→|->)", content):
+            data["field_hint"] = ""
     if data["page_number"] and not page_in_content(data["page_number"], content):
         raise ValueError("현재 요청에서 지정한 페이지 번호를 확인하지 못했습니다.")
     remaining = content
     if plan.filename:
         remaining = re.sub(re.escape(plan.filename) + r"\s*(?:문서|파일)?\s*(?:에서|의)?", " ", remaining)
-    if data["original_text"] is None and ("에서" in remaining or data["field_hint"] and data["replacement_text"] and not assignment):
+    if data["original_text"] is None and not assignment and (
+            "에서" in remaining or data["field_hint"] and data["replacement_text"]):
         # Missing from the extraction is different from omitted by the user.
         # Never weaken an explicit before-value condition into set-field.
         data["needs_original"] = True

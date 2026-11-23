@@ -2,10 +2,14 @@
 import math
 import re
 from collections import Counter
+from itertools import groupby
 
 import pymupdf as pdf
 
 from app.services.llm.contracts import ToolFailure
+
+
+FIELD_MATCH_VERSION = 3
 
 
 def fail(message):
@@ -50,6 +54,10 @@ def matches_on(page, original, field_hint):
 
 def reformat_hint(value):
     return "".join(value.split()).removesuffix("란")
+
+
+def field_label_pattern(labels):
+    return "(?:" + "|".join(r"\s*".join(re.escape(char) for char in label) for label in labels) + ")"
 
 
 def outside_pixels_equal(before, after, rectangles):
@@ -181,17 +189,133 @@ def char_bounds(chars):
     return rect
 
 
-def resolve_field_values(document, arguments):
+def table_cell_pairs(page):
+    fills = [(item[1], drawing["fill"]) for drawing in page.get_drawings() if drawing.get("fill") is not None
+             for item in drawing["items"] if item[0] == "re"]
+
+    def background(cell):
+        interior = pdf.Rect(cell) + (.3, .3, -.3, -.3)
+        return {color for rect, color in fills if rect.contains(interior)}
+
+    def columns(cells):
+        return tuple((cell[0], cell[2]) for cell in cells)
+
+    for table in page.find_tables().tables:
+        rows = [sorted({tuple(cell) for cell in row.cells if cell}, key=lambda cell: cell[0]) for row in table.rows]
+        for _, group in groupby(rows, key=columns):
+            section = list(group)
+            headers = section[0]
+            header_style = set.intersection(*(background(cell) for cell in headers)) if len(headers) > 1 else set()
+            has_header = len(section) > 1 and bool(header_style) and not any(
+                header_style & background(cell) for cell in section[1]
+            )
+            if has_header or (len(section) > 1 and len(headers) > 2):
+                # Record grids can occur inside an otherwise horizontal form.
+                # Block same-row fallback on every cell in a record section.
+                for cells in section:
+                    for cell in cells:
+                        yield pdf.Rect(cell), None, False
+                if has_header:
+                    for cells in section[1:]:
+                        if any(header_style & background(cell) for cell in cells):
+                            break
+                        for heading, cell in zip(headers, cells):
+                            yield pdf.Rect(heading), pdf.Rect(cell), True
+                continue
+            for cells in section:
+                for left, right in zip(cells, cells[1:]):
+                    label, value = pdf.Rect(left), pdf.Rect(right)
+                    if (abs(label.x1 - value.x0) <= 1
+                            and abs(label.y0 - value.y0) <= 1 and abs(label.y1 - value.y1) <= 1):
+                        yield label, value, False
+
+
+def discover_field_labels(document, page_number):
+    """Collect labels from verified pairs of adjacent form cells."""
+    labels = {}
+    for page in document:
+        if page_number and page.number + 1 != page_number:
+            continue
+        for cell, value, _ in table_cell_pairs(page):
+            if value is None:
+                continue
+            label = page.get_textbox(cell).strip()
+            if len(label) <= 48 and "\n" not in label and any(c.isalpha() for c in label):
+                label = label.rstrip(":：").strip()
+                labels.setdefault(reformat_hint(label), label)
+    return list(labels.values())
+
+
+def table_field_values(page, lines, labels):
+    label_set = set(labels)
+    label_lines = [chars for direction, chars in lines if chars and direction == (1.0, 0.0)
+                   and reformat_hint("".join(c["c"] for c in chars)) in label_set]
+    if not label_lines:
+        return {}
+    fields = {}
+    for label_cell, value_cell, vertical in table_cell_pairs(page):
+        for label in label_lines:
+            if not label_cell.contains(char_bounds(label)):
+                continue
+            key = tuple(char_bounds(label))
+            matches = fields.setdefault(key, [])
+            if value_cell is None:
+                continue
+            interior = value_cell + (2, 1, -2, -1)
+            cell_chars = sorted(
+                ((c["bbox"][0], index, offset, c)
+                 for index, (_, chars) in enumerate(lines) for offset, c in enumerate(chars)
+                 if not c["c"].isspace() and value_cell.intersects(pdf.Rect(c["bbox"]))),
+                key=lambda item: item[0],
+            )
+            if any(not value_cell.contains(pdf.Rect(c["bbox"])) for _, _, _, c in cell_chars):
+                fail("표의 항목 값이 셀 경계를 넘어 위치를 확인하지 못했습니다.")
+            if len(cell_chars) >= 2:
+                opening, closing = cell_chars[0][3], cell_chars[-1][3]
+                if (opening["c"], closing["c"]) in {("(", ")"), ("（", "）")}:
+                    if abs(opening["origin"][1] - closing["origin"][1]) > 1:
+                        fail("표의 괄호 안 값을 한 줄로 확인하지 못했습니다.")
+                    interior.x0 = max(interior.x0, opening["bbox"][2] + 2)
+                    interior.x1 = min(interior.x1, closing["bbox"][0] - 2)
+                    cell_chars = cell_chars[1:-1]
+            if cell_chars:
+                _, first_line, start, _ = cell_chars[0]
+                _, last_line, end, _ = cell_chars[-1]
+                direction, chars = lines[first_line]
+                if (first_line != last_line or any(line != first_line for _, line, _, _ in cell_chars)
+                        or direction != (1.0, 0.0) or start > end):
+                    fail("표의 항목 값을 한 줄로 확인하지 못했습니다.")
+                selected = chars[start:end + 1]
+                value = "".join(c["c"] for c in selected)
+                if len(value) > 200 or any(c in value for c in ":：|"):
+                    fail("표의 항목 값을 확인하지 못했습니다.")
+                slot = dict(page_number=page.number + 1, original_text=value, rect=char_bounds(selected))
+            elif not interior.is_empty:
+                slot = dict(page_number=page.number + 1, original_text="", rect=interior,
+                            baseline=label[0]["origin"][1] + value_cell.y0 - label_cell.y0, size=label[0]["size"],
+                            color=label[0]["color"])
+            else:
+                fail("같은 항목에 입력할 빈칸을 확인하지 못했습니다.")
+            if slot not in matches:
+                if matches and not vertical:
+                    fail("같은 항목의 입력 칸을 하나로 확인하지 못했습니다.")
+                matches.append(slot)
+    return fields
+
+
+def resolve_field_values(document, arguments, *, field_label=None, allow_missing=False):
     """Resolve inline label:value or a single value to the right on the same row."""
-    hint = reformat_hint(arguments.field_hint)
+    hint = reformat_hint(field_label if field_label is not None else arguments.field_hint)
     if not hint:
         fail("현재 값을 읽을 항목명을 지정해 주세요.")
-    label = re.compile(r"^\s*" + r"\s*".join(re.escape(c) for c in hint) + r"(?=$|\s|[:：|])\s*[:：|]?\s*")
+    labels = (hint,)
+    label = re.compile(r"^\s*" + field_label_pattern(labels) + r"(?=$|\s|[:：|])\s*[:：|]?\s*")
     fields = []
     for page in document:
         if arguments.page_number and page.number + 1 != arguments.page_number:
             continue
         lines = lines_on(page)
+        table_fields = table_field_values(page, lines, labels)
         for direction, chars in lines:
             source = "".join(c["c"] for c in chars)
             match = label.match(source)
@@ -203,6 +327,11 @@ def resolve_field_values(document, arguments):
             selected = chars[start:end]
             if not selected:
                 label_rect = char_bounds(chars)
+                if tuple(label_rect) in table_fields:
+                    fields.extend(table_fields[tuple(label_rect)])
+                    continue
+                if field_label is not None:
+                    continue
                 baseline = chars[0]["origin"][1]
                 neighbors = [other for _, other in lines if other and
                     other[0]["origin"][0] >= label_rect.x1 and
@@ -210,6 +339,8 @@ def resolve_field_values(document, arguments):
                 if len(neighbors) != 1:
                     fail("항목 오른쪽의 값을 하나로 확인하지 못했습니다. 기존 값이나 페이지를 함께 지정해 주세요.")
                 selected = neighbors[0]
+            elif field_label is not None:
+                continue
             value = "".join(c["c"] for c in selected).strip()
             if not value or len(value) > 200 or ":" in value or "：" in value or "|" in value:
                 fail("한 줄의 항목 값을 확인하지 못했습니다. 기존 값을 함께 지정해 주세요.")
@@ -218,13 +349,50 @@ def resolve_field_values(document, arguments):
             while selected and selected[-1]["c"].isspace():
                 selected = selected[:-1]
             fields.append(dict(page_number=page.number + 1, original_text=value, rect=char_bounds(selected)))
-    if not fields:
+    if field_label is not None:
+        # An inferred field can update one value, not a cell containing several values.
+        fields = [{**field, "field_label": field_label, "field_match_version": FIELD_MATCH_VERSION}
+                  for field in fields
+                  if not re.search(r"[/／|｜]|\s·\s", field["original_text"])]
+    if not fields and not allow_missing:
         fail("지정한 항목과 현재 값을 PDF에서 찾지 못했습니다.")
     return fields
 
 
-def assign_pdf_field(content, arguments):
-    """Read existing values from PDF geometry; never let the model guess them."""
+def fill_pdf_blank(content, field, value):
+    number = field["page_number"] - 1
+    bounds = pdf.Rect(field["rect"])
+    font = pdf.Font("korea")
+    if any(not char.isspace() and not font.has_glyph(ord(char)) for char in value):
+        fail("새 문자열에 지원하지 않는 글자가 있습니다.")
+    size, y = field["size"], field["baseline"]
+    width = font.text_length(value, fontsize=size)
+    x = bounds.x0 + (bounds.width - width) / 2
+    region = pdf.Rect(x, y - font.ascender * size, x + width, y - font.descender * size)
+    with pdf.open(stream=content, filetype="pdf") as document:
+        page = document[number]
+        if (page.rotation or list(page.widgets()) or not bounds.contains(region)
+                or any(region.intersects(pdf.Rect(char["bbox"]))
+                       for _, chars in lines_on(page) for char in chars if not char["c"].isspace())
+                or any(region.intersects(rect) for image in page.get_images(full=True) for rect in page.get_image_rects(image[0]))):
+            fail("빈칸 안에 주변 내용과 겹치지 않게 입력할 수 없습니다.")
+        font_name = "UploadEditBlank"
+        while font_name in {f[4] for f in page.get_fonts()}:
+            font_name += "x"
+        page.insert_font(fontname=font_name, fontbuffer=font.buffer)
+        page.insert_text((x, y), value, fontname=font_name, fontsize=size, color=pdf.sRGB_to_pdf(field["color"]))
+        edited = document.tobytes(deflate=True)
+    with pdf.open(stream=content, filetype="pdf") as before, pdf.open(stream=edited, filetype="pdf") as after:
+        expected = character_counts(before[number]) + Counter(char for char in value if not char.isspace())
+        if (character_counts(after[number]) != expected
+                or value not in after[number].get_textbox(bounds)
+                or not outside_pixels_equal(before[number], after[number], [region])):
+            fail("빈칸 입력 후 원문과 입력 위치를 검증하지 못했습니다.")
+    return edited
+
+
+def assign_pdf_field(content, arguments, *, selected_fields=None):
+    """Assign values only to verified text regions or empty table cells."""
     try:
         document = pdf.open(stream=content, filetype="pdf")
     except Exception as error:
@@ -234,10 +402,32 @@ def assign_pdf_field(content, arguments):
             fail("암호화되었거나 서명된 PDF는 자동 수정하지 않습니다.")
         if arguments.page_number and arguments.page_number > len(document):
             fail("지정한 페이지가 문서에 없습니다.")
-        fields = resolve_field_values(document, arguments)
+        if selected_fields is None:
+            fields = resolve_field_values(document, arguments)
+        else:
+            if any(field.get("field_label") and field.get("field_match_version") != FIELD_MATCH_VERSION
+                   for field in selected_fields):
+                fail("이 카드의 후보 위치를 다시 확인해야 합니다. 수정 요청을 다시 보내 주세요.")
+            labels = dict.fromkeys(field.get("field_label") for field in selected_fields)
+            fields = [field for label in labels for field in resolve_field_values(
+                document, arguments, field_label=label, allow_missing=True)]
+
+            def region_key(field):
+                return (field.get("field_label"), field["page_number"], field["original_text"], tuple(field["rect"]))
+
+            verified = {region_key(field): field for field in fields}
+            keys = [region_key(field) for field in selected_fields]
+            if any(key not in verified for key in keys):
+                fail("이전 선택지의 입력 위치를 다시 확인하지 못했습니다. 수정 요청을 다시 보내 주세요.")
+            fields = [verified[key] for key in keys]
     edited, count, pages = content, 0, set()
     for field in fields:
         if field["original_text"] == arguments.replacement_text:
+            continue
+        if field["original_text"] == "":
+            edited = fill_pdf_blank(edited, field, arguments.replacement_text)
+            count += 1
+            pages.add(field["page_number"])
             continue
         exact = arguments.model_copy(update={"original_text": field["original_text"],
                                             "page_number": field["page_number"]})
