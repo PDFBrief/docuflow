@@ -57,7 +57,7 @@ class ParsedFormField(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    label: str = Field(min_length=1, max_length=300)
+    label: str = Field(max_length=300)
     writing_rules: list[str] = Field(default_factory=list, max_length=12)
     required: bool | None = None
     value_status: Literal["blank", "filled", "unclear"]

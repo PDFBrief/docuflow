@@ -463,6 +463,21 @@ class AgentToolLoopTests(unittest.TestCase):
         self.assertIn("elapsed_ms=", output)
         self.assertNotIn("7319", output)
 
+    def test_document_draft_result_is_not_logged_verbatim(self):
+        context = self.context()
+        tool = AgentTool(
+            "create_document_draft", "Create a document draft", self.Input,
+            lambda _context, _arguments: ToolResult(status="success", data={"content": "private value"}),
+            context,
+        )
+        with self.assertLogs("app.services.llm.tools", level="INFO") as captured:
+            response = json.loads(tool.execute(self.Input(value=1)))
+        self.assertEqual(response["data"]["content"], "private value")
+        output = "\n".join(captured.output)
+        self.assertIn("draft_tool_result_serialized", output)
+        self.assertIn(str(context.request_id), output)
+        self.assertNotIn("private value", output)
+
     def test_document_draft_failure_log_includes_safe_error_details(self):
         context = self.context()
 

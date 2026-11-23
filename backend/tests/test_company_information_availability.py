@@ -110,6 +110,43 @@ def test_common_search_preserves_review_status_and_pending_links():
     assert result["items"][0]["requirementLinks"][0]["verification_status"] == "pending"
 
 
+def test_draft_search_skips_form_and_duplicate_paragraphs_before_limiting():
+    from unittest.mock import MagicMock
+
+    form, other = str(uuid4()), str(uuid4())
+    first, second, third = (str(uuid4()) for _ in range(3))
+
+    def unit(refs):
+        return SimpleNamespace(
+            id=uuid4(), content="source", context="context",
+            source_refs=refs, requirement_links=[],
+        )
+
+    def ref(version, paragraph):
+        return {"version_id": version, "paragraph_id": paragraph}
+
+    rows = [
+        (unit([ref(form, str(uuid4()))]), 0.99),
+        (unit([ref(other, first)]), 0.95),
+        (unit([ref(other, first)]), 0.94),
+        (unit([ref(form, str(uuid4())), ref(other, second), ref(other, third)]), 0.90),
+        (unit([ref(other, str(uuid4()))]), 0.80),
+    ]
+    result_rows = MagicMock()
+    result_rows.__iter__.return_value = iter(rows)
+    db = SimpleNamespace(scalar=lambda query: 1, execute=lambda query: result_rows)
+    job = SimpleNamespace(id=uuid4(), status="ready", version=1, missing_information=[])
+    with patch.object(svc, "owned_preparation", return_value=object()), \
+         patch.object(svc, "snapshot", return_value=({}, "current")), \
+         patch.object(svc, "available", return_value=job):
+        result = svc.search_units(db, uuid4(), "notice", [1., 0.], "fixture",
+                                  limit=3, exclude_source_version_id=form)
+    refs = [ref for item in result["items"] for ref in item["sourceRefs"]]
+    assert [ref["paragraph_id"] for ref in refs] == [first, second, third]
+    assert all(ref["version_id"] == other for ref in refs)
+    result_rows.close.assert_called_once()
+
+
 def test_bounded_a_is_ready_only_when_every_requirement_has_a_final_verdict():
     def payload(*records):
         return {'units': [{}], 'selection_validation': {'policy': 'bounded-v1', 'terminal': True,

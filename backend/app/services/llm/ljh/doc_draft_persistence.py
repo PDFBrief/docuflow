@@ -1,6 +1,7 @@
 """초안 결과의 데이터베이스 저장과 생성 파일 관리를 담당합니다."""
 
 from pathlib import Path
+import logging
 from uuid import UUID
 
 from sqlalchemy import or_, select, text
@@ -8,6 +9,8 @@ from sqlalchemy import or_, select, text
 from app.services.llm.contracts import AgentContext, ToolFailure, ToolSource
 from .doc_draft_models import DraftWorkflowState, _require_current_scope
 from .doc_draft_rendering import render_draft_file
+
+log = logging.getLogger(__name__)
 
 
 def persist_draft_node(context: AgentContext, result: DraftWorkflowState) -> dict:
@@ -320,6 +323,15 @@ def create_draft_file_node(
         raise ToolFailure("revision_conflict", "신청서 원본이 저장된 버전과 일치하지 않습니다.")
     content, full_text, suffix, mime_type, applied = render_draft_file(
         template_path, title, sections
+    )
+    log.info(
+        "draft_file_rendered request_id=%s section_count=%d target_count=%d "
+        "content_count=%d target_with_content_count=%d applied_count=%d",
+        context.request_id, len(sections),
+        sum(bool(section.get("fill_target")) for section in sections),
+        sum(bool((section.get("content") or "").strip()) for section in sections),
+        sum(bool(section.get("fill_target")) and bool((section.get("content") or "").strip()) for section in sections),
+        applied,
     )
     if applied == 0:
         return {"output_document_id": None, "download_url": None, "file_name": None}
