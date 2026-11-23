@@ -179,7 +179,7 @@ class BoundedWiringTest(unittest.TestCase):
 
 
 class ChecklistReportTest(unittest.TestCase):
-    def test_checklist_is_listed_apart_from_excluded_notice_text(self):
+    def test_checklist_is_only_counted_not_listed(self):
         def record(title, status, **requirement):
             return {'requirement': {'title': title, 'requirement_quote': title, **requirement}, 'status': status, 'parts': []}
         records = [record('청년직원 비율', 'missing_evidence'),
@@ -188,10 +188,9 @@ class ChecklistReportTest(unittest.TestCase):
                    record('개인정보 보유 기간', 'not_applicable')]
         text = '\n'.join(render_requirements(records, {}))
         self.assertIn('공고 요구사항 1개', text)
-        self.assertIn('직접 확인할 체크리스트 2개 별도', text)
-        checklist = text.split('## 체크리스트')[1].split('## 제외된 공고 문구')[0]
-        self.assertIn('- [ ] 사업자등록증', checklist.split('### 해당하면')[0])
-        self.assertIn('- [ ] 국세 체납 기업', checklist.split('### 해당하면')[1])
+        self.assertIn('제출서류·신청 제외 조건 2개는 공고문에서 확인', text)
+        self.assertNotIn('체크리스트', text)
+        self.assertNotIn('국세 체납 기업', text)
         self.assertIn('- 개인정보 보유 기간', text.split('## 제외된 공고 문구')[1])
         self.assertNotIn('사업자등록증', text.split('## 제외된 공고 문구')[1])
 

@@ -133,8 +133,9 @@ def render_requirements(requirements, sources, repeated=frozenset()):
     the cited original sentences it rests on. `sources` maps paragraph_id -> ref(s).
     """
     shown = [r for r in requirements if r.get('status') not in EXCLUDED]
-    # Checklist items (section extraction) are stored as excluded so every completion rule
-    # treats them as done; the applicant still has to tick them, so they get their own list.
+    # Checklist items (section extraction: submission documents, exclusion conditions) are stored
+    # as excluded so every completion rule treats them as done. They are not listed in the
+    # document; the header only counts them and points to the notice.
     checklist = [r for r in requirements if r.get('status') in EXCLUDED and is_checklist(r)]
     excluded = [r for r in requirements if r.get('status') in EXCLUDED and not is_checklist(r)]
     rendered = []
@@ -148,7 +149,7 @@ def render_requirements(requirements, sources, repeated=frozenset()):
     counts = {s: sum(effective(st) == s for _, st, _, _ in rendered) for s in STATUS_ORDER}
     summary = ' · '.join(f'{STATUS_LABELS[s]} {n}' for s, n in counts.items() if n)
     lines = ['', f'공고 요구사항 {len(shown)}개 — {summary}' if shown else '확인할 공고 요구사항이 없습니다.']
-    notes = ([f'직접 확인할 체크리스트 {len(checklist)}개 별도'] if checklist else []) + \
+    notes = ([f'제출서류·신청 제외 조건 {len(checklist)}개는 공고문에서 확인'] if checklist else []) + \
             ([f'회사자료로 확인할 항목이 아닌 {len(excluded)}개 제외'] if excluded else [])
     if notes:
         lines[-1] += ' (' + ', '.join(notes) + ')'
@@ -180,16 +181,6 @@ def render_requirements(requirements, sources, repeated=frozenset()):
                   '처리 시간 한도로 이번에는 확인하지 못했습니다. 다시 생성하면 이미 확인한 항목은 건너뛰고 이어서 확인합니다.', '']
         lines += [f"- {one_line(r.get('requirement', {}).get('title') or r.get('requirement', {}).get('requirement_quote', ''), 80)}"
                   for r in unchecked]
-    if checklist:
-        lines += ['', f'## 체크리스트 (직접 확인, {len(checklist)}개)', '',
-                  '회사 자료에서 근거를 찾는 항목이 아니라 신청 전에 직접 준비하거나 확인할 항목입니다.']
-        documents = [r for r in checklist if r.get('requirement', {}).get('section_kind') == 'documents']
-        conditions = [r for r in checklist if r not in documents]
-        for title, group in (('제출서류', documents), ('해당하면 신청할 수 없는 조건', conditions)):
-            if group:
-                lines += ['', f'### {title}', '']
-                lines += [f"- [ ] {one_line(r.get('requirement', {}).get('title') or r.get('requirement', {}).get('requirement_quote', ''), 120)}"
-                          for r in group]
     if excluded:
         lines += ['', '## 제외된 공고 문구', '',
                   '지원 내용 안내, 동의서 고지 문구, 서명·날짜 칸처럼 회사자료로 답할 내용이 아니라고 판정한 항목입니다.', '']
