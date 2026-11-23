@@ -114,6 +114,8 @@ def edit_bytes(original, suffix, arguments, target=None):
     regions = (target or {}).get("regions", [])
     if suffix in NATIVE_EDITORS:
         return NATIVE_EDITORS[suffix](original, arguments)
+    if arguments.original_text is None:
+        return assign_pdf_field(original, arguments, selected_fields=regions or None)
     if regions:
         import pymupdf as pdf
         edited, count, pages = original, 0, set()
@@ -128,8 +130,6 @@ def edit_bytes(original, suffix, arguments, target=None):
             count += n
             pages.update(affected)
         return edited if count else None, count, sorted(pages), before
-    if arguments.original_text is None:
-        return assign_pdf_field(original, arguments)
     edited, count, pages = replace_pdf(original, arguments)
     return edited, count, pages, [{"original_text": arguments.original_text}]
 
@@ -294,7 +294,9 @@ def format_edit_result(result):
     data = result.data
     if "total" not in data:
         return result.error.message if result.error else "수정 결과를 확인하지 못했습니다."
-    label = "첨부 문서" if data.get("target_scope") == "chat_attachments" else "같은 파일명 문서"
+    label = {"chat_attachments": "첨부 문서", "selected_files": "선택한 문서"}.get(
+        data.get("target_scope"), "같은 파일명 문서"
+    )
     lines = [f"{label} {data['total']}개 처리: 수정 {data['updated']}개, "
              f"변경 없음 {data['unchanged']}개, 실패 {data['failed']}개."]
     for item in data["documents"]:
