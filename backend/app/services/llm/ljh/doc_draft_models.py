@@ -50,6 +50,7 @@ class FormBlock(TypedDict):
     content: str
     table_data: object | None
     source_locator: dict
+    native_structure: NotRequired[dict]
 
 
 class ParsedFormField(BaseModel):
@@ -58,6 +59,10 @@ class ParsedFormField(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     label: str = Field(max_length=300)
+    label_path: list[Annotated[str, Field(min_length=1, max_length=300)]] = Field(
+        default_factory=list, max_length=8
+    )
+    hierarchy_unclear: bool = False
     writing_rules: list[str] = Field(default_factory=list, max_length=12)
     required: bool | None = None
     value_status: Literal["blank", "filled", "unclear"]
@@ -83,6 +88,7 @@ class ParsedForm(BaseModel):
 class FormFieldState(TypedDict):
     field_key: str
     field_label: str
+    label_path: NotRequired[list[str]]
     position: int
     writing_rules: list[str]
     required: bool | None
