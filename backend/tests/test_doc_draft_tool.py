@@ -2515,6 +2515,207 @@ class DraftExtractionWarningTests(unittest.TestCase):
 
 
 class NativeHancomCoordinatesTests(unittest.TestCase):
+    def _nested_form(self):
+        from hwpx import HwpxDocument
+        from app.services.llm.ljh.doc_draft_hancom import native_form_tables
+
+        doc = HwpxDocument.new()
+        outer = doc.add_table(3, 3)
+        outer.cell(0, 0).set_text("기업 정보")
+        outer.merge_cells(0, 0, 2, 0)
+        outer.cell(1, 1).set_text("업무 담당자")
+        inner = outer.cell(1, 2).add_table(1, 2)
+        inner.cell(0, 0).set_text("전화")
+        output = BytesIO()
+        doc.save_to_stream(output)
+        data = output.getvalue()
+        tables, skipped = native_form_tables(data, ".hwpx")
+        self.assertEqual(skipped, 0)
+        return data, tables
+
+    def test_nested_structure_keeps_parent_and_merged_extent(self):
+        _, tables = self._nested_form()
+        outer, inner = (table["structure"] for table in tables)
+        self.assertIsNone(outer["parent"])
+        self.assertEqual(inner["parent"], {"table_index": 0, "row": 1, "column": 2})
+        group = next(cell for cell in outer["cells"] if cell["text"] == "기업 정보")
+        self.assertEqual((group["row_span"], group["column_span"]), (3, 1))
+
+    def test_multiple_nesting_levels_keep_their_immediate_parent(self):
+        from hwpx import HwpxDocument
+        from app.services.llm.ljh.doc_draft_hancom import native_form_tables
+
+        doc = HwpxDocument.new()
+        outer = doc.add_table(1, 2)
+        middle = outer.cell(0, 1).add_table(1, 2)
+        middle.cell(0, 1).add_table(1, 2).cell(0, 0).set_text("전화")
+        output = BytesIO()
+        doc.save_to_stream(output)
+        tables, skipped = native_form_tables(output.getvalue(), ".hwpx")
+        self.assertEqual(skipped, 0)
+        self.assertEqual(tables[1]["structure"]["parent"], {"table_index": 0, "row": 0, "column": 1})
+        self.assertEqual(tables[2]["structure"]["parent"], {"table_index": 1, "row": 0, "column": 1})
+
+    def test_split_fragment_includes_merged_heading_as_read_only_context(self):
+        from app.services.llm.ljh.doc_draft_workflow import (
+            _form_extraction_prompt, _form_prompt_block, _split_form_prompt_block,
+        )
+
+        _, tables = self._nested_form()
+        outer = tables[0]
+        block = _form_prompt_block({
+            "block_id": uuid4(), "native_block_id": uuid4(), "block_index": 0,
+            "page_number": None, "block_type": "table", "content": outer["content"],
+            "table_data": outer["table_data"], "native_structure": outer["structure"],
+            "source_locator": {},
+        })
+        later = _split_form_prompt_block(block)[1]
+        prompt = _form_extraction_prompt([later], [])
+        fragment = json.loads(prompt.split("신청서 블록:\n", 1)[1])["blocks"][0]
+        self.assertIn("기업 정보", [cell["text"] for cell in fragment["context_cells"]])
+        self.assertTrue(all(row >= 1 for row, _ in fragment["writable_cells"]))
+        self.assertNotIn("_native_cells", fragment)
+
+    def test_hierarchical_label_uses_leaf_for_exact_evidence_check(self):
+        from app.services.llm.ljh.doc_draft_workflow import _grounded_content
+
+        source = ToolSource(
+            document_id=uuid4(), version_id=uuid4(), source_type="company",
+            excerpt="전화: 010-1234-5678",
+        )
+        field = {
+            "field_label": "기업 정보 > 업무 담당자 > 전화",
+            "label_path": ["기업 정보", "업무 담당자", "전화"],
+        }
+        self.assertTrue(_grounded_content(field, "010-1234-5678", [source], ""))
+        self.assertFalse(_grounded_content(field, "010-1234", [source], ""))
+
+    def test_nested_hierarchy_reaches_model_and_validated_cell_is_rendered(self):
+        from tempfile import TemporaryDirectory
+        from hwpx import HwpxDocument
+
+        original, tables = self._nested_form()
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        helper.llm.context = 8192
+        helper.state["selected_form"]["name"] = "application.hwpx"
+        helper.state["form_blocks"] = []
+        for index, table in enumerate(tables):
+            block_id = uuid4()
+            helper.state["form_blocks"].append({
+                "block_id": block_id, "native_block_id": block_id, "block_index": index,
+                "page_number": None, "block_type": "table", "content": table["content"],
+                "table_data": table["table_data"], "native_structure": table["structure"],
+                "source_locator": {"section_index": 0, "table_index_in_section": index},
+            })
+        real_client = httpx.Client
+        seen_context = []
+
+        def respond(request):
+            payload = json.loads(request.content)
+            blocks = json.loads(payload["messages"][1]["content"].split("신청서 블록:\n", 1)[1])["blocks"]
+            nested = next((block for block in blocks if block["block_index"] == 1), None)
+            if nested is None:
+                fields = []
+            else:
+                seen_context.extend(
+                    cell["text"] for ancestor in nested["ancestor_context"] for cell in ancestor["cells"]
+                )
+                fields = [{
+                    "label": "전화", "label_path": ["기업 정보", "업무 담당자", "전화"],
+                    "value_status": "blank", "source_block_indexes": [1],
+                    "target_block_index": 1, "target_row": 0, "target_column": 1,
+                }]
+            return httpx.Response(200, json={
+                "done": True, "message": {"content": json.dumps({"fields": fields}, ensure_ascii=False)},
+            })
+
+        with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=helper.llm), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+        ):
+            result = extract_form_fields_node(helper.state)
+
+        self.assertIn("기업 정보", seen_context)
+        self.assertIn("업무 담당자", seen_context)
+        field = result["form_fields"][0]
+        self.assertEqual(field["field_label"], "기업 정보 > 업무 담당자 > 전화")
+        self.assertEqual(len(field["sources"]), 2)
+        with TemporaryDirectory() as directory:
+            template = Path(directory) / "nested.hwpx"
+            template.write_bytes(original)
+            payload, _, _, _, applied = render_draft_file(template, "Draft", [{
+                "field_label": field["field_label"], "content": "010-1234-5678",
+                "fill_target": field["fill_target"], "value_status": "blank",
+            }])
+            self.assertEqual(applied, 1)
+            document = HwpxDocument.open(payload)
+            self.assertEqual(document.tables[0].cell(1, 2).tables[0].cell(0, 1).text, "010-1234-5678")
+            self.assertEqual(template.read_bytes(), original)
+
+    def test_fabricated_hierarchy_is_rejected_and_unclear_hierarchy_is_not_filled(self):
+        _, tables = self._nested_form()
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        helper.state["selected_form"]["name"] = "application.hwpx"
+        helper.state["form_blocks"] = []
+        for index, table in enumerate(tables):
+            block_id = uuid4()
+            helper.state["form_blocks"].append({
+                "block_id": block_id, "native_block_id": block_id, "block_index": index,
+                "page_number": None, "block_type": "table", "content": table["content"],
+                "table_data": table["table_data"], "native_structure": table["structure"],
+                "source_locator": {"section_index": 0, "table_index_in_section": index},
+            })
+        field = {
+            "label": "전화", "label_path": ["없는 부서", "전화"],
+            "value_status": "blank", "source_block_indexes": [1],
+            "target_block_index": 1, "target_row": 0, "target_column": 1,
+        }
+        real_client = httpx.Client
+
+        def run_extraction():
+            def respond(request):
+                payload = json.loads(request.content)
+                blocks = json.loads(payload["messages"][1]["content"].split("신청서 블록:\n", 1)[1])["blocks"]
+                fields = [field] if any(block["block_index"] == 1 for block in blocks) else []
+                return httpx.Response(200, json={
+                    "done": True, "message": {"content": json.dumps({"fields": fields}, ensure_ascii=False)},
+                })
+
+            with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=helper.llm), patch(
+                "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+                side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+            ):
+                return extract_form_fields_node(helper.state)
+
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="ERROR"):
+            result = run_extraction()
+        self.assertEqual(result["form_field_extraction_status"], "no_fields")
+        self.assertTrue(result["form_extraction_warnings"])
+
+        field["label_path"] = ["기업 정보", "업무 담당자", "전화"]
+        field["hierarchy_unclear"] = True
+        result = run_extraction()
+        self.assertIsNone(result["form_fields"][0]["fill_target"])
+        self.assertIn("상위 항목", result["form_extraction_warnings"][0])
+
+        field.pop("hierarchy_unclear")
+        field.pop("label_path")
+        result = run_extraction()
+        self.assertIsNone(result["form_fields"][0]["fill_target"])
+
+        field["label_path"] = ["전화"]
+        result = run_extraction()
+        self.assertIsNone(result["form_fields"][0]["fill_target"])
+
+        field["label_path"] = ["기업 정보", "업무 담당자", "전화"]
+        field["value_status"] = "filled"
+        field["existing_value"] = "기업 정보"
+        result = run_extraction()
+        self.assertEqual(result["form_fields"][0]["value_status"], "unclear")
+        self.assertIsNone(result["form_fields"][0]["existing_value"])
+
     def test_native_table_field_keeps_native_source_and_writable_cell(self):
         helper = FormFieldExtractionTests()
         helper.setUp()
@@ -2539,6 +2740,23 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
         helper.state["form_blocks"][0]["table_data"]["writable_cells"] = []
         result = helper.run_extraction([field])["form_fields"][0]
         self.assertIsNone(result["fill_target"])
+
+    def test_native_table_structure_markers_are_not_form_fields(self):
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        helper.state["selected_form"]["name"] = "application.hwpx"
+        helper.state["form_blocks"][0].update(
+            block_type="table", native_block_id=uuid4(),
+            table_data={"rows": [["회사명", ""]], "writable_cells": [[0, 1]]},
+        )
+        field = {
+            "label": "[입력 위치 확인 불가]", "value_status": "blank",
+            "source_block_indexes": [0],
+        }
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="WARNING"):
+            result = helper.run_extraction([field])
+        self.assertEqual(result["form_field_extraction_status"], "no_fields")
+        self.assertIn("표 구조 표식", result["form_extraction_warnings"][0])
 
     def test_native_prompt_limits_writable_cells_to_the_current_fragment(self):
         from app.services.llm.ljh.doc_draft_workflow import _form_extraction_prompt

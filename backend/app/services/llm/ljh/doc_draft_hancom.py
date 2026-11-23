@@ -58,9 +58,11 @@ def native_form_tables(data: bytes, suffix: str) -> tuple[list[dict], int]:
             xml = read_member(archive, path)
             guard_xml_bytes(xml, part_name=path)
             root = ElementTree.fromstring(xml)
-            for table_index, table in enumerate(
-                node for node in root.iter() if _name(node) == "tbl"
-            ):
+            parents = {child: parent for parent in root.iter() for child in parent}
+            section_tables = [node for node in root.iter() if _name(node) == "tbl"]
+            table_indexes = {table: index for index, table in enumerate(section_tables)}
+            validated_tables = {}
+            for table_index, table in enumerate(section_tables):
                 try:
                     row_count = int(table.attrib["rowCnt"])
                     col_count = int(table.attrib["colCnt"])
@@ -72,6 +74,7 @@ def native_form_tables(data: bytes, suffix: str) -> tuple[list[dict], int]:
                     rows = [[_UNWRITABLE] * col_count for _ in range(row_count)]
                     occupied = set()
                     writable = []
+                    cells = []
                     for row in (node for node in table if _name(node) == "tr"):
                         for cell in (node for node in row if _name(node) == "tc"):
                             address = next(node for node in cell if _name(node) == "cellAddr")
@@ -93,17 +96,48 @@ def native_form_tables(data: bytes, suffix: str) -> tuple[list[dict], int]:
                                     occupied.add((rr, cc))
                                     rows[rr][cc] = _MERGED
                             rows[r][c] = text if safe or not _is_blank_slot(text) else _UNWRITABLE
+                            cells.append({
+                                "row": r, "column": c, "row_span": rs,
+                                "column_span": cs, "text": text,
+                            })
                             if safe and _is_blank_slot(text):
                                 writable.append([r, c])
                     if len(occupied) != row_count * col_count:
                         raise ValueError("Incomplete table grid")
+                    ancestor = parents.get(table)
+                    parent_cell = None
+                    while ancestor is not None and _name(ancestor) != "tbl":
+                        if _name(ancestor) == "tc":
+                            parent_cell = ancestor
+                        ancestor = parents.get(ancestor)
+                    parent = None
+                    if ancestor is not None:
+                        if parent_cell is None:
+                            raise ValueError("Nested table has no parent cell")
+                        address = next(
+                            node for node in parent_cell if _name(node) == "cellAddr"
+                        )
+                        parent = {
+                            "table_index": table_indexes[ancestor],
+                            "row": int(address.attrib["rowAddr"]),
+                            "column": int(address.attrib["colAddr"]),
+                        }
+                        parent_structure = validated_tables.get(parent["table_index"])
+                        if parent_structure is None or not any(
+                            cell["row"] == parent["row"] and cell["column"] == parent["column"]
+                            for cell in parent_structure["cells"]
+                        ):
+                            raise ValueError("Invalid parent table or cell")
                 except (KeyError, StopIteration, TypeError, ValueError):
                     skipped += 1
                     continue
+                structure = {"parent": parent, "cells": cells}
+                validated_tables[table_index] = structure
                 tables.append({
                     "section_index": section_index,
                     "table_index": table_index,
                     "content": "\n".join(" | ".join(row) for row in rows),
                     "table_data": {"rows": rows, "writable_cells": writable},
+                    "structure": structure,
                 })
     return tables, skipped
