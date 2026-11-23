@@ -166,6 +166,98 @@ class ParagraphDatabaseTests(unittest.TestCase):
         self.transaction.rollback()  # includes all test tables and schema
         self.connection.close()
 
+    def test_draft_retrieves_registered_paragraph_model_and_excludes_stale_vector(self):
+        from sqlalchemy import select, update
+        from sqlalchemy.orm import sessionmaker
+        from app.models import (
+            Announcement, Document, DocumentBlock, DocumentVersion, Folder,
+            Preparation, User,
+        )
+        from app.models.document_paragraphs import document_paragraph_embeddings as vectors
+        from app.services.document_paragraph_embedding import ensure_version_paragraph_embeddings
+        from app.services.llm.contracts import AgentContext
+        from app.services.llm.ljh.doc_draft_workflow import retrieve_evidence_node
+
+        user, folder, prep = uuid4(), uuid4(), uuid4()
+        notice = "PARAGRAPH_DRAFT_TEST"
+        factory = sessionmaker(bind=self.connection, join_transaction_mode="create_savepoint",
+                               expire_on_commit=False)
+        fake_vector = {"model": "bge-m3:latest", "dimensions": 2, "embedding": [1.0, 0.0]}
+        with patch.dict(os.environ, {"SUMMARY_EMBEDDING_MODEL": "bge-m3:latest"}):
+            with factory() as db:
+                db.add(User(id=user, username="draft-" + user.hex, password_hash="test"))
+                db.add(Announcement(id=notice, title="Draft test"))
+                db.flush()
+                root = db.scalar(select(Folder.id).where(Folder.owner_id == user, Folder.parent_id.is_(None)))
+                db.add(Folder(id=folder, owner_id=user, parent_id=root, name="Test"))
+                db.flush()
+                db.add(Preparation(id=prep, owner_id=user, folder_id=folder, announcement_id=notice))
+                db.flush()
+                document = Document(
+                    owner_id=user, folder_id=folder, preparation_id=prep,
+                    source_type="user_upload", name="company.pdf", relative_path="company.pdf",
+                )
+                db.add(document)
+                db.flush()
+                version = DocumentVersion(
+                    document_id=document.id, version_number=1, sha256="a" * 64,
+                    storage_key="company.pdf", mime_type="application/pdf", byte_size=1,
+                    extraction_status="completed",
+                )
+                db.add(version)
+                db.flush()
+                db.add(DocumentBlock(
+                    version_id=version.id, block_index=0, block_type="paragraph", page_number=1,
+                    source_locator={}, content="회사명: 가람 상사", extraction_method="direct",
+                ))
+                db.flush()
+                applicant_vector = {**fake_vector, "embedding": [0.0, 1.0]}
+                ensure_version_paragraph_embeddings(db, version.id, embed=lambda _: applicant_vector)
+                for index in range(3):
+                    notice_document = Document(
+                        source_type="announcement", announcement_id=notice,
+                        name=f"notice-{index}.pdf", relative_path=f"notice-{index}.pdf",
+                    )
+                    db.add(notice_document)
+                    db.flush()
+                    notice_version = DocumentVersion(
+                        document_id=notice_document.id, version_number=1, sha256="b" * 64,
+                        storage_key=f"notice-{index}.pdf", mime_type="application/pdf", byte_size=1,
+                        extraction_status="completed",
+                    )
+                    db.add(notice_version)
+                    db.flush()
+                    db.add(DocumentBlock(
+                        version_id=notice_version.id, block_index=0, block_type="paragraph", page_number=1,
+                        source_locator={}, content=f"공고 안내 항목 {index}", extraction_method="direct",
+                    ))
+                    db.flush()
+                    ensure_version_paragraph_embeddings(db, notice_version.id, embed=lambda _: fake_vector)
+                db.commit()
+
+            context = AgentContext(
+                user_id=user, announcement_id=notice, conversation_id=uuid4(), request_id=uuid4(),
+            )
+            state = {
+                "context": context, "selected_form": {"version_id": uuid4()},
+                "form_fields": [{
+                    "field_label": "회사명", "writing_rules": [], "sources": [], "value_status": "blank",
+                }],
+                "company_summary_ready_for_draft": False, "include_announcement_sources": True,
+            }
+            with patch("app.database.get_session_factory", return_value=factory), patch(
+                "app.services.llm.ljh.doc_draft_workflow._require_current_scope",
+                return_value=NS(id=prep),
+            ), patch("app.services.summary_embedding.embed_summary", return_value=fake_vector):
+                result = retrieve_evidence_node(state)["field_evidence"][0]
+                self.assertEqual(len(result), 1)
+                self.assertEqual(result[0].excerpt, "회사명: 가람 상사")
+                self.assertEqual(result[0].source_type, "applicant")
+                with factory() as db:
+                    db.execute(update(vectors).values(input_hash="stale"))
+                    db.commit()
+                self.assertEqual(retrieve_evidence_node(state)["field_evidence"][0], [])
+
     def test_atomic_storage_resume_missing_vector_and_block_provenance(self):
         from sqlalchemy import select, delete, func
         from sqlalchemy.orm import Session

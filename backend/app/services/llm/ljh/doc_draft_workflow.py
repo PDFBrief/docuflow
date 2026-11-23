@@ -617,6 +617,9 @@ def _form_extraction_prompt(
     prompt_blocks = []
     for block in blocks:
         prompt_block = dict(block)
+        if isinstance(block.get("rows"), list):
+            start = block.get("row_offset", 0)
+            prompt_block["row_numbers"] = list(range(start, start + len(block["rows"])))
         if "column_start" in block:
             row = block["rows"][0]
             start, end = _column_context_range(block)
@@ -654,7 +657,8 @@ def _form_extraction_prompt(
             "rows에서 빈 문자열은 빈 셀입니다. 항목과 빈 셀의 관계가 명확하면 "
             "항목명은 입력된 값이 아니므로 value_status를 blank로 표시하고 "
             "값이 아직 없어도 target_block_index, target_row, target_column을 "
-            "반드시 지정하세요. 병합 셀이나 목록에 없는 셀은 지정하지 마세요. "
+            "반드시 지정하세요. target_row는 row_numbers의 원본 행 번호를 사용하세요. "
+            "표에는 target_marker를 사용하지 마세요. 병합 셀이나 목록에 없는 셀은 지정하지 마세요. "
         )
     return (
         "아래 신청서에서 실제로 작성할 수 있는 항목만 신청서 순서대로 추출하세요. "
@@ -664,6 +668,8 @@ def _form_extraction_prompt(
         "표의 rows는 row_offset부터 시작하는 원본 행입니다. 빈 표 셀은 "
         "target_block_index와 원본 기준 0부터 시작하는 target_row/target_column로, "
         "문단의 빈칸은 target_block_index와 target_marker로 지정하세요. "
+        "예를 들어 block_index 3, row_numbers [7], rows [[\"회사명\", \"\"]]에서 "
+        "빈 셀이 회사명 입력란이면 target_block_index 3, target_row 7, target_column 1입니다. "
         "PDF 입력란은 fillable_pdf_fields에 있는 이름만 target_acro_field로 사용하세요. "
         "위치나 값을 추측하지 말고, source_block_indexes에는 아래 블록 번호만 사용하세요. "
         + native_instructions
@@ -944,12 +950,20 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
         output_schema["$defs"]["ParsedFormField"]["properties"]["source_block_indexes"][
             "items"
         ]["enum"] = allowed_indexes
+        if len(chunk) == 1 and isinstance(chunk[0].get("rows"), list):
+            start = chunk[0].get("row_offset", 0)
+            output_schema["$defs"]["ParsedFormField"]["properties"]["target_row"]["enum"] = [
+                *range(start, start + len(chunk[0]["rows"])), None
+            ]
         if any("writable_cells" in block for block in chunk):
             required = output_schema["$defs"]["ParsedFormField"]["required"]
             required.extend(
                 name for name in ("target_block_index", "target_row", "target_column")
                 if name not in required
             )
+        if all("writable_cells" in block for block in chunk):
+            output_schema["$defs"]["ParsedFormField"]["properties"]["target_marker"]["enum"] = [None]
+            output_schema["$defs"]["ParsedFormField"]["properties"]["target_acro_field"]["enum"] = [None]
         payload = {
             "model": llm.model,
             "messages": [
@@ -1705,13 +1719,16 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
         DocumentParagraph,
         DocumentParagraphBlock,
         DocumentBlock,
+        EmbeddingModel,
     )
     from app.models.document_paragraphs import document_paragraph_embeddings
+    from app.services.document_paragraph_embedding import settings as paragraph_settings
     from app.services.company_information_service import search_units
     from app.services.summary_embedding import embed_summary
 
     ctx = state["context"]
     model = os.getenv("SUMMARY_EMBEDDING_MODEL", "bge-m3:latest")
+    _, _, _, chunking_signature = paragraph_settings()
     per_field: list[list[ToolSource]] = []
     with get_session_factory()() as db:
         prep = _require_current_scope(db, ctx)
@@ -1747,6 +1764,10 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                     == DocumentParagraph.id,
                 )
                 .join(
+                    EmbeddingModel,
+                    EmbeddingModel.id == document_paragraph_embeddings.c.model_id,
+                )
+                .join(
                     DocumentParagraphBlock,
                     DocumentParagraphBlock.paragraph_id == DocumentParagraph.id,
                 )
@@ -1762,13 +1783,24 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                             (Document.source_type == "announcement")
                             & (Document.announcement_id == ctx.announcement_id)
                             if state.get("include_announcement_sources", True)
+                            and field["value_status"] == "filled"
                             else False
                         ),
                     ),
                     Document.deleted_at.is_(None),
                     DocumentVersion.is_current.is_(True),
                     DocumentVersion.id != state["selected_form"]["version_id"],
-                    document_paragraph_embeddings.c.model_id == model,
+                    DocumentVersion.artifacts["paragraph_embedding"]["status"].astext
+                    == "completed",
+                    DocumentVersion.artifacts["paragraph_embedding"]["model"].astext
+                    == model,
+                    DocumentVersion.artifacts["paragraph_embedding"]["model_id"].astext
+                    == document_paragraph_embeddings.c.model_id,
+                    DocumentVersion.artifacts["paragraph_embedding"]["chunking_signature"].astext
+                    == chunking_signature,
+                    DocumentParagraph.chunking_signature == chunking_signature,
+                    document_paragraph_embeddings.c.input_hash == DocumentParagraph.input_hash,
+                    EmbeddingModel.model_name == model,
                     document_paragraph_embeddings.c.dimensions
                     == embedded["dimensions"],
                 )
@@ -1805,6 +1837,7 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                         embedded["embedding"],
                         model,
                         limit=3,
+                        exclude_source_version_id=state["selected_form"]["version_id"],
                     )
                     company_status = "ok"
                 except HTTPException as exc:
@@ -1821,47 +1854,56 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                     if not refs:
                         missing_refs += 1
                         continue
-                    ref = refs[0]
-                    paragraph_id = UUID(str(ref["paragraph_id"]))
-                    locator = db.execute(
-                        select(
-                            DocumentVersion.document_id,
-                            DocumentParagraphBlock.version_id,
-                            DocumentParagraphBlock.block_id,
-                            DocumentBlock.page_number,
-                            DocumentParagraph.content,
-                        )
-                        .join(
-                            DocumentParagraphBlock,
-                            DocumentParagraphBlock.version_id == DocumentVersion.id,
-                        )
-                        .join(
-                            DocumentParagraph,
-                            (DocumentParagraph.id == DocumentParagraphBlock.paragraph_id)
-                            & (DocumentParagraph.version_id == DocumentParagraphBlock.version_id),
-                        )
-                        .join(
-                            DocumentBlock,
-                            (DocumentBlock.id == DocumentParagraphBlock.block_id)
-                            & (DocumentBlock.version_id == DocumentParagraphBlock.version_id),
-                        )
-                        .where(DocumentParagraph.id == paragraph_id)
-                        .order_by(DocumentParagraphBlock.source_order)
-                        .limit(1)
-                    ).first()
-                    if locator:
-                        source = ToolSource(
-                            document_id=locator[0],
-                            version_id=locator[1],
-                            block_id=locator[2],
-                            page_number=locator[3],
-                            excerpt=locator[4][:500],
-                            source_type="company",
-                        )
-                        if source not in sources:
-                            sources.append(source)
-                    else:
-                        missing_paragraphs += 1
+                    for ref in refs:
+                        paragraph_id = UUID(str(ref["paragraph_id"]))
+                        locator = db.execute(
+                            select(
+                                DocumentVersion.document_id,
+                                DocumentParagraphBlock.version_id,
+                                DocumentParagraphBlock.block_id,
+                                DocumentBlock.page_number,
+                                DocumentParagraph.content,
+                            )
+                            .join(Document, Document.id == DocumentVersion.document_id)
+                            .join(
+                                DocumentParagraphBlock,
+                                DocumentParagraphBlock.version_id == DocumentVersion.id,
+                            )
+                            .join(
+                                DocumentParagraph,
+                                (DocumentParagraph.id == DocumentParagraphBlock.paragraph_id)
+                                & (DocumentParagraph.version_id == DocumentParagraphBlock.version_id),
+                            )
+                            .join(
+                                DocumentBlock,
+                                (DocumentBlock.id == DocumentParagraphBlock.block_id)
+                                & (DocumentBlock.version_id == DocumentParagraphBlock.version_id),
+                            )
+                            .where(
+                                DocumentParagraph.id == paragraph_id,
+                                DocumentVersion.id != state["selected_form"]["version_id"],
+                                DocumentVersion.is_current.is_(True),
+                                Document.source_type == "user_upload",
+                                Document.owner_id == ctx.user_id,
+                                Document.preparation_id == prep.id,
+                                Document.deleted_at.is_(None),
+                            )
+                            .order_by(DocumentParagraphBlock.source_order)
+                            .limit(1)
+                        ).first()
+                        if locator and locator[1] != state["selected_form"]["version_id"]:
+                            source = ToolSource(
+                                document_id=locator[0],
+                                version_id=locator[1],
+                                block_id=locator[2],
+                                page_number=locator[3],
+                                excerpt=locator[4][:500],
+                                source_type="company",
+                            )
+                            if source not in sources:
+                                sources.append(source)
+                        else:
+                            missing_paragraphs += 1
             counts = Counter(source.source_type for source in sources)
             log.info(
                 "draft_evidence_retrieved request_id=%s field_position=%d "
@@ -1883,9 +1925,14 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
             "internal_error", "초안 항목과 근거 수가 일치하지 않습니다."
         )
     evidence = [
-        sources if field["value_status"] == "filled" else [
-            source for source in sources if source.source_type in ("applicant", "company")
-        ]
+        sources if field["value_status"] == "filled" else sorted(
+            (
+                source for source in sources
+                if source.source_type in ("applicant", "company")
+                and source.version_id != state.get("selected_form", {}).get("version_id")
+            ),
+            key=lambda source: source.source_type != "company",
+        )
         for field, sources in zip(fields, evidence)
     ]
     if not fields:

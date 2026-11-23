@@ -24,12 +24,19 @@ from .doc_draft_workflow import (
 )
 
 
-def _review_groups(sections: list[dict], missing: list[str], file_warning: str | None) -> list[dict]:
+def _review_groups(
+    sections: list[dict], missing: list[str], file_warning: str | None
+) -> list[dict]:
     groups = {name: [] for name in ("analysis", "location", "evidence", "information")}
     section_messages = set()
     seen = set()
 
-    def add(category: str, message: str, field_label: str | None = None, section_index: int | None = None) -> None:
+    def add(
+        category: str,
+        message: str,
+        field_label: str | None = None,
+        section_index: int | None = None,
+    ) -> None:
         key = (category, section_index, message)
         if key not in seen:
             groups[category].append({"fieldLabel": field_label, "message": message})
@@ -45,12 +52,13 @@ def _review_groups(sections: list[dict], missing: list[str], file_warning: str |
                 add(category, message, section["field_label"], section_index)
     for message in missing:
         if message == file_warning:
-            add("location", message)
+            add("information", message)
         elif message not in section_messages:
             add("analysis", message)
     return [
         {"category": category, "items": items}
-        for category, items in groups.items() if items
+        for category, items in groups.items()
+        if items
     ]
 
 
@@ -111,7 +119,7 @@ def create_draft_handler(
         missing = saved["missing_information"]
         file_warning = None
         if file_info["output_document_id"] is None:
-            file_warning = "신청서에서 채울 빈칸의 위치를 확인하지 못해 파일을 생성하지 않았습니다. 빈칸이 있는 표나 입력란을 확인할 수 있는 신청서 파일을 제공해 주세요."
+            file_warning = "자동으로 채울 수 있는 항목을 확인하지 못해 파일을 생성하지 않았습니다. 확인 필요 사항을 검토해 주세요."
             missing = list(
                 dict.fromkeys(
                     [
@@ -146,9 +154,8 @@ def create_draft_handler(
     candidates = result.get("form_candidates", [])
     missing = [form_input_guidance(result, input_data.form_document_id)]
     missing.extend(result.get("form_extraction_warnings", []))
-    if (
-        result.get("form_field_extraction_status") == "no_fields"
-        and result.get("form_extraction_warnings")
+    if result.get("form_field_extraction_status") == "no_fields" and result.get(
+        "form_extraction_warnings"
     ):
         candidates = []
     candidates_json = [
@@ -159,7 +166,9 @@ def create_draft_handler(
         status="needs_input",
         data={
             "form_candidates": candidates_json,
-            "form_analysis_warning_count": len(result.get("form_extraction_warnings", [])),
+            "form_analysis_warning_count": len(
+                result.get("form_extraction_warnings", [])
+            ),
         },
         missing_information=missing,
     )

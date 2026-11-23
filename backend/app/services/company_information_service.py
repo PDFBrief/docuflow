@@ -473,7 +473,8 @@ def _process_job(identifier,token,session_factory,*,builder=None):
         emit(args,'database_save','result',published=published)
 
 
-def search_units(db,owner,announcement,query_vector,model,limit=5):
+def search_units(db,owner,announcement,query_vector,model,limit=5,*,exclude_source_version_id=None):
+    """Search units; draft searches exclude the form and count distinct source paragraphs."""
     prep=owned_preparation(db,owner,announcement)
     _,digest=snapshot(db,prep);job=available(db,prep,digest)
     if job is None:raise HTTPException(409,'최신 자료로 회사정보 준비를 먼저 완료해 주세요.')
@@ -481,12 +482,33 @@ def search_units(db,owner,announcement,query_vector,model,limit=5):
     distance=Unit.embedding.cosine_distance(query_vector)
     compatible=db.scalar(select(func.count()).select_from(Unit).where(Unit.document_id==job.id,Unit.owner_id==owner,Unit.embedding_model==model,Unit.dimensions==len(query_vector)))
     if not compatible:raise HTTPException(422,'검색 벡터의 모델·차원이 회사정보 임베딩과 일치하지 않습니다.')
-    rows=db.execute(select(Unit,(1-distance).label('similarity')).where(Unit.document_id==job.id,Unit.owner_id==owner,
-        Unit.embedding_model==model,Unit.dimensions==len(query_vector)).order_by(distance,Unit.position).limit(limit)).all()
+    query=select(Unit,(1-distance).label('similarity')).where(Unit.document_id==job.id,Unit.owner_id==owner,
+        Unit.embedding_model==model,Unit.dimensions==len(query_vector)).order_by(distance,Unit.position)
+    if exclude_source_version_id is None:
+        rows=[(u,score,u.source_refs) for u,score in db.execute(query.limit(limit)).all()]
+    else:
+        rows=[]
+        seen=set()
+        result=db.execute(query.execution_options(yield_per=25))
+        try:
+            for u,score in result:
+                refs=[]
+                for ref in u.source_refs:
+                    paragraph_id=ref.get('paragraph_id')
+                    if (not paragraph_id or not ref.get('version_id')
+                        or str(ref['version_id'])==str(exclude_source_version_id)
+                        or str(paragraph_id) in seen):
+                        continue
+                    seen.add(str(paragraph_id));refs.append(ref)
+                    if len(seen)>=limit:break
+                if refs:rows.append((u,score,refs))
+                if len(seen)>=limit:break
+        finally:
+            result.close()
     return {'documentId':str(job.id),'version':job.version,'documentStatus':job.status,
         'reviewRequired':job.status=='needs_review','missingInformation':job.missing_information,
         'items':[{'id':str(u.id),'content':u.content,'context':u.context,'similarity':float(score),
-                  'sourceRefs':u.source_refs,'requirementLinks':u.requirement_links} for u,score in rows]}
+                  'sourceRefs':refs,'requirementLinks':u.requirement_links} for u,score,refs in rows]}
 
 
 STAGE_LABELS={'loading':'문서·임베딩 데이터 준비','outline':'공고 요구사항 추출','requirements':'공고 요구사항 추출',
