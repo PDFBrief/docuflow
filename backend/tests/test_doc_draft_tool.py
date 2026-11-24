@@ -2004,11 +2004,17 @@ class DraftGenerationBatchTests(unittest.TestCase):
         ):
             sections = generate_grounded_sections_node(state)["sections"]
 
-        self.assertEqual([section["content"] for section in sections], [
-            "부산광역시 가람구 샘빛로 42", "가공식품", "", "", "", "",
+        # 앞의 두 항목만 검증을 통과해 파일 위치가 유지됩니다.
+        self.assertEqual([section["content"] for section in sections][:2], [
+            "부산광역시 가람구 샘빛로 42", "가공식품",
         ])
+        self.assertTrue(all(section["fill_target"] for section in sections[:2]))
+        # 잘린 값, 다른 라벨(담당자)의 값, 라벨이 다른 값, 공고문 근거는 탈락합니다.
+        # 탈락한 내용은 사용자가 확인할 수 있게 DB에 남지만 파일 위치는 비워 파일에는 넣지 않습니다.
         for section in sections[2:]:
             self.assertEqual(section["review_items"][0]["category"], "evidence")
+            self.assertIsNone(section["fill_target"])
+            self.assertEqual(section["status"], "needs_input")
 
     def test_company_summary_uses_original_paragraph_as_evidence(self):
         from unittest.mock import MagicMock
@@ -2183,7 +2189,10 @@ class DraftGenerationBatchTests(unittest.TestCase):
             side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond))
         ):
             result = generate_grounded_sections_node(state)
-        self.assertEqual([section["content"] for section in result["sections"]], ["", ""])
+        # 검증에서 떨어진 내용도 DB에는 남기되(사용자 확인용), 파일 위치는 비워 파일에는 넣지 않습니다.
+        self.assertEqual([section["content"] for section in result["sections"]], ["", "private value"])
+        self.assertIsNone(result["sections"][1]["fill_target"])
+        self.assertEqual(result["sections"][1]["status"], "needs_input")
         entries = [record.getMessage() for record in logs.records]
         first = next(x for x in entries if "draft_section_model_result" in x and "field_position=0" in x)
         second = next(x for x in entries if "draft_section_verified" in x and "field_position=1" in x)
@@ -2711,6 +2720,55 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
         self.assertIn("기업 정보", [cell["text"] for cell in fragment["context_cells"]])
         self.assertTrue(all(row >= 1 for row, _ in fragment["writable_cells"]))
         self.assertNotIn("_native_cells", fragment)
+
+    def test_grounding_accepts_values_found_in_evidence_without_matching_label(self):
+        # 근거 원문은 양식 항목명과 다르게 적혀 있어도, 쓴 값이 근거 안에 그대로 있으면 통과합니다.
+        from app.services.llm.ljh.doc_draft_workflow import _grounded_content
+
+        def source(text):
+            return ToolSource(document_id=uuid4(), version_id=uuid4(),
+                              source_type="applicant", excerpt=text)
+
+        evidence = [source(
+            "주식회사 솔여울계측 | 2019년 설립 | 중소기업 | 제조업. 대표자는 이서진이며 "
+            "해외영업팀장 정유림이 사업을 담당한다. 매출액 2400000000원, 수출액 360,000달러. "
+            "양산 단계이며 HS 9025.19를 품목분류 검토 기준으로 사용한다."
+        )]
+        value_field = {"field_label": "대표자", "writing_rules": []}
+        self.assertTrue(_grounded_content(value_field, "이서진", evidence, ""))
+        self.assertTrue(_grounded_content(value_field, "2,400,000,000", evidence, ""))
+        self.assertTrue(_grounded_content(value_field, "9025.19", evidence, ""))
+        # 설명을 덧붙인 값, 근거에 없는 값, 다른 숫자의 일부는 탈락합니다.
+        self.assertFalse(_grounded_content(value_field, "이서진이라는 근거가 있습니다", evidence, ""))
+        self.assertFalse(_grounded_content(value_field, "김철수", evidence, ""))
+        self.assertFalse(_grounded_content(value_field, "19", evidence, ""))
+        self.assertFalse(_grounded_content(value_field, "24억", evidence, ""))
+
+    def test_grounding_checks_numbers_and_words_for_written_sentences(self):
+        # 문장형 항목은 표현이 달라도 되지만, 숫자는 모두 근거에 있고 낱말 절반 이상이 근거에서 와야 합니다.
+        from app.services.llm.ljh.doc_draft_workflow import _grounded_content
+
+        evidence = [ToolSource(
+            document_id=uuid4(), version_id=uuid4(), source_type="company",
+            excerpt=("희망시장 선택은 유럽이며 우선 진출국은 독일이다. 기존 아시아 유통망에 더해 "
+                     "독일 계측기 전문 유통사를 확보하려 한다. 1년 내 유럽 매출 30,000달러를 목표로 한다."),
+        )]
+        sentence_field = {"field_label": "수출 필요성", "writing_rules": ["진출 희망 지역을 기재"]}
+        self.assertTrue(_grounded_content(
+            sentence_field,
+            "우선 진출국은 독일이며 기존 아시아 유통망에 더해 독일 계측기 전문 유통사를 확보하려 합니다.",
+            evidence, "",
+        ))
+        self.assertTrue(_grounded_content(
+            sentence_field, "1년 내 유럽 매출 30,000달러를 목표로 합니다.", evidence, "",
+        ))
+        # 근거에 없는 수치가 들어간 문장, 근거와 무관한 문장은 탈락합니다.
+        self.assertFalse(_grounded_content(
+            sentence_field, "1년 내 유럽 매출 50,000달러를 목표로 합니다.", evidence, "",
+        ))
+        self.assertFalse(_grounded_content(
+            sentence_field, "북미 반도체 장비 시장의 급성장에 대응하기 위해 진출합니다.", evidence, "",
+        ))
 
     def test_hierarchical_label_uses_leaf_for_exact_evidence_check(self):
         from app.services.llm.ljh.doc_draft_workflow import _grounded_content
