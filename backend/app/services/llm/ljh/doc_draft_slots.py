@@ -15,6 +15,7 @@
 import logging
 import os
 from io import BytesIO
+import re
 from pathlib import Path
 
 from app.services.llm.contracts import ToolSource
@@ -71,8 +72,12 @@ def _rules(slot: dict) -> list[str]:
         ]
     if slot["kind"] == "inline":
         return ["칸 속 빈칸에 들어갈 값만 쓰세요. 양식에 이미 있는 단위와 글자는 빼세요."]
-    if slot["kind"] == "placeholder" and slot["text"].startswith(("※", "*", "(")):
+    if slot["kind"] == "placeholder" and re.search(r"[가-힣A-Za-z]{2,}", slot["text"]):
+        # 칸에 적힌 작성 안내("※ 한글 기재", "대표자 직통 메일")를 모델에게 전합니다.
         return [f"작성 안내: {slot['text'][:200]}"]
+    if slot["kind"] == "placeholder" and re.search(r"0{2,}", slot["text"]):
+        # "0000. 00. 00.", "000-00-00000" 같은 형식 견본
+        return [f"칸에 적힌 형식에 맞춰 쓰세요: {slot['text'].strip()}"]
     return []
 
 

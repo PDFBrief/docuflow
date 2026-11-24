@@ -170,3 +170,22 @@ def test_guidance_paragraphs_above_a_table_are_not_used_as_its_title():
     assert pick_title(["1-1. 개발기술/제품 개요", "※ 요약서는 2쪽 이내로 작성"]) == "1-1. 개발기술/제품 개요"
     assert pick_title(["추가 증빙 서류를 별도로 요청할 수 있음"]) is None
     assert pick_title(["□ 신청기업 현황"]) == "신청기업 현황"
+
+
+def test_hint_text_in_input_cells_and_stacked_headers():
+    # 창원 과제계획서 표지에서 가져온 모양
+    cells = [
+        cell(0, 0, "과제책임자", row_span=3), cell(0, 1, "성    명"), cell(0, 2), cell(0, 3, "생년월일"), cell(0, 4),
+        cell(1, 1, "직    위"), cell(1, 2), cell(1, 3, "휴대전화"), cell(1, 4, "과제책임자 명의 번호(법인 X)"),
+        cell(2, 1, "E-mail"), cell(2, 2, "과제책임자 직통"), cell(2, 3, "전    화"), cell(2, 4),
+        cell(3, 0, "사업비", row_span=3), cell(3, 1, "총사업비(가)"), cell(3, 2, "민간 부담금액", column_span=2),
+        cell(4, 1, "(나)+(다)"), cell(4, 2, "총액(다)"), cell(4, 3, "현금(라)"),
+        cell(5, 1, "0"), cell(5, 2, "시작품: (라)100%"), cell(5, 3),
+    ]
+    assert labels(find_slots(cells)) == [
+        "과제책임자 > 성명", "과제책임자 > 생년월일",
+        "과제책임자 > 직위", "과제책임자 > 휴대전화",
+        "과제책임자 > E-mail", "과제책임자 > 전화",
+        "사업비 > 총사업비(가) > (나)+(다)", "사업비 > 민간 부담금액 > 총액(다)",
+        "사업비 > 민간 부담금액 > 현금(라)",
+    ]
