@@ -58,6 +58,7 @@ class Preparation(Timestamps, Base):
     )
     folder_id = sa.Column(UUID(as_uuid=True), nullable=False)
     status = sa.Column(sa.String(20), nullable=False, server_default="preparing")
+    classification_settings = sa.Column(JSONB, nullable=False, server_default=sa.text("'{}'::jsonb"))
     __table_args__ = (
         sa.UniqueConstraint(
             "owner_id", "announcement_id", name="uq_preparations_owner_announcement"

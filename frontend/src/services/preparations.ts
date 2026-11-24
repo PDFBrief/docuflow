@@ -1,6 +1,29 @@
 import type { Doc, Notice } from '../types/workspace'
 import { decorateNotice } from './notices'
 export type SavedPreparation = { id: string; notice: Notice; documents: Doc[] }
+export type ClassificationCategory = { name: string; description: string }
+export type ClassificationView = {
+  enabled: boolean
+  categories: ClassificationCategory[]
+  items: { documentId: string; documentName: string; status: string; tags: string[]; error: string | null;
+    paragraphs: { id: string; page: number | null; labels: string[]; quote: string; reviewed?: boolean }[] }[]
+}
+export function fetchClassification(noticeId: string, signal?: AbortSignal) {
+  return request<ClassificationView>(`/api/preparations/${encodeURIComponent(noticeId)}/classification`, { signal })
+}
+export function updateClassification(noticeId: string, enabled: boolean, categories: ClassificationCategory[]) {
+  return request<ClassificationView>(`/api/preparations/${encodeURIComponent(noticeId)}/classification`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled, categories }),
+  })
+}
+export function retryClassification(noticeId: string) {
+  return request<ClassificationView>(`/api/preparations/${encodeURIComponent(noticeId)}/classification/retry`, { method: 'POST' })
+}
+export function editClassification(noticeId: string, documentId: string, paragraphId: string, labels: string[]) {
+  return request<ClassificationView>(`/api/preparations/${encodeURIComponent(noticeId)}/classification/${documentId}`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paragraph_id: paragraphId, labels }),
+  })
+}
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(path, { ...init, credentials: 'include' })
   const body = response.status === 204 ? null : await response.json().catch(() => null)

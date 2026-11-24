@@ -3,12 +3,14 @@ import { Button } from '../../components/common/Button'
 import { Icon } from '../../components/common/Icon'
 import { queueText } from './useDocumentProcessing'
 import type { ProcessingView } from './useDocumentProcessing'
+import type { ClassificationView } from '../../services/preparations'
 
 type DocumentListProps = {
   selectedFileId?: string | null
   documents: Doc[]
   onRemove: (id: string) => void
   processing?: (doc: Doc) => ProcessingView
+  classification?: ClassificationView
 }
 
 function processingLabel(view: ProcessingView | undefined) {
@@ -24,6 +26,7 @@ export function DocumentList({
   selectedFileId,
   onRemove,
   processing,
+  classification,
 }: DocumentListProps) {
   return (
     <>
@@ -57,7 +60,7 @@ export function DocumentList({
                 <a className="document-download" href={doc.downloadUrl} title="원본 다운로드"><strong>{doc.name}</strong></a>
                 <small>{doc.size}{doc.versionNumber > 1 ? ' · 버전 ' + doc.versionNumber : ''}{label ? ' · ' + label : ''}</small>
               </div>
-              <span className="document-category-label">{doc.category}</span>
+              <span className="document-category-label">{classification?.items.find(i => i.documentId === doc.id)?.tags.join(' · ') || doc.category}</span>
               <Button
                 className="icon-button"
                 aria-label={doc.name + ' 삭제'}

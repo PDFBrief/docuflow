@@ -1,4 +1,6 @@
-import { useRef, useState } from 'react'
+import { useRef, useState, useCallback } from 'react'
+import { ClassificationPanel } from './ClassificationPanel'
+import type { ClassificationView } from '../../services/preparations'
 import type { CSSProperties } from 'react'
 import type { Doc, Notice } from '../../types/workspace'
 import { Button } from '../../components/common/Button'
@@ -45,6 +47,8 @@ export function PreparationPage({
 }: PreparationPageProps) {
   const grid = useRef<HTMLDivElement>(null)
   const processing = useDocumentProcessing(documents)
+  const [classification, setClassification] = useState<{ noticeId: string; value: ClassificationView } | null>(null)
+  const onClassification = useCallback((value: ClassificationView) => setClassification({ noticeId: active.id, value }), [active.id])
   const [detailRatio, setDetailRatio] = useState(() => {
     try {
       const saved = Number(localStorage.getItem('docuflow.detailRatio'))
@@ -97,11 +101,13 @@ export function PreparationPage({
             description="이 공고에 사용할 신청서와 증빙자료를 한곳에 모아보세요."
           >
             <DocumentUpload uploading={uploading} onFilesSelected={onFilesSelected} />
+            <ClassificationPanel key={active.id} noticeId={active.id} documents={documents} onResult={onClassification} />
             <DocumentList
               selectedFileId={selectedFileId}
               documents={documents}
               onRemove={onRemoveDocument}
               processing={processing.view}
+              classification={classification?.noticeId === active.id ? classification.value : undefined}
             />
             <CompanyInformationPanel key={active.id} noticeId={active.id} documents={documents} uploading={uploading}
               processingDocuments={processing.processing} failedDocuments={processing.failed} />
