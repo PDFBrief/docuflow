@@ -2454,7 +2454,7 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
     from app.services.document_paragraph_embedding import settings as paragraph_settings
     from app.services.company_information_service import search_units
     from app.services.summary_embedding import embed_summary
-    from app.services.document_origin import agent_version_ids
+    from app.services.document_origin import agent_uploaded_document_ids, not_agent_edited
 
     first_link = aliased(DocumentParagraphBlock)
     first_order = (
@@ -2484,9 +2484,10 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
 
     with get_session_factory()() as db:
         prep = _require_current_scope(db, ctx)
-        # 에이전트 채팅에 올린 파일·에이전트가 고친 파일(신청서 양식 등)은 근거에서 뺍니다.
-        # 회사 자료는 준비 건 화면에서 올린 문서만 씁니다(app/services/document_origin.py).
-        agent_versions = agent_version_ids()
+        # 에이전트 채팅에 첨부한 문서(신청서 양식 등)와 에이전트가 고친 버전은 근거에서 뺍니다.
+        # 지금 채우는 양식 문서는 예전 버전까지 뺍니다(app/services/document_origin.py).
+        agent_documents = agent_uploaded_document_ids(db, ctx.user_id, ctx.announcement_id)
+        selected_form_document = state["selected_form"].get("document_id")
         for index, field in enumerate(state.get("form_fields", [])):
             query = _evidence_query(field)
             if not query:
@@ -2547,7 +2548,9 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                     Document.deleted_at.is_(None),
                     DocumentVersion.is_current.is_(True),
                     DocumentVersion.id != state["selected_form"]["version_id"],
-                    DocumentVersion.id.not_in(agent_versions),
+                    Document.id.not_in(agent_documents),
+                    Document.id != selected_form_document,
+                    not_agent_edited(),
                     DocumentVersion.artifacts["paragraph_embedding"]["status"].astext
                     == "completed",
                     DocumentVersion.artifacts["paragraph_embedding"]["model"].astext
@@ -2646,7 +2649,9 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                                 Document.owner_id == ctx.user_id,
                                 Document.preparation_id == prep.id,
                                 Document.deleted_at.is_(None),
-                                DocumentVersion.id.not_in(agent_versions),
+                                Document.id.not_in(agent_documents),
+                                Document.id != selected_form_document,
+                                not_agent_edited(),
                             )
                             .order_by(DocumentParagraphBlock.source_order)
                             .limit(1)
