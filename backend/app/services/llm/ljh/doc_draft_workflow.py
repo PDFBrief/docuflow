@@ -2436,6 +2436,13 @@ def _slot_labeled_candidates(field: FormFieldState, texts: list[str]) -> list[st
     """
     path = field.get('label_path') or field['field_label'].split('>')
     key = _label_key(re.sub(r'\((?:명|개|건)\)', '', path[-1]))
+    # 역할 접두어와 항목의 의미를 분리해 동의어를 비교합니다.
+    semantic_key = key
+    for prefix in ('주관기관실무담당자', '실무담당자', '과제책임자', '참여기관', '대표자', '주관기관'):
+        if semantic_key.startswith(prefix) and semantic_key != prefix:
+            semantic_key = semantic_key[len(prefix):]
+            break
+    semantic_key = {'이메일': 'email', '전화번호': '전화'}.get(semantic_key, semantic_key)
     context = _label_key(' '.join(path))
     roles = ('실무담당자', '과제책임자', '참여기관', '대표자', '주관기관')
     role = next((r for r in roles if r in context), '')
@@ -2446,6 +2453,10 @@ def _slot_labeled_candidates(field: FormFieldState, texts: list[str]) -> list[st
     for text in texts:
         for match in _LABELED_VALUE.finditer(text):
             label, raw = _label_key(match[1]), match[2].strip()
+            if semantic_key == '전화' and '휴대전화' in label:
+                continue
+            if semantic_key == '휴대전화' and '휴대전화' not in label:
+                continue
             source_role = next((r for r in roles if r in label), '')
             if source_role and role and source_role != role:
                 continue
@@ -2467,7 +2478,7 @@ def _slot_labeled_candidates(field: FormFieldState, texts: list[str]) -> list[st
                        '부서직위': ('실무담당자', '부서직위'),
                        '성명': ('성명', role), '대표자성명': ('대표자', '대표자성명'),
                        'email': ('email', '이메일'), '설립년월일': ('설립년월일', '설립연월일', '설립일')}
-            names = aliases.get(key, (key,))
+            names = aliases.get(semantic_key, aliases.get(key, (key,)))
             if key == '유형' and label == role and len(parts) > 1:
                 values.append(parts[1])
             elif key in ('직위', '직위직급') and label.endswith('부문책임자') and len(parts) > 1:
@@ -2475,7 +2486,7 @@ def _slot_labeled_candidates(field: FormFieldState, texts: list[str]) -> list[st
             elif key == '부서직위' and label == '실무담당자' and len(parts) > 1:
                 values.append(parts[1])
             elif any(name and (label == name or label.endswith(name)) for name in names):
-                values.append(parts[0] if len(parts) > 1 and ('성명' in key or key in ('기관명', '부문책임자')) else raw)
+                values.append(parts[0] if len(parts) > 1 and ('성명' in key or key in ('기관명', '부문책임자', '과제책임자', '대표자')) else raw)
             elif role and label == role and len(parts) > 1:
                 if '생년월일' in key:
                     values.append(' / '.join(parts[1:]) if '성별' in key else parts[1])
@@ -2624,6 +2635,22 @@ def _recover_labeled_value(
     return next(iter(candidates.values()))
 
 
+def _literal_evidence_priority(field: FormFieldState, column):
+    """항목·역할을 함께 명시한 원문을 벡터 유사도보다 우선합니다."""
+    from sqlalchemy import case, and_, or_
+    path = field.get('label_path') or field['field_label'].split('>')
+    name = re.sub(r'\([^)]*\)', '', path[-1]).strip()
+    names = [name]
+    if re.search(r'e-?mail', name, re.I):
+        names.append(re.sub(r'e-?mail', '이메일', name, flags=re.I))
+    matches = [column.contains(candidate, autoescape=True) for candidate in names if candidate]
+    if not matches:
+        return case((column.is_(None), 1), else_=1)
+    named = or_(*matches)
+    role = path[-2].strip() if len(path) > 1 else ''
+    return case((and_(named, column.contains(role, autoescape=True)), 0), (named, 1), else_=2) if role else case((named, 0), else_=2)
+
+
 def _evidence_query(field: FormFieldState) -> str:
     path = field.get("label_path") or []
     label = " ".join(path[-2:]) if path else field["field_label"]
@@ -2758,7 +2785,9 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                     document_paragraph_embeddings.c.dimensions
                     == embedded["dimensions"],
                 )
-                .order_by(distance)
+                # 임베딩 순위만으로는 설립일 칸에 사업화 문단이 검색될 수 있습니다.
+                # 동일한 접근 범위 안에서 항목명이 명시된 문단을 먼저 선택합니다.
+                .order_by(_literal_evidence_priority(field, DocumentParagraph.content), distance)
                 .limit(3)
             ).all()
             # 양식 자체에 이미 적힌 값도 근거로 이어서 사용할 수 있습니다.

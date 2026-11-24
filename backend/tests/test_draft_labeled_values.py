@@ -149,3 +149,22 @@ def test_snapshot_roundtrip_and_actual_file_regeneration(tmp_path):
     restored[1].update(status='user_edited', verification_status='user_edited', content='이도윤', fill_target=restored[1]['original_fill_target'])
     output, _, _, _ = _render(path, '초안', restored)
     assert Document(BytesIO(output)).tables[0].cell(1, 1).text == '이도윤'
+
+
+def test_latest_signature_phone_email_regressions():
+    text = '과제책임자: 이도윤 / 1987.06.21 / 연구개발팀장\n과제책임자 전화: 055-000-0002\n과제책임자 휴대전화: 010-0000-0002\n대표자 이메일: ceo@medisensor.example'
+    assert _slot_labeled_candidates(field('과제책임자'), [text]) == ['이도윤']
+    assert _slot_labeled_candidates(field('과제책임자', '전화'), [text]) == ['055-000-0002']
+    assert _slot_labeled_candidates(field('주관기관', '대표자 e-mail'), [text]) == ['ceo@medisensor.example']
+
+
+def test_literal_retrieval_ranks_foundation_date_before_unrelated_paragraphs():
+    from sqlalchemy import create_engine, MetaData, Table, Column, Integer, String, select
+    from app.services.llm.ljh.doc_draft_workflow import _literal_evidence_priority
+    engine = create_engine('sqlite://')
+    table = Table('paragraphs', MetaData(), Column('id', Integer, primary_key=True), Column('content', String))
+    table.metadata.create_all(engine)
+    with engine.begin() as connection:
+        connection.execute(table.insert(), [{'id': 1, 'content': '사업화 계획과 시험평가'}, {'id': 2, 'content': '설립년월일: 2021.04.15'}])
+        ids = connection.scalars(select(table.c.id).order_by(_literal_evidence_priority(field('주관기관', '설립년월일'), table.c.content))).all()
+    assert ids == [2, 1]
