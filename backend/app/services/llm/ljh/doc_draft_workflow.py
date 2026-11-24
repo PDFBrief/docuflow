@@ -2001,26 +2001,115 @@ class GeneratedDraft(BaseModel):
     sections: list[GeneratedSection] = Field(max_length=100)
 
 
+# 짧은 값과 문장을 구분할 때 쓰는 문장 끝맺음(…다, …요)과 숫자 표기입니다.
+_SENTENCE_END = re.compile(r"(?:다|요)[.!]?\s*$")
+_NUMBER = re.compile(r"\d[\d,.]*\d|\d")
+# 숫자 사이 쉼표만 지웁니다: "2,400,000,000"과 "2400000000"을 같은 값으로 봅니다.
+_DIGIT_COMMA = re.compile(r"(?<=\d),(?=\d)")
+
+
+def _comparable(text: str) -> str:
+    """근거 비교용으로 대소문자·공백·숫자 쉼표 차이를 없앱니다. 줄 구분은 유지합니다."""
+    return "\n".join(
+        _DIGIT_COMMA.sub("", _normalize_text(line)) for line in text.splitlines()
+    ).strip()
+
+
+def _value_matches(text: str, value: str):
+    """값이 원문 안에 독립된 값으로 나오는 위치들입니다.
+
+    "010-1234"가 "010-1234-5678"의 일부로 맞거나, "19"가 "2019"의 일부로 맞는 것은
+    허용하지 않습니다. 한글 조사는 붙어도 됩니다("이서진이며"의 "이서진").
+    """
+    pattern = (
+        r"(?<![0-9a-z])(?<!\d[-.,/])" + re.escape(value)
+        + r"(?![0-9a-z])(?![-.,/]\d)"
+    )
+    return re.finditer(pattern, text)
+
+
+def _contains_value(text: str, value: str) -> bool:
+    return next(_value_matches(text, value), None) is not None
+
+
+# "라벨: 값"처럼 콜론으로 이어진 항목입니다. 값은 다음 구분자(| ;)나 줄 끝까지입니다.
+_LABELED_VALUE = re.compile(r"([^:：|;\n]+?)\s*[:：]\s*([^|;\n]*)")
+
+
+def _short_value_grounded(text: str, value: str, labels: set[str]) -> bool:
+    """짧은 값이 근거 원문에 있는지 봅니다.
+
+    - 문장 안에 있는 값("대표자는 이서진이며")은 그대로 인정합니다.
+    - "라벨: 값" 형태의 항목에 있는 값은 기존 규칙을 유지합니다. 라벨이 모델이 밝힌
+      근거 라벨이나 양식 항목명과 같아야 하고(다른 사람·다른 항목의 값을 막음),
+      값이 그 항목 전체여야 합니다(잘린 주소 등을 막음).
+    """
+    labeled_spans = []
+    for match in _LABELED_VALUE.finditer(text):
+        label = re.sub(r"\s+", "", match.group(1))
+        labeled_spans.append((match.start(2), match.end(2), label, match.group(2).strip()))
+    for found in _value_matches(text, value):
+        span = next(
+            (item for item in labeled_spans if item[0] <= found.start() < item[1]), None
+        )
+        if span is None:
+            return True
+        _, _, label, whole = span
+        if any(label.endswith(name) for name in labels) and whole == value:
+            return True
+    return False
+
+
+def _is_short_value(field: FormFieldState, value: str) -> bool:
+    """작성 규칙이 없는 칸에 쓴 한 줄짜리 짧은 내용이면 값으로 봅니다."""
+    return (
+        not field.get("writing_rules")
+        and "\n" not in value
+        and len(value) <= 40
+        and not _SENTENCE_END.search(value)
+    )
+
+
 def _grounded_content(
     field: FormFieldState, content: str, sources: list[ToolSource], evidence_label: str
 ) -> bool:
-    value = _normalize_text(content)
-    label = _normalize_text(
-        evidence_label or (field.get("label_path") or [field["field_label"]])[-1]
-    )
-    if not value or not label:
-        return False
-    label_pattern = r"\s*".join(re.escape(char) for char in label if not char.isspace())
-    pattern = (
-        r"(?<!\w)" + label_pattern + r"(?!\w)\s*[:：|]\s*"
-        + re.escape(value) + r"(?=\s*(?:$|[|;]))"
-    )
-    return any(
-        re.search(pattern, _normalize_text(line))
+    """모델이 쓴 내용이 모델이 고른 근거에서 왔는지 확인합니다.
+
+    예전에는 근거 원문 한 줄(앞 300자)에 "항목명 : 값 전체"가 그대로 있어야 통과해서,
+    회사 자료의 표현("대표이사 이서진")이나 문장형 항목은 모두 탈락했습니다.
+    이제 항목명은 비교하지 않고 내용의 종류에 따라 확인합니다.
+    - 짧은 값(이름, 연도, 금액 등): 쓴 값이 근거 원문 안에 그대로 있어야 합니다.
+      설명을 덧붙인 값("이서진이라는 근거가 있습니다")은 원문에 없으므로 탈락합니다.
+      원문이 "라벨: 값" 형태면 라벨과 값 전체가 맞아야 합니다(_short_value_grounded).
+    - 문장(수출 필요성 등): 숫자는 모두 근거에 있어야 하고, 주요 낱말의 절반 이상이
+      근거에서 와야 합니다. 지어낸 수치나 근거와 무관한 문장을 막습니다.
+    """
+    value = _comparable(content)
+    texts = [
+        _comparable(source.excerpt)
         for source in sources
         if source.source_type in ("applicant", "company")
-        for line in source.excerpt[:300].splitlines()
+    ]
+    if not value or not texts:
+        return False
+    if _is_short_value(field, value):
+        labels = {
+            re.sub(r"\s+", "", _normalize_text(name))
+            for name in (evidence_label, (field.get("label_path") or [field["field_label"]])[-1])
+            if name and name.strip()
+        }
+        return any(_short_value_grounded(text, value, labels) for text in texts)
+    evidence = "\n".join(texts)
+    if any(not _contains_value(evidence, number) for number in _NUMBER.findall(value)):
+        return False
+    words = re.findall(r"[가-힣a-z]{2,}", value)
+    if not words:
+        return False
+    # 한 글자 조사(을/를/이/가/은/는/의/에/로/와/과/도)가 붙은 낱말도 근거의 낱말로 인정합니다.
+    found = sum(
+        word in evidence or (len(word) >= 3 and word[:-1] in evidence) for word in words
     )
+    return found / len(words) >= 0.5
 
 
 def _evidence_query(field: FormFieldState) -> str:
@@ -2582,6 +2671,8 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
     for index, (field, item, sources) in enumerate(zip(fields, generated_sections, evidence)):
         review_items: list[DraftReviewItem] = []
         verification = "not_checked"
+        # 근거 검증에서 떨어진 내용: DB에는 남겨 사용자가 확인하게 하고 파일에는 넣지 않습니다.
+        unverified = False
         if index in empty_queries:
             used = []
             absent = ["항목명과 작성 규칙이 비어 있어 근거를 검색하지 못했습니다. 원본에서 직접 확인해 주세요."]
@@ -2614,11 +2705,15 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                 and not _grounded_content(field, item.content, used, item.evidence_label)
             ):
                 verification = "failed"
-                message = f"{field['field_label']}: 원문에서 항목과 값을 함께 확인하지 못해 작성하지 않음"
+                # 예전에는 여기서 내용을 지워(item=None) 모델이 무엇을 썼는지도 알 수 없었습니다.
+                # 이제 내용은 남기고 파일 위치만 비워, 검증된 값만 파일에 들어가게 합니다.
+                unverified = True
+                message = (
+                    f"{field['field_label']}: 작성한 내용을 고른 근거에서 확인하지 못했습니다. "
+                    f"내용을 직접 확인해 주세요 ({_field_location_text(field)})"
+                )
                 absent.append(message)
                 review_items.append({"category": "evidence", "message": message})
-                used = []
-                item = None
             elif field["value_status"] != "filled" and item.content.strip():
                 verification = "passed"
             elif not item.content.strip() and not absent:
@@ -2638,7 +2733,8 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
             "draft_section_verified request_id=%s field_position=%d target_present=%s "
             "evidence_count=%d used_count=%d verification=%s content_accepted=%s review_count=%d",
             state["context"].request_id, index, bool(field.get("fill_target")), len(sources),
-            len(used), verification, bool(item is not None and item.content.strip() and (used or field["existing_value"])),
+            len(used), verification,
+            bool(item is not None and not unverified and item.content.strip() and (used or field["existing_value"])),
             len(review_items),
         )
         absent = list(dict.fromkeys(absent))
@@ -2652,7 +2748,9 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                     "required": field["required"],
                     "value_status": field["value_status"],
                 },
-                "fill_target": field.get("fill_target") if item is not None else None,
+                "fill_target": (
+                    field.get("fill_target") if item is not None and not unverified else None
+                ),
                 "value_status": field["value_status"],
                 "content": (
                     item.content.strip()
