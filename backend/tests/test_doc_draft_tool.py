@@ -2744,6 +2744,26 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
         self.assertFalse(_grounded_content(value_field, "19", evidence, ""))
         self.assertFalse(_grounded_content(value_field, "24억", evidence, ""))
 
+    def test_grounding_finds_values_split_by_pdf_line_breaks_and_rejects_echoed_labels(self):
+        # PDF 원문은 낱말 중간에서 줄이 바뀝니다("대표자는 이⏎서진이며"). 이런 값도 찾아야 합니다.
+        from app.services.llm.ljh.doc_draft_workflow import _grounded_content
+
+        evidence = [ToolSource(
+            document_id=uuid4(), version_id=uuid4(), source_type="applicant",
+            excerpt=("주식회사 솔여울계측 | 2019년 설립 | 중소기업 | 제조업. 대표자는 이\n"
+                     "서진이며 해외영업팀장 정유림이 사업을 담당한다. 희망시장 선택은 유럽이며\n"
+                     "수출 희망 시장 조사를 진행한다."),
+        )]
+        value_field = {"field_label": "대표자", "writing_rules": []}
+        self.assertTrue(_grounded_content(value_field, "이서진", evidence, ""))
+        self.assertTrue(_grounded_content(value_field, "정유림", evidence, ""))
+        # 항목명을 그대로 쓴 내용은 근거에 같은 글자가 있어도 탈락합니다.
+        echo_field = {"field_label": "수출 희망 시장", "writing_rules": ["희망 시장을 기재"]}
+        self.assertFalse(_grounded_content(echo_field, "수출 희망 시장", evidence, ""))
+        # 낱말이 몇 개뿐인 내용은 문장 칸이어도 근거에 그대로 있어야 합니다.
+        self.assertTrue(_grounded_content(echo_field, "유럽", evidence, ""))
+        self.assertFalse(_grounded_content(echo_field, "북미 시장", evidence, ""))
+
     def test_grounding_checks_numbers_and_words_for_written_sentences(self):
         # 문장형 항목은 표현이 달라도 되지만, 숫자는 모두 근거에 있고 낱말 절반 이상이 근거에서 와야 합니다.
         from app.services.llm.ljh.doc_draft_workflow import _grounded_content

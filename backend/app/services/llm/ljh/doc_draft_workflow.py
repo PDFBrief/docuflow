@@ -2048,7 +2048,9 @@ def _short_value_grounded(text: str, value: str, labels: set[str]) -> bool:
     for match in _LABELED_VALUE.finditer(text):
         label = re.sub(r"\s+", "", match.group(1))
         labeled_spans.append((match.start(2), match.end(2), label, match.group(2).strip()))
+    seen_in_line = False
     for found in _value_matches(text, value):
+        seen_in_line = True
         span = next(
             (item for item in labeled_spans if item[0] <= found.start() < item[1]), None
         )
@@ -2057,17 +2059,44 @@ def _short_value_grounded(text: str, value: str, labels: set[str]) -> bool:
         _, _, label, whole = span
         if any(label.endswith(name) for name in labels) and whole == value:
             return True
-    return False
+    if seen_in_line:
+        return False
+    # PDF는 낱말 중간에서 줄이 바뀝니다("대표자는 이⏎서진이며"). 한 줄에서 찾지 못한 값만
+    # 줄을 이어 붙인 원문에서 다시 찾습니다(붙여서, 또는 공백으로 이어서).
+    return any(_contains_value(joined, value) for joined in _joined_variants(text))
+
+
+def _joined_variants(text: str) -> tuple[str, str]:
+    """줄바꿈을 지운 원문과 공백으로 바꾼 원문입니다."""
+    return text.replace("\n", ""), text.replace("\n", " ")
+
+
+# 문장 검사(낱말 겹침)를 하려면 낱말이 이만큼은 있어야 합니다. 더 짧으면 값처럼
+# 원문에 그대로 있는지 확인합니다("수출 희망 시장"처럼 낱말 몇 개짜리 내용이 쉽게 통과하지 않도록).
+_MIN_SENTENCE_WORDS = 4
 
 
 def _is_short_value(field: FormFieldState, value: str) -> bool:
-    """작성 규칙이 없는 칸에 쓴 한 줄짜리 짧은 내용이면 값으로 봅니다."""
+    """짧은 값인지 판단합니다.
+
+    작성 규칙이 없는 칸에 쓴 한 줄짜리 짧은 내용이거나, 작성 규칙이 있어도 낱말이
+    너무 적어 문장 검사로 판단할 수 없는 내용이면 값으로 봅니다.
+    """
+    if len(re.findall(r"[가-힣a-z]{2,}", value)) < _MIN_SENTENCE_WORDS and "\n" not in value:
+        return True
     return (
         not field.get("writing_rules")
         and "\n" not in value
         and len(value) <= 40
         and not _SENTENCE_END.search(value)
     )
+
+
+def _echoes_label(field: FormFieldState, value: str) -> bool:
+    """모델이 항목명을 그대로 내용으로 쓴 경우입니다("수출 필요성" 칸에 "수출 필요성")."""
+    compact = re.sub(r"\s+", "", value)
+    names = [field["field_label"], *(field.get("label_path") or [])]
+    return any(compact == re.sub(r"\s+", "", _normalize_text(name)) for name in names if name)
 
 
 def _grounded_content(
@@ -2081,6 +2110,8 @@ def _grounded_content(
     - 짧은 값(이름, 연도, 금액 등): 쓴 값이 근거 원문 안에 그대로 있어야 합니다.
       설명을 덧붙인 값("이서진이라는 근거가 있습니다")은 원문에 없으므로 탈락합니다.
       원문이 "라벨: 값" 형태면 라벨과 값 전체가 맞아야 합니다(_short_value_grounded).
+      PDF 줄바꿈으로 값이 끊긴 경우도 찾습니다. 낱말이 4개 미만이면 문장 칸이어도 값으로 봅니다.
+    - 항목명을 그대로 쓴 내용은 탈락합니다.
     - 문장(수출 필요성 등): 숫자는 모두 근거에 있어야 하고, 주요 낱말의 절반 이상이
       근거에서 와야 합니다. 지어낸 수치나 근거와 무관한 문장을 막습니다.
     """
@@ -2090,7 +2121,7 @@ def _grounded_content(
         for source in sources
         if source.source_type in ("applicant", "company")
     ]
-    if not value or not texts:
+    if not value or not texts or _echoes_label(field, value):
         return False
     if _is_short_value(field, value):
         labels = {
@@ -2099,15 +2130,21 @@ def _grounded_content(
             if name and name.strip()
         }
         return any(_short_value_grounded(text, value, labels) for text in texts)
+    # 줄바꿈으로 끊긴 숫자·낱말도 찾도록 줄을 이어 붙인 원문도 함께 봅니다.
     evidence = "\n".join(texts)
-    if any(not _contains_value(evidence, number) for number in _NUMBER.findall(value)):
+    variants = (evidence, *_joined_variants(evidence))
+    if any(
+        not any(_contains_value(text, number) for text in variants)
+        for number in _NUMBER.findall(value)
+    ):
         return False
     words = re.findall(r"[가-힣a-z]{2,}", value)
     if not words:
         return False
     # 한 글자 조사(을/를/이/가/은/는/의/에/로/와/과/도)가 붙은 낱말도 근거의 낱말로 인정합니다.
     found = sum(
-        word in evidence or (len(word) >= 3 and word[:-1] in evidence) for word in words
+        any(word in text or (len(word) >= 3 and word[:-1] in text) for text in variants)
+        for word in words
     )
     return found / len(words) >= 0.5
 
