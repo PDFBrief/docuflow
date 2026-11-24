@@ -144,26 +144,59 @@ def schedule_next_round(db,job,requirements,failed):
     db.add(row);return row
 
 
-def available(db,prep,digest):
-    """Newest usable A built from exactly the current upload snapshot.
+def company_versions(value):
+    """(document, version) pairs of the company uploads a snapshot was built from."""
+    return {(row['document_id'],row['version_id']) for row in (value or {}).get('company',[])}
 
+
+def same_inputs_except_company(stored,current):
+    """Notice attachments, pipeline recipe and models are unchanged; only company uploads may differ."""
+    def strip(value):
+        value=dict(value or {});value.pop('company',None)
+        value['notice']=sorted((r['document_id'],r['version_id']) for r in value.get('notice',[]))
+        return value
+    return strip(stored)==strip(current)
+
+
+def available(db,prep,digest,current=None):
+    """Newest usable A for the current uploads.
+
+    An A built from exactly the current upload snapshot is used first. When
+    `current` (the current snapshot) is given, an A is also usable if uploads
+    were only added after it was built: every company file and version it used is
+    still present, and the notice, recipe and models are unchanged. A form uploaded
+    for drafting therefore does not discard the A; a deleted or replaced file
+    does, so removed or outdated content never reaches a draft.
     A failed, superseded or in-progress newer attempt does not hide an older
-    ready/needs_review A of the same snapshot: its inputs are identical to the
-    current uploads. An A from any other snapshot is never used.
-    Review-needed sources remain explicitly unverified.
+    ready/needs_review A. Review-needed sources remain explicitly unverified.
     """
-    return db.scalar(select(A).where(
+    usable=select(A).where(
         A.preparation_id==prep.id,A.owner_id==prep.owner_id,
         A.announcement_id==prep.announcement_id,
-        A.status.in_(('ready','needs_review')),A.snapshot_hash==digest,A.unit_count>0,
-    ).order_by(A.version.desc()).limit(1))
+        A.status.in_(('ready','needs_review')),A.unit_count>0,
+    ).order_by(A.version.desc())
+    exact=db.scalar(usable.where(A.snapshot_hash==digest).limit(1))
+    if exact is not None or current is None:return exact
+    present=company_versions(current)
+    for job in db.scalars(usable.limit(20)):
+        if company_versions(job.snapshot)<=present and same_inputs_except_company(job.snapshot,current):
+            return job
+    return None
+
+
+def unreflected_uploads(job,current):
+    """Names of company uploads added after `job` was built (not in that A)."""
+    if job is None:return []
+    used=company_versions(job.snapshot)
+    return [row['name'] for row in (current or {}).get('company',[])
+            if (row['document_id'],row['version_id']) not in used]
 
 
 def status_view(db,owner,announcement):
     prep=owned_preparation(db,owner,announcement)
-    _,digest=snapshot(db,prep)
+    current,digest=snapshot(db,prep)
     latest=db.scalar(select(A).where(A.preparation_id==prep.id,A.owner_id==owner).order_by(A.version.desc()).limit(1))
-    good=available(db,prep,digest)
+    good=available(db,prep,digest,current)
     if not latest:return {'status':'not_created','readyForDraft':False,'stale':False,'unitCount':0}
     auto=(latest.diagnostics or {}).get('auto_continue')
     saved=list(good.requirements or []) if good else []
@@ -180,6 +213,8 @@ def status_view(db,owner,announcement):
         'readyForDraft':good is not None,'availableDocumentId':str(good.id) if good else None,
         'reviewRequired':good is not None and good.status=='needs_review',
         'stale':latest.snapshot_hash!=digest,'missingInformation':latest.missing_information,
+        # Uploads added after the A a draft uses; that A stays usable, these files are not in it yet.
+        'unreflectedUploads':unreflected_uploads(good,current),
         'reviewItems':latest.missing_information if (latest.diagnostics or {}).get('selection_validation',{}).get('policy')=='bounded-v1' else (latest.diagnostics or {}).get('selection_validation',{}).get('screening_unresolved',[]),
         'error':latest.error_message,'stage':(latest.diagnostics or {}).get('stage'),
         'progress':progress if progress is not None else (latest.diagnostics or {}).get('progress', {'percent':0,'label':'처리 대기 중'} if latest.status=='queued' else {'percent':100,'label':'회사정보 준비 완료'} if latest.status=='ready' else None),
@@ -476,7 +511,7 @@ def _process_job(identifier,token,session_factory,*,builder=None):
 def search_units(db,owner,announcement,query_vector,model,limit=5,*,exclude_source_version_id=None):
     """Search units; draft searches exclude the form and count distinct source paragraphs."""
     prep=owned_preparation(db,owner,announcement)
-    _,digest=snapshot(db,prep);job=available(db,prep,digest)
+    current,digest=snapshot(db,prep);job=available(db,prep,digest,current)
     if job is None:raise HTTPException(409,'최신 자료로 회사정보 준비를 먼저 완료해 주세요.')
     if not query_vector or any(not math.isfinite(float(x)) for x in query_vector) or not any(query_vector):raise HTTPException(422,'유효하지 않은 검색 벡터입니다.')
     distance=Unit.embedding.cosine_distance(query_vector)

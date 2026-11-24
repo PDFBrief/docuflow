@@ -13,6 +13,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import or_, select
 
 from app.services.llm.contracts import AgentContext, ToolFailure, ToolSource
+from .doc_draft_slots import (
+    docx_slot_structures,
+    form_slots_enabled,
+    slot_content_problem,
+    slot_form_fields,
+)
 from .doc_draft_models import (
     DraftReviewItem,
     DraftWorkflowState,
@@ -398,6 +404,22 @@ def load_selected_form_node(state: DraftWorkflowState) -> dict:
                 }
             )
         load_warnings = []
+        if document.name.lower().endswith(".docx") and form_slots_enabled():
+            # docx 표의 병합 구조는 추출 블록에 없으므로 원본을 다시 읽습니다.
+            from app.services.notice_store import storage_path
+
+            try:
+                structures = docx_slot_structures(storage_path(version.storage_key))
+            except Exception:
+                log.warning(
+                    "draft_docx_slot_structure_failed request_id=%s", context.request_id,
+                    exc_info=True,
+                )
+                structures = {}
+            for block in form_blocks:
+                table_index = block["source_locator"].get("table_index")
+                if block["block_type"] == "table" and table_index in structures:
+                    block["slot_structure"] = structures[table_index]
         if is_hancom:
             import hashlib
             from zipfile import BadZipFile
@@ -1080,14 +1102,26 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
         raise ToolFailure("invalid_arguments", "신청서가 먼저 확인되어야 합니다.")
 
     llm = get_agent_llm()
-    source_blocks = [_form_prompt_block(block) for block in blocks]
+    # 칸 구조를 아는 표는 코드가 입력 자리를 정합니다(doc_draft_slots). 모델은 나머지만 읽습니다.
+    slot_fields, slot_blocks = (
+        slot_form_fields(blocks, selected) if form_slots_enabled() else ([], set())
+    )
+    if slot_blocks:
+        log.info(
+            "draft_form_slots request_id=%s table_count=%d slot_count=%d targeted_count=%d model_block_count=%d",
+            state["context"].request_id, len(slot_blocks), len(slot_fields),
+            sum(bool(field["fill_target"]) for field in slot_fields),
+            len(blocks) - len(slot_blocks),
+        )
+    model_blocks = [block for block in blocks if block["block_index"] not in slot_blocks]
+    source_blocks = [_form_prompt_block(block) for block in model_blocks]
     source_by_index = {block["block_index"]: block for block in blocks}
     native_by_location = {
         (block["source_locator"]["section_index"], block["source_locator"]["table_index_in_section"]): block
         for block in blocks
         if block.get("native_structure")
     }
-    for prompt_block, original in zip(source_blocks, blocks):
+    for prompt_block, original in zip(source_blocks, model_blocks):
         if original.get("native_structure"):
             prompt_block["ancestor_context"] = _native_ancestor_context(
                 original, native_by_location
@@ -1260,7 +1294,7 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
                 "num_ctx": llm.context,
                 "num_gpu": llm.gpu_layers,
                 "num_predict": output_limit,
-                "temperature": 0,
+                "temperature": 0.1,
             },
         }
         writable_count = sum(len(_native_writable_in_fragment(block)) for block in chunk)
@@ -1818,7 +1852,7 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
             llm.model,
             len(duplicate_warnings),
         )
-    if not extracted_fields:
+    if not extracted_fields and not slot_fields:
         return {
             "form_field_extraction_status": "no_fields",
             "form_fields": [],
@@ -1993,6 +2027,10 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
             }, ensure_ascii=False),
         )
 
+    for field in slot_fields:
+        position = len(form_fields)
+        form_fields.append({"field_key": f"field_{position + 1:03d}", "position": position, **field})
+
     return {
         "form_field_extraction_status": "ready",
         "form_fields": form_fields,
@@ -2065,26 +2103,152 @@ class GeneratedDraft(BaseModel):
     sections: list[GeneratedSection] = Field(max_length=100)
 
 
+# 짧은 값과 문장을 구분할 때 쓰는 문장 끝맺음(…다, …요)과 숫자 표기입니다.
+_SENTENCE_END = re.compile(r"(?:다|요)[.!]?\s*$")
+_NUMBER = re.compile(r"\d[\d,.]*\d|\d")
+# 숫자 사이 쉼표만 지웁니다: "2,400,000,000"과 "2400000000"을 같은 값으로 봅니다.
+_DIGIT_COMMA = re.compile(r"(?<=\d),(?=\d)")
+
+
+def _comparable(text: str) -> str:
+    """근거 비교용으로 대소문자·공백·숫자 쉼표 차이를 없앱니다. 줄 구분은 유지합니다."""
+    return "\n".join(
+        _DIGIT_COMMA.sub("", _normalize_text(line)) for line in text.splitlines()
+    ).strip()
+
+
+def _value_matches(text: str, value: str):
+    """값이 원문 안에 독립된 값으로 나오는 위치들입니다.
+
+    "010-1234"가 "010-1234-5678"의 일부로 맞거나, "19"가 "2019"의 일부로 맞는 것은
+    허용하지 않습니다. 한글 조사는 붙어도 됩니다("이서진이며"의 "이서진").
+    """
+    pattern = (
+        r"(?<![0-9a-z])(?<!\d[-.,/])" + re.escape(value)
+        + r"(?![0-9a-z])(?![-.,/]\d)"
+    )
+    return re.finditer(pattern, text)
+
+
+def _contains_value(text: str, value: str) -> bool:
+    return next(_value_matches(text, value), None) is not None
+
+
+# "라벨: 값"처럼 콜론으로 이어진 항목입니다. 값은 다음 구분자(| ;)나 줄 끝까지입니다.
+_LABELED_VALUE = re.compile(r"([^:：|;\n]+?)\s*[:：]\s*([^|;\n]*)")
+
+
+def _short_value_grounded(text: str, value: str, labels: set[str]) -> bool:
+    """짧은 값이 근거 원문에 있는지 봅니다.
+
+    - 문장 안에 있는 값("대표자는 이서진이며")은 그대로 인정합니다.
+    - "라벨: 값" 형태의 항목에 있는 값은 기존 규칙을 유지합니다. 라벨이 모델이 밝힌
+      근거 라벨이나 양식 항목명과 같아야 하고(다른 사람·다른 항목의 값을 막음),
+      값이 그 항목 전체여야 합니다(잘린 주소 등을 막음).
+    """
+    labeled_spans = []
+    for match in _LABELED_VALUE.finditer(text):
+        label = re.sub(r"\s+", "", match.group(1))
+        labeled_spans.append((match.start(2), match.end(2), label, match.group(2).strip()))
+    seen_in_line = False
+    for found in _value_matches(text, value):
+        seen_in_line = True
+        span = next(
+            (item for item in labeled_spans if item[0] <= found.start() < item[1]), None
+        )
+        if span is None:
+            return True
+        _, _, label, whole = span
+        if any(label.endswith(name) for name in labels) and whole == value:
+            return True
+    if seen_in_line:
+        return False
+    # PDF는 낱말 중간에서 줄이 바뀝니다("대표자는 이⏎서진이며"). 한 줄에서 찾지 못한 값만
+    # 줄을 이어 붙인 원문에서 다시 찾습니다(붙여서, 또는 공백으로 이어서).
+    return any(_contains_value(joined, value) for joined in _joined_variants(text))
+
+
+def _joined_variants(text: str) -> tuple[str, str]:
+    """줄바꿈을 지운 원문과 공백으로 바꾼 원문입니다."""
+    return text.replace("\n", ""), text.replace("\n", " ")
+
+
+# 문장 검사(낱말 겹침)를 하려면 낱말이 이만큼은 있어야 합니다. 더 짧으면 값처럼
+# 원문에 그대로 있는지 확인합니다("수출 희망 시장"처럼 낱말 몇 개짜리 내용이 쉽게 통과하지 않도록).
+_MIN_SENTENCE_WORDS = 4
+
+
+def _is_short_value(field: FormFieldState, value: str) -> bool:
+    """짧은 값인지 판단합니다.
+
+    작성 규칙이 없는 칸에 쓴 한 줄짜리 짧은 내용이거나, 작성 규칙이 있어도 낱말이
+    너무 적어 문장 검사로 판단할 수 없는 내용이면 값으로 봅니다.
+    """
+    if len(re.findall(r"[가-힣a-z]{2,}", value)) < _MIN_SENTENCE_WORDS and "\n" not in value:
+        return True
+    return (
+        not field.get("writing_rules")
+        and "\n" not in value
+        and len(value) <= 40
+        and not _SENTENCE_END.search(value)
+    )
+
+
+def _echoes_label(field: FormFieldState, value: str) -> bool:
+    """모델이 항목명을 그대로 내용으로 쓴 경우입니다("수출 필요성" 칸에 "수출 필요성")."""
+    compact = re.sub(r"\s+", "", value)
+    names = [field["field_label"], *(field.get("label_path") or [])]
+    return any(compact == re.sub(r"\s+", "", _normalize_text(name)) for name in names if name)
+
+
 def _grounded_content(
     field: FormFieldState, content: str, sources: list[ToolSource], evidence_label: str
 ) -> bool:
-    value = _normalize_text(content)
-    label = _normalize_text(
-        evidence_label or (field.get("label_path") or [field["field_label"]])[-1]
-    )
-    if not value or not label:
-        return False
-    label_pattern = r"\s*".join(re.escape(char) for char in label if not char.isspace())
-    pattern = (
-        r"(?<!\w)" + label_pattern + r"(?!\w)\s*[:：|]\s*"
-        + re.escape(value) + r"(?=\s*(?:$|[|;]))"
-    )
-    return any(
-        re.search(pattern, _normalize_text(line))
+    """모델이 쓴 내용이 모델이 고른 근거에서 왔는지 확인합니다.
+
+    예전에는 근거 원문 한 줄(앞 300자)에 "항목명 : 값 전체"가 그대로 있어야 통과해서,
+    회사 자료의 표현("대표이사 이서진")이나 문장형 항목은 모두 탈락했습니다.
+    이제 항목명은 비교하지 않고 내용의 종류에 따라 확인합니다.
+    - 짧은 값(이름, 연도, 금액 등): 쓴 값이 근거 원문 안에 그대로 있어야 합니다.
+      설명을 덧붙인 값("이서진이라는 근거가 있습니다")은 원문에 없으므로 탈락합니다.
+      원문이 "라벨: 값" 형태면 라벨과 값 전체가 맞아야 합니다(_short_value_grounded).
+      PDF 줄바꿈으로 값이 끊긴 경우도 찾습니다. 낱말이 4개 미만이면 문장 칸이어도 값으로 봅니다.
+    - 항목명을 그대로 쓴 내용은 탈락합니다.
+    - 문장(수출 필요성 등): 숫자는 모두 근거에 있어야 하고, 주요 낱말의 절반 이상이
+      근거에서 와야 합니다. 지어낸 수치나 근거와 무관한 문장을 막습니다.
+    """
+    value = _comparable(content)
+    texts = [
+        _comparable(source.excerpt)
         for source in sources
         if source.source_type in ("applicant", "company")
-        for line in source.excerpt[:300].splitlines()
+    ]
+    if not value or not texts or _echoes_label(field, value):
+        return False
+    if _is_short_value(field, value):
+        labels = {
+            re.sub(r"\s+", "", _normalize_text(name))
+            for name in (evidence_label, (field.get("label_path") or [field["field_label"]])[-1])
+            if name and name.strip()
+        }
+        return any(_short_value_grounded(text, value, labels) for text in texts)
+    # 줄바꿈으로 끊긴 숫자·낱말도 찾도록 줄을 이어 붙인 원문도 함께 봅니다.
+    evidence = "\n".join(texts)
+    variants = (evidence, *_joined_variants(evidence))
+    if any(
+        not any(_contains_value(text, number) for text in variants)
+        for number in _NUMBER.findall(value)
+    ):
+        return False
+    words = re.findall(r"[가-힣a-z]{2,}", value)
+    if not words:
+        return False
+    # 한 글자 조사(을/를/이/가/은/는/의/에/로/와/과/도)가 붙은 낱말도 근거의 낱말로 인정합니다.
+    found = sum(
+        any(word in text or (len(word) >= 3 and word[:-1] in text) for text in variants)
+        for word in words
     )
+    return found / len(words) >= 0.5
 
 
 def _evidence_query(field: FormFieldState) -> str:
@@ -2314,6 +2478,42 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
     return {"field_evidence": per_field}
 
 
+def _field_location_text(field: FormFieldState) -> str:
+    """항목이 양식의 어디에 있는지 사용자가 찾을 수 있는 말로 설명합니다.
+
+    작성하지 못한 항목을 사용자가 직접 채울 수 있도록 안내 문구와 로그에 씁니다.
+    블록 번호나 문서 ID 같은 내부 값은 보여주지 않고, 항목 순서·쪽·표의 행과 열만 씁니다.
+    """
+    parts = [f"양식의 {field['position'] + 1}번째 항목"]
+    pages = sorted({s.page_number for s in field.get("sources", []) if s.page_number})
+    if pages:
+        parts.append(f"{pages[0]}쪽")
+    target = field.get("fill_target") or {}
+    if target.get("kind") == "table_cell":
+        parts.append(f"표 {target['row'] + 1}행 {target['column'] + 1}열 칸")
+    elif target.get("kind") == "paragraph_marker":
+        parts.append(f"'{target['marker']}' 표시 자리")
+    elif target.get("kind") == "pdf_acro_field":
+        parts.append(f"입력란 '{target['name']}'")
+    else:
+        parts.append("입력 칸 위치 미확인")
+    return ", ".join(parts)
+
+
+def _generation_error_summary(exc: Exception) -> str:
+    """모델 응답이 형식에 맞지 않은 이유를 로그용으로 요약합니다.
+
+    어느 필드가 어떤 형식 오류였는지만 남기고, 모델이 쓴 내용이나 회사 근거 원문은
+    남기지 않습니다(회사 자료가 서버 로그에 남지 않도록).
+    """
+    if isinstance(exc, ValidationError):
+        return ";".join(
+            f"{'.'.join(str(part) for part in error['loc'])}:{error['type']}"
+            for error in exc.errors()[:5]
+        )
+    return str(exc)[:120]
+
+
 def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
     """확인된 근거로만 항목 내용을 만들고 검증된 출처를 보존합니다."""
     fields, evidence = state.get("form_fields", []), state.get("field_evidence", [])
@@ -2414,12 +2614,21 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
         pending_batches.append(current_batch)
 
     generated_by_position: dict[int, GeneratedSection | None] = {}
+    # 항목 1개짜리 요청까지 나눴는데도 형식에 맞는 답을 받지 못한 항목입니다(위치 -> 오류 종류).
+    # 예전에는 이 경우 초안 전체를 실패로 끝내서 앞서 작성한 항목까지 모두 버렸습니다.
+    # temperature 0이라 같은 항목은 다시 요청해도 같은 답이 나오므로, 재시도 대신
+    # 그 항목만 비워 두고 사용자에게 직접 작성하도록 안내합니다.
+    skipped_fields: dict[int, str] = {}
     batch_number = 0
     while pending_batches:
         assert llm is not None
         indexes = pending_batches.pop(0)
         batch_number += 1
         output_schema = GeneratedDraft.model_json_schema()
+        # 항목 수만큼 정확히 답하도록 최소 개수도 지정합니다. 최대 개수만 있으면 모델이
+        # 답할 근거가 없는 항목에 빈 배열({"sections": []})을 돌려줄 수 있고, 항목 수
+        # 불일치로 1개짜리 묶음이 실패해 초안 전체가 중단됐습니다(11-23 docx 양식에서 3회 재현).
+        output_schema["properties"]["sections"]["minItems"] = len(indexes)
         output_schema["properties"]["sections"]["maxItems"] = len(indexes)
         section_schema = output_schema["$defs"]["GeneratedSection"]
         section_schema["required"] = ["content", "evidence_label", "evidence_indexes"]
@@ -2471,7 +2680,7 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                     "num_ctx": llm.context,
                     "num_gpu": llm.gpu_layers,
                     "num_predict": output_limit,
-                    "temperature": 0,
+                    "temperature": 0.1,
                 },
             }
             try:
@@ -2558,18 +2767,26 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                         len(indexes),
                     )
                     break
-                _log_model_request_failure(
-                    "draft_section_generation_request_failed",
-                    state["context"],
+                # 1개짜리 묶음도 형식 오류: 초안 전체를 중단하지 않고 이 항목만 건너뜁니다.
+                # None은 "작성하지 않음"으로 처리되므로 아래 개수 확인도 그대로 통과합니다.
+                # 모델 호출 자체의 실패(시간 초과, HTTP 오류)는 일시적일 수 있어 위에서
+                # 기존처럼 ToolFailure로 끝냅니다.
+                skipped_index = indexes[0]
+                skipped_fields[skipped_index] = type(exc).__name__
+                generated_by_position[skipped_index] = None
+                log.warning(
+                    "draft_section_generation_field_skipped request_id=%s model=%s batch=%d "
+                    "field_position=%d field_label=%s location=%s error_type=%s detail=%s",
+                    state["context"].request_id,
                     llm.model,
-                    exc,
-                    metadata={"batch": batch_number, "field_count": len(indexes)},
+                    batch_number,
+                    skipped_index,
+                    json.dumps(fields[skipped_index]["field_label"][:80], ensure_ascii=False),
+                    json.dumps(_field_location_text(fields[skipped_index]), ensure_ascii=False),
+                    type(exc).__name__,
+                    _generation_error_summary(exc),
                 )
-                raise ToolFailure(
-                    "unavailable",
-                    "초안 항목을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.",
-                    retryable=True,
-                ) from None
+                break
 
             for index, item in zip(indexes, generated.sections):
                 invalid_indexes = [
@@ -2632,10 +2849,21 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
     for index, (field, item, sources) in enumerate(zip(fields, generated_sections, evidence)):
         review_items: list[DraftReviewItem] = []
         verification = "not_checked"
+        # 근거 검증에서 떨어진 내용: DB에는 남겨 사용자가 확인하게 하고 파일에는 넣지 않습니다.
+        unverified = False
         if index in empty_queries:
             used = []
             absent = ["항목명과 작성 규칙이 비어 있어 근거를 검색하지 못했습니다. 원본에서 직접 확인해 주세요."]
             review_items.append({"category": "information", "message": absent[0]})
+        elif index in skipped_fields:
+            # 모델 응답 오류로 건너뛴 항목: 근거가 없어서 못 쓴 항목과 구분해 알리고,
+            # 사용자가 직접 채울 수 있도록 양식의 위치를 함께 적습니다.
+            used = []
+            absent = [
+                f"{field['field_label']}: 자동 작성 중 모델 응답 오류로 작성하지 못함. "
+                f"직접 작성해 주세요 ({_field_location_text(field)})"
+            ]
+            review_items.append({"category": "evidence", "message": absent[0]})
         elif item is None:
             used = []
             absent = [
@@ -2649,17 +2877,30 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                 {"category": "information", "message": message}
                 for message in item.missing_information
             )
+            # 선택 자리는 선택지 중에서 골랐는지 먼저 봅니다.
+            problem = (
+                slot_content_problem(field, item.content)
+                if field["value_status"] != "filled" else None
+            )
             if (
                 field["value_status"] != "filled"
                 and item.content.strip()
-                and not _grounded_content(field, item.content, used, item.evidence_label)
+                and (
+                    problem
+                    or not _grounded_content(field, item.content, used, item.evidence_label)
+                )
             ):
                 verification = "failed"
-                message = f"{field['field_label']}: 원문에서 항목과 값을 함께 확인하지 못해 작성하지 않음"
+                # 예전에는 여기서 내용을 지워(item=None) 모델이 무엇을 썼는지도 알 수 없었습니다.
+                # 이제 내용은 남기고 파일 위치만 비워, 검증된 값만 파일에 들어가게 합니다.
+                unverified = True
+                message = (
+                    f"{field['field_label']}: "
+                    f"{problem or '작성한 내용을 고른 근거에서 확인하지 못했습니다. 내용을 직접 확인해 주세요'}"
+                    f" ({_field_location_text(field)})"
+                )
                 absent.append(message)
                 review_items.append({"category": "evidence", "message": message})
-                used = []
-                item = None
             elif field["value_status"] != "filled" and item.content.strip():
                 verification = "passed"
             elif not item.content.strip() and not absent:
@@ -2679,7 +2920,8 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
             "draft_section_verified request_id=%s field_position=%d target_present=%s "
             "evidence_count=%d used_count=%d verification=%s content_accepted=%s review_count=%d",
             state["context"].request_id, index, bool(field.get("fill_target")), len(sources),
-            len(used), verification, bool(item is not None and item.content.strip() and (used or field["existing_value"])),
+            len(used), verification,
+            bool(item is not None and not unverified and item.content.strip() and (used or field["existing_value"])),
             len(review_items),
         )
         absent = list(dict.fromkeys(absent))
@@ -2693,7 +2935,9 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                     "required": field["required"],
                     "value_status": field["value_status"],
                 },
-                "fill_target": field.get("fill_target") if item is not None else None,
+                "fill_target": (
+                    field.get("fill_target") if item is not None and not unverified else None
+                ),
                 "value_status": field["value_status"],
                 "content": (
                     item.content.strip()

@@ -116,9 +116,12 @@ export function CompanyInformationPanel({ noticeId, documents, uploading, proces
     }
   }
 
+  // Files were only added after the A was built: drafts keep using it, the new files are not in it yet.
+  const addedOnly = !!status?.stale && !!status?.readyForDraft && !!status?.unreflectedUploads?.length
+
   return <section className="company-information-panel" aria-label="회사정보 준비">
     <div>
-      <strong>{status?.stale ? '자료가 변경되었습니다. 회사정보를 다시 준비해 주세요.' : labels[status?.status ?? 'not_created']}</strong>
+      <strong>{status?.stale && !addedOnly ? '자료가 변경되었습니다. 회사정보를 다시 준비해 주세요.' : labels[status?.status ?? 'not_created']}</strong>
       <p>현재 업로드한 자료로 이 공고에 사용할 회사정보를 준비합니다.</p>
       {status && status.status !== 'not_created' && <div className="company-information-progress">
         <div className="company-information-progress-label">
@@ -134,7 +137,8 @@ export function CompanyInformationPanel({ noticeId, documents, uploading, proces
         {status.progress?.processed_batches !== undefined && <small>원문 묶음 처리 {status.progress.processed_batches}개 · 현재 확인된 검사 대상 {status.progress.known_batches ?? 0}개</small>}
       </div>}
       {status?.verificationCounts ? <small>저장된 원문 {status.unitCount}개 · 검증된 근거 {status.verificationCounts.verified}개 · 미검증 후보 {status.verificationCounts.pending}개 · 제외 {status.verificationCounts.rejected}개</small> : status?.unitCount ? <small>저장된 정보 {status.unitCount}개</small> : null}
-      {status?.readyForDraft && status.status !== 'failed' && !status.stale && <p className="company-information-ready">초안 작성에 사용할 수 있습니다.
+      {addedOnly && <p>새로 올린 파일({status?.unreflectedUploads?.join(', ')})은 회사정보에 아직 반영되지 않았습니다. 초안에는 기존 회사정보가 사용되며, 반영하려면 회사정보를 다시 준비해 주세요.</p>}
+      {status?.readyForDraft && status.status !== 'failed' && (!status.stale || addedOnly) && <p className="company-information-ready">초안 작성에 사용할 수 있습니다.
         {status.verificationCounts?.pending ? ' 미검증 후보는 자동 초안 검색에서 제외됩니다.' : status.missingInformation?.length ? ' 부족한 정보는 초안 작성 시 별도로 확인합니다.' : ''}</p>}
       {counts && counts.total > 0 && <small>저장된 결과: 공고 요구사항 {counts.total}개 중 {counts.total - counts.unchecked}개 확인{counts.unchecked ? ` · 시간 한도로 미확인 ${counts.unchecked}개` : ''}</small>}
       {busy && status?.readyForDraft && <p>지금 초안을 작성하면 마지막으로 저장된 결과가 사용됩니다.</p>}
