@@ -2236,6 +2236,42 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
     return {"field_evidence": per_field}
 
 
+def _field_location_text(field: FormFieldState) -> str:
+    """항목이 양식의 어디에 있는지 사용자가 찾을 수 있는 말로 설명합니다.
+
+    작성하지 못한 항목을 사용자가 직접 채울 수 있도록 안내 문구와 로그에 씁니다.
+    블록 번호나 문서 ID 같은 내부 값은 보여주지 않고, 항목 순서·쪽·표의 행과 열만 씁니다.
+    """
+    parts = [f"양식의 {field['position'] + 1}번째 항목"]
+    pages = sorted({s.page_number for s in field.get("sources", []) if s.page_number})
+    if pages:
+        parts.append(f"{pages[0]}쪽")
+    target = field.get("fill_target") or {}
+    if target.get("kind") == "table_cell":
+        parts.append(f"표 {target['row'] + 1}행 {target['column'] + 1}열 칸")
+    elif target.get("kind") == "paragraph_marker":
+        parts.append(f"'{target['marker']}' 표시 자리")
+    elif target.get("kind") == "pdf_acro_field":
+        parts.append(f"입력란 '{target['name']}'")
+    else:
+        parts.append("입력 칸 위치 미확인")
+    return ", ".join(parts)
+
+
+def _generation_error_summary(exc: Exception) -> str:
+    """모델 응답이 형식에 맞지 않은 이유를 로그용으로 요약합니다.
+
+    어느 필드가 어떤 형식 오류였는지만 남기고, 모델이 쓴 내용이나 회사 근거 원문은
+    남기지 않습니다(회사 자료가 서버 로그에 남지 않도록).
+    """
+    if isinstance(exc, ValidationError):
+        return ";".join(
+            f"{'.'.join(str(part) for part in error['loc'])}:{error['type']}"
+            for error in exc.errors()[:5]
+        )
+    return str(exc)[:120]
+
+
 def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
     """확인된 근거로만 항목 내용을 만들고 검증된 출처를 보존합니다."""
     fields, evidence = state.get("form_fields", []), state.get("field_evidence", [])
@@ -2324,12 +2360,21 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
         pending_batches.append(current_batch)
 
     generated_by_position: dict[int, GeneratedSection | None] = {}
+    # 항목 1개짜리 요청까지 나눴는데도 형식에 맞는 답을 받지 못한 항목입니다(위치 -> 오류 종류).
+    # 예전에는 이 경우 초안 전체를 실패로 끝내서 앞서 작성한 항목까지 모두 버렸습니다.
+    # temperature 0이라 같은 항목은 다시 요청해도 같은 답이 나오므로, 재시도 대신
+    # 그 항목만 비워 두고 사용자에게 직접 작성하도록 안내합니다.
+    skipped_fields: dict[int, str] = {}
     batch_number = 0
     while pending_batches:
         assert llm is not None
         indexes = pending_batches.pop(0)
         batch_number += 1
         output_schema = GeneratedDraft.model_json_schema()
+        # 항목 수만큼 정확히 답하도록 최소 개수도 지정합니다. 최대 개수만 있으면 모델이
+        # 답할 근거가 없는 항목에 빈 배열({"sections": []})을 돌려줄 수 있고, 항목 수
+        # 불일치로 1개짜리 묶음이 실패해 초안 전체가 중단됐습니다(11-23 docx 양식에서 3회 재현).
+        output_schema["properties"]["sections"]["minItems"] = len(indexes)
         output_schema["properties"]["sections"]["maxItems"] = len(indexes)
         section_schema = output_schema["$defs"]["GeneratedSection"]
         section_schema["required"] = ["content", "evidence_label", "evidence_indexes"]
@@ -2468,18 +2513,26 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                         len(indexes),
                     )
                     break
-                _log_model_request_failure(
-                    "draft_section_generation_request_failed",
-                    state["context"],
+                # 1개짜리 묶음도 형식 오류: 초안 전체를 중단하지 않고 이 항목만 건너뜁니다.
+                # None은 "작성하지 않음"으로 처리되므로 아래 개수 확인도 그대로 통과합니다.
+                # 모델 호출 자체의 실패(시간 초과, HTTP 오류)는 일시적일 수 있어 위에서
+                # 기존처럼 ToolFailure로 끝냅니다.
+                skipped_index = indexes[0]
+                skipped_fields[skipped_index] = type(exc).__name__
+                generated_by_position[skipped_index] = None
+                log.warning(
+                    "draft_section_generation_field_skipped request_id=%s model=%s batch=%d "
+                    "field_position=%d field_label=%s location=%s error_type=%s detail=%s",
+                    state["context"].request_id,
                     llm.model,
-                    exc,
-                    metadata={"batch": batch_number, "field_count": len(indexes)},
+                    batch_number,
+                    skipped_index,
+                    json.dumps(fields[skipped_index]["field_label"][:80], ensure_ascii=False),
+                    json.dumps(_field_location_text(fields[skipped_index]), ensure_ascii=False),
+                    type(exc).__name__,
+                    _generation_error_summary(exc),
                 )
-                raise ToolFailure(
-                    "unavailable",
-                    "초안 항목을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.",
-                    retryable=True,
-                ) from None
+                break
 
             for index, item in zip(indexes, generated.sections):
                 invalid_indexes = [
@@ -2533,6 +2586,15 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
             used = []
             absent = ["항목명과 작성 규칙이 비어 있어 근거를 검색하지 못했습니다. 원본에서 직접 확인해 주세요."]
             review_items.append({"category": "information", "message": absent[0]})
+        elif index in skipped_fields:
+            # 모델 응답 오류로 건너뛴 항목: 근거가 없어서 못 쓴 항목과 구분해 알리고,
+            # 사용자가 직접 채울 수 있도록 양식의 위치를 함께 적습니다.
+            used = []
+            absent = [
+                f"{field['field_label']}: 자동 작성 중 모델 응답 오류로 작성하지 못함. "
+                f"직접 작성해 주세요 ({_field_location_text(field)})"
+            ]
+            review_items.append({"category": "evidence", "message": absent[0]})
         elif item is None:
             used = []
             absent = [

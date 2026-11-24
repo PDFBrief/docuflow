@@ -1788,6 +1788,10 @@ class DraftGenerationBatchTests(unittest.TestCase):
             self.assertLessEqual(
                 payload["format"]["properties"]["sections"]["maxItems"], 4
             )
+            # 항목 수만큼 정확히 답하도록 최소·최대 개수가 모두 묶음 크기여야 합니다(빈 배열 방지).
+            sections_schema = payload["format"]["properties"]["sections"]
+            self.assertEqual(sections_schema["minItems"], len(input_fields))
+            self.assertEqual(sections_schema["maxItems"], len(input_fields))
             generated = {
                 "sections": [
                     {
@@ -1822,6 +1826,62 @@ class DraftGenerationBatchTests(unittest.TestCase):
             [f"Draft for Field {index:03d}" for index in range(101)],
         )
         self.assertEqual(result["missing_information"], [])
+
+    def test_unusable_single_field_answer_skips_only_that_field_and_says_where(self):
+        real_client = httpx.Client
+        state = self.fields_state(5)
+        state["form_fields"][2]["fill_target"] = {
+            "kind": "table_cell", "row": 3, "column": 1,
+            "source_locator": {"table_index": 0},
+        }
+
+        def respond(request):
+            payload = json.loads(request.content)
+            input_fields = json.loads(payload["messages"][1]["content"])["fields"]
+            labels = [field["label"] for field in input_fields]
+            # 3번째 항목(Field 002)에는 항상 형식에 맞지 않는 답을 줍니다.
+            # temperature 0에서 같은 항목이 매번 같은 오류를 내는 상황을 흉내 낸 것입니다.
+            if "Field 002" in labels:
+                generated = {"sections": [{"content": 1}] * len(input_fields)}
+            else:
+                generated = {"sections": [
+                    {"content": f"Draft for {label}", "missing_information": [],
+                     "evidence_indexes": [0]}
+                    for label in labels
+                ]}
+            return httpx.Response(200, json={
+                "done": True, "message": {"content": json.dumps(generated)},
+            })
+
+        with patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm",
+            return_value=self.llm,
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(
+                **kwargs, transport=httpx.MockTransport(respond)
+            ),
+        ), self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="WARNING") as logs:
+            result = generate_grounded_sections_node(state)
+
+        contents = [section["content"] for section in result["sections"]]
+        self.assertEqual(contents[2], "")
+        self.assertEqual(
+            [content for index, content in enumerate(contents) if index != 2],
+            [f"Draft for Field {index:03d}" for index in (0, 1, 3, 4)],
+        )
+        skipped = result["sections"][2]
+        self.assertIsNone(skipped["fill_target"])
+        message = skipped["missing_information"][0]
+        self.assertIn("Field 002", message)
+        self.assertIn("직접 작성해 주세요", message)
+        self.assertIn("양식의 3번째 항목", message)
+        self.assertIn("표 4행 2열 칸", message)
+        self.assertIn(message, result["missing_information"])
+        log_text = "\n".join(logs.output)
+        self.assertIn("draft_section_generation_field_skipped", log_text)
+        # 로그에는 실패한 필드와 오류 종류만 남고 모델이 쓴 내용은 남지 않아야 합니다.
+        self.assertIn("sections.0.content:string_type", log_text)
 
     def test_submit_ready_values_and_narrative_are_written_without_added_explanation(self):
         from docx import Document as DocxDocument
