@@ -2804,7 +2804,51 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
         self.assertTrue(_grounded_content(field, "010-1234-5678", [source], ""))
         self.assertFalse(_grounded_content(field, "010-1234", [source], ""))
 
+    def test_nested_table_slots_get_parent_path_without_the_model_and_are_rendered(self):
+        # 칸 구조를 아는 한글 표는 모델 없이 코드(form_slots)가 입력 자리와 이름을 정합니다.
+        from tempfile import TemporaryDirectory
+        from hwpx import HwpxDocument
+
+        original, tables = self._nested_form()
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        helper.state["selected_form"]["name"] = "application.hwpx"
+        helper.state["form_blocks"] = []
+        for index, table in enumerate(tables):
+            block_id = uuid4()
+            helper.state["form_blocks"].append({
+                "block_id": block_id, "native_block_id": block_id, "block_index": index,
+                "page_number": None, "block_type": "table", "content": table["content"],
+                "table_data": table["table_data"], "native_structure": table["structure"],
+                "source_locator": {"section_index": 0, "table_index_in_section": index},
+            })
+        with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=helper.llm), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=AssertionError("표만 있는 양식은 모델을 부르지 않습니다"),
+        ):
+            result = extract_form_fields_node(helper.state)
+
+        labels = [field["field_label"] for field in result["form_fields"]]
+        self.assertIn("기업 정보 > 업무 담당자 > 전화", labels)
+        # 속에 표가 든 칸은 빈 칸처럼 보여도 입력 자리가 아닙니다.
+        self.assertNotIn("기업 정보 > 업무 담당자", labels)
+        field = result["form_fields"][labels.index("기업 정보 > 업무 담당자 > 전화")]
+        self.assertEqual(field["fill_target"]["source_locator"]["table_index_in_section"], 1)
+        self.assertEqual((field["fill_target"]["row"], field["fill_target"]["column"]), (0, 1))
+        with TemporaryDirectory() as directory:
+            template = Path(directory) / "nested.hwpx"
+            template.write_bytes(original)
+            payload, _, _, _, applied = render_draft_file(template, "Draft", [{
+                "field_label": field["field_label"], "content": "010-1234-5678",
+                "fill_target": field["fill_target"], "value_status": "blank",
+            }])
+            self.assertEqual(applied, 1)
+            document = HwpxDocument.open(payload)
+            self.assertEqual(document.tables[0].cell(1, 2).tables[0].cell(0, 1).text, "010-1234-5678")
+
+    @patch.dict("os.environ", {"DRAFT_FORM_SLOTS": "0"})
     def test_nested_hierarchy_reaches_model_and_validated_cell_is_rendered(self):
+        # DRAFT_FORM_SLOTS=0이면 예전처럼 모델이 표를 읽습니다.
         from tempfile import TemporaryDirectory
         from hwpx import HwpxDocument
 
@@ -2867,6 +2911,7 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
             self.assertEqual(document.tables[0].cell(1, 2).tables[0].cell(0, 1).text, "010-1234-5678")
             self.assertEqual(template.read_bytes(), original)
 
+    @patch.dict("os.environ", {"DRAFT_FORM_SLOTS": "0"})
     def test_fabricated_hierarchy_is_rejected_and_unclear_hierarchy_is_not_filled(self):
         _, tables = self._nested_form()
         helper = FormFieldExtractionTests()
@@ -3643,3 +3688,193 @@ class DraftDocxTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FormSlotDraftTests(unittest.TestCase):
+    """표 입력 자리를 코드(form_slots)로 찾아 초안 항목·파일 입력까지 이어지는지 봅니다."""
+
+    def _docx_form(self):
+        from docx import Document as DocxDocument
+
+        document = DocxDocument()
+        document.add_paragraph("□ 신청기업 현황")
+        table = document.add_table(rows=4, cols=3)
+        table.cell(0, 0).text = "기업명"
+        table.cell(1, 0).text = "기업구분"
+        table.cell(1, 1).text = "□중소기업 □중견기업 □대기업"
+        table.cell(2, 0).text = "대표 전화"
+        table.cell(2, 1).text = "010-"
+        table.cell(3, 0).text = "합계"
+        table.cell(3, 1).text = "신청 (    )건"
+        table.cell(0, 1).merge(table.cell(0, 2))
+        table.cell(1, 1).merge(table.cell(1, 2))
+        table.cell(2, 1).merge(table.cell(2, 2))
+        table.cell(3, 1).merge(table.cell(3, 2))
+        output = BytesIO()
+        document.save(output)
+        return output.getvalue()
+
+    def _docx_state(self, directory):
+        from app.services.llm.ljh.doc_draft_slots import docx_slot_structures
+
+        template = Path(directory) / "application.docx"
+        template.write_bytes(self._docx_form())
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        helper.state["form_blocks"] = [{
+            "block_id": uuid4(), "block_index": 0, "block_type": "table", "page_number": 1,
+            "content": "기업명 | ", "table_data": [["기업명", "", ""]],
+            "source_locator": {"table_index": 0},
+            "slot_structure": docx_slot_structures(template)[0],
+        }]
+        return helper, template
+
+    def test_docx_table_slots_skip_the_model_and_fill_choice_placeholder_and_inline(self):
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as directory:
+            helper, template = self._docx_state(directory)
+            with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=helper.llm), patch(
+                "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+                side_effect=AssertionError("표만 있는 양식은 모델을 부르지 않습니다"),
+            ):
+                result = extract_form_fields_node(helper.state)
+            fields = {field["field_label"]: field for field in result["form_fields"]}
+            self.assertEqual(list(fields), [
+                "신청기업 현황 > 기업명",
+                "신청기업 현황 > 기업구분",
+                "신청기업 현황 > 대표 전화 > 전화번호",
+                "신청기업 현황 > 합계 > 신청 (건)",
+            ])
+            choice = fields["신청기업 현황 > 기업구분"]
+            self.assertEqual(choice["fill_target"]["options"], ["중소기업", "중견기업", "대기업"])
+            self.assertIn("중소기업 / 중견기업 / 대기업", choice["writing_rules"][0])
+            values = {
+                "신청기업 현황 > 기업명": "솔여울계측",
+                "신청기업 현황 > 기업구분": "중소기업",
+                "신청기업 현황 > 대표 전화 > 전화번호": "010-1234-5678",
+                "신청기업 현황 > 합계 > 신청 (건)": "2",
+            }
+            sections = [
+                {"field_label": label, "content": values[label],
+                 "fill_target": field["fill_target"], "value_status": "blank"}
+                for label, field in fields.items()
+            ]
+            payload, _, _, _, applied = render_draft_file(template, "Draft", sections)
+        from docx import Document as DocxDocument
+
+        self.assertEqual(applied, 4)
+        table = DocxDocument(BytesIO(payload)).tables[0]
+        self.assertEqual(table.cell(0, 1).text, "솔여울계측")
+        self.assertEqual(table.cell(1, 1).text, "■중소기업 □중견기업 □대기업")
+        self.assertEqual(table.cell(2, 1).text, "010-1234-5678")
+        self.assertEqual(table.cell(3, 1).text, "신청 ( 2 )건")
+
+    def test_choice_answer_outside_the_options_is_kept_but_not_written_to_the_file(self):
+        source = ToolSource(document_id=uuid4(), version_id=uuid4(), page_number=1,
+                            excerpt="당사는 중소기업이며 사회적기업 인증을 받았다.",
+                            source_type="applicant")
+        field = {
+            "field_key": "field_001", "field_label": "기업구분", "label_path": ["기업구분"],
+            "position": 0, "writing_rules": ["선택지 중 …: 중소기업 / 중견기업"],
+            "required": None, "value_status": "blank", "existing_value": None,
+            "fill_target": {"kind": "table_cell", "slot_kind": "choice", "row": 1, "column": 1,
+                            "options": ["중소기업", "중견기업"], "cells": [],
+                            "source_locator": {"table_index": 0}},
+            "sources": [],
+        }
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        real_client = httpx.Client
+
+        def run(content):
+            state = {"context": helper.state["context"], "form_fields": [dict(field)],
+                     "field_evidence": [[source]]}
+
+            def respond(request):
+                return httpx.Response(200, json={"done": True, "message": {"content": json.dumps(
+                    {"sections": [{"content": content, "evidence_indexes": [0]}]},
+                    ensure_ascii=False)}})
+
+            with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=helper.llm), patch(
+                "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+                side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+            ):
+                return generate_grounded_sections_node(state)["sections"][0]
+
+        accepted = run("중소기업")
+        self.assertIsNotNone(accepted["fill_target"])
+        rejected = run("사회적기업")
+        self.assertEqual(rejected["content"], "사회적기업")
+        self.assertIsNone(rejected["fill_target"])
+        self.assertIn("선택지에 없는 값", rejected["missing_information"][0])
+
+    def test_hancom_placeholder_choice_and_inline_cells_are_filled_in_place(self):
+        from tempfile import TemporaryDirectory
+        from hwpx import HwpxDocument
+        from app.services.llm.ljh.doc_draft_hancom import native_form_tables
+        from app.services.llm.ljh.doc_draft_slots import slot_form_fields
+
+        doc = HwpxDocument.new()
+        table = doc.add_table(3, 2)
+        table.cell(0, 0).set_text("업태")
+        table.cell(0, 1).set_text("□제조업 □무역(유통) □기타")
+        table.cell(1, 0).set_text("국내 매출")
+        table.cell(1, 1).set_text("ㅇ국내 매출      % (주요고객 :        )")
+        table.cell(2, 0).set_text("대표 전화")
+        table.cell(2, 1).set_text("010-")
+        output = BytesIO()
+        doc.save_to_stream(output)
+        original = output.getvalue()
+        tables, _ = native_form_tables(original, ".hwpx")
+        block_id = uuid4()
+        blocks = [{
+            "block_id": block_id, "native_block_id": block_id, "block_index": 0,
+            "block_type": "table", "page_number": None, "content": tables[0]["content"],
+            "table_data": tables[0]["table_data"], "native_structure": tables[0]["structure"],
+            "source_locator": {"section_index": 0, "table_index_in_section": 0},
+        }]
+        fields, handled = slot_form_fields(
+            blocks, {"name": "a.hwpx", "document_id": uuid4(), "version_id": uuid4()}
+        )
+        self.assertEqual(handled, {0})
+        labels = [field["field_label"] for field in fields]
+        self.assertEqual(labels, [
+            "업태", "국내 매출 > 국내 매출 (%)", "국내 매출 > 주요고객", "대표 전화 > 전화번호",
+        ])
+        values = ["무역(유통)", "79", "독일 유통사", "010-1234-5678"]
+        sections = [
+            {"field_label": field["field_label"], "content": value,
+             "fill_target": field["fill_target"], "value_status": "blank"}
+            for field, value in zip(fields, values)
+        ]
+        with TemporaryDirectory() as directory:
+            template = Path(directory) / "form.hwpx"
+            template.write_bytes(original)
+            payload, _, _, _, applied = render_draft_file(template, "Draft", sections)
+        self.assertEqual(applied, 4)
+        filled = HwpxDocument.open(payload).tables[0]
+        self.assertEqual(filled.cell(0, 1).text, "□제조업 ■무역(유통) □기타")
+        self.assertEqual(filled.cell(1, 1).text, "ㅇ국내 매출 79 % (주요고객 : 독일 유통사 )")
+        self.assertEqual(filled.cell(2, 1).text, "010-1234-5678")
+
+    @patch.dict("os.environ", {"DRAFT_FORM_SLOTS": "0"})
+    def test_slots_can_be_turned_off(self):
+        from tempfile import TemporaryDirectory
+        from app.services.llm.ljh.doc_draft_slots import slot_form_fields
+
+        with TemporaryDirectory() as directory:
+            helper, _ = self._docx_state(directory)
+            calls = []
+            real_client = httpx.Client
+
+            def respond(request):
+                calls.append(1)
+                return httpx.Response(200, json={"done": True, "message": {"content": '{"fields": []}'}})
+
+            with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=helper.llm), patch(
+                "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+                side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+            ):
+                extract_form_fields_node(helper.state)
+            self.assertTrue(calls)

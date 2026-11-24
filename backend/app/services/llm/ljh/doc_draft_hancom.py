@@ -61,6 +61,9 @@ def native_form_tables(data: bytes, suffix: str) -> tuple[list[dict], int]:
             parents = {child: parent for parent in root.iter() for child in parent}
             section_tables = [node for node in root.iter() if _name(node) == "tbl"]
             table_indexes = {table: index for index, table in enumerate(section_tables)}
+            # 표 바로 위의 제목 문단을 찾기 위해 구역 최상위 문단 순서를 기억합니다.
+            top_level = list(root)
+            top_position = {child: index for index, child in enumerate(top_level)}
             validated_tables = {}
             for table_index, table in enumerate(section_tables):
                 try:
@@ -131,7 +134,21 @@ def native_form_tables(data: bytes, suffix: str) -> tuple[list[dict], int]:
                 except (KeyError, StopIteration, TypeError, ValueError):
                     skipped += 1
                     continue
-                structure = {"parent": parent, "cells": cells}
+                title = None
+                if parent is None:
+                    node = table
+                    while node is not None and node not in top_position:
+                        node = parents.get(node)
+                    if node is not None:
+                        title = next(
+                            (
+                                text for child in reversed(top_level[:top_position[node]])
+                                if (text := " ".join(_paragraph_text(child).split()))
+                            ),
+                            None,
+                        )
+                # title: 표 위 제목 문단(form_slots가 입력 자리 이름의 첫 단계로 씁니다).
+                structure = {"parent": parent, "cells": cells, "title": title}
                 validated_tables[table_index] = structure
                 tables.append({
                     "section_index": section_index,

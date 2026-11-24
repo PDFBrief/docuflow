@@ -51,6 +51,8 @@ class FormBlock(TypedDict):
     table_data: object | None
     source_locator: dict
     native_structure: NotRequired[dict]
+    # docx 표의 칸 구조와 표 위 제목(form_slots 입력 자리 찾기용)
+    slot_structure: NotRequired[dict]
 
 
 class ParsedFormField(BaseModel):

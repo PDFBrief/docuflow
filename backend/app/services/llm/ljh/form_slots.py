@@ -2,7 +2,7 @@
 
 모델 없이 표의 칸 구조(행·열·병합)와 글자만 보고 결정적으로 동작합니다. 같은 양식은
 항상 같은 자리 목록이 나옵니다. 양식 분석에서 모델이 표 좌표와 항목명을 직접 맞히던
-방식을 대체하기 위한 시제품입니다(설계: claude/초안작성_칸맥락_설계안.md).
+방식을 대체합니다(연결: doc_draft_slots.py, 설계: claude/초안작성_칸맥락_설계안.md).
 
 입력 형식은 hwp 원본 표(`doc_draft_hancom.native_form_tables`의 `structure["cells"]`)와
 같습니다: 칸마다 {"row", "column", "row_span", "column_span", "text"}.
@@ -11,7 +11,7 @@ docx 표는 `docx_table_cells`로 같은 형식으로 바꿉니다.
 칸의 역할
 - blank: 빈 칸 → 입력 자리
 - placeholder: 자리표시만 있는 칸(○○○, ( ), 010-, ※ 작성 안내, ㅇ 항목 틀) → 입력 자리(내용 교체)
-- inline: 글자 안에 빈 괄호·빈칸이 있는 칸("신청 (    )건", "국내 매출    %") → 입력 자리(빈칸 채움)
+- inline: 글자 안에 빈 괄호·빈칸이 있는 칸("신청 (    )건", "국내 매출    %") → 빈칸마다 입력 자리 하나
 - choice: 한 칸에 선택지가 여럿("□중소기업 □중견기업") → 선택 자리
 - option: 선택지 하나만 있는 칸("□수출초보(…)") → 같은 머리글 아래 선택지끼리 묶어 선택 자리 하나
 - label: 항목명 칸 → 자리 이름에 쓰임
@@ -40,9 +40,15 @@ class Slot(TypedDict):
     options: list[str]
     cells: list[list[int]]
     text: str
+    blank_index: int | None
+    # 선택지가 칸마다 나뉜 선택 자리: cells와 같은 순서의 선택지 이름
+    cell_options: list[str] | None
 
 
-_CHECKBOX = re.compile(r"[□☐■☑▣◻]")
+# 빈 상자만 선택 표시로 봅니다(■ ▣는 양식에서 대개 글머리표). U+F03C5는 한글 기호 글꼴 상자.
+_CHECKBOX = re.compile("[□☐◻\U000f03c5]")
+_MAX_OPTION_CHARS = 40
+_CHECKED = "■"
 _FILL_MARKS = re.compile(r"^[\s○◯OoＯ0ㅇ·\-_()（）.:/~]*$")
 _PHONE_PREFIX = re.compile(r"^\s*\d{2,4}\s*-\s*$")
 _GUIDE = re.compile(r"(기입|기재|작성|삽입|입력|첨부)(하|해|할)?\s*(주십시오|주세요|바랍니다)?\s*\)?\s*$")
@@ -57,6 +63,8 @@ _MAX_LABEL_CHARS = 40
 # 칸 안의 작성 안내 괄호("(표 안에 사진 삽입)")와 그 아래 비워 둔 줄들
 _INNER_GUIDE = re.compile(r"\([^()]*(삽입|기입|기재|작성)[^()]*\)")
 _LABEL_MARKS = re.compile(r"[*＊⁑※]+$")
+# 빈칸 바로 뒤의 단위("(   )건", "    %")
+_UNIT_AFTER = re.compile(r"[ \t]*(%|건|원|명|개|년|월|일|세|달러|만원|천원|백만원)")
 
 
 def _clean(text: str) -> str:
@@ -70,9 +78,14 @@ def classify_cell(text: str) -> CellKind:
     if not value:
         return "blank"
     marks = len(_CHECKBOX.findall(value))
-    if marks >= 2:
+    pieces = _CHECKBOX.split(value)
+    # 선택지는 짧아야 합니다. 상자 앞에 긴 글이 있거나 선택지가 긴 칸은 안내문입니다.
+    short_options = len(pieces[0]) <= 20 and all(
+        len(piece.strip()) <= _MAX_OPTION_CHARS for piece in pieces[1:]
+    )
+    if marks >= 2 and short_options:
         return "choice"
-    if marks == 1 and _CHECKBOX.match(value):
+    if marks == 1 and _CHECKBOX.match(value) and short_options and "\n" not in raw.strip():
         return "option"
     if _FILL_MARKS.match(value) or _PHONE_PREFIX.match(value):
         return "placeholder"
@@ -108,14 +121,108 @@ def compact_label(text: str) -> str:
 def _label_text(cell: Cell, kind: CellKind) -> str:
     text = cell["text"]
     if kind == "inline":
-        # 첫 빈칸 앞의 글자가 이 자리의 이름입니다("ㅇ국내 매출   % (주요고객: )" → "국내 매출").
-        # 빈칸이 하나면 빈칸만 지웁니다("신청 (   )건" → "신청 건").
-        if len(_INLINE_BLANK.findall(text)) > 1:
-            text = _INLINE_BLANK.split(text, 1)[0].rstrip(" (（")
-        text = re.sub(r"^[\sㅇ○◯•\-·]+", "", _INLINE_BLANK.sub(" ", text))
+        text = _INLINE_BLANK.sub(" ", text)
     if kind == "option":
         text = _CHECKBOX.sub("", text)
     return _LABEL_MARKS.sub("", compact_label(text).strip(" :")).strip()
+
+
+def inline_blank_labels(text: str) -> list[str]:
+    """칸 안 빈칸마다 이름을 붙입니다.
+
+    "ㅇ국내 매출      % (주요고객 :       )" → ["국내 매출 (%)", "주요고객"]
+    "신청 (    )건" → ["신청 (건)"]
+    """
+    labels = []
+    previous_end = 0
+    for match in _INLINE_BLANK.finditer(text):
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        before = text[max(line_start, previous_end):match.start()]
+        before = re.sub(r"^[\sㅇ○◯•\-·(（]+", "", before).rstrip(" \t(（:：")
+        label = compact_label(before).strip(" :")
+        unit = None
+        if not match.group().endswith((")", "）")) or match.group().startswith(("(", "（")):
+            found = _UNIT_AFTER.match(text, match.end())
+            unit = found.group(1) if found else None
+        previous_end = match.end()
+        if unit:
+            label = f"{label} ({unit})" if label else unit
+            previous_end = found.end()  # 단위는 다음 빈칸 이름에 넣지 않습니다.
+        if not label:
+            after = text[match.end():].split("\n", 1)[0]
+            label = compact_label(_INLINE_BLANK.split(after, 1)[0]).strip(" :()")
+        labels.append(_LABEL_MARKS.sub("", label).strip() or f"빈칸 {len(labels) + 1}")
+    return labels
+
+
+def fill_inline(text: str, values: dict[int, str]) -> str:
+    """빈칸 번호별 값을 칸 글자 안의 빈칸에 넣습니다. 나머지 글자는 그대로 둡니다."""
+    pieces = []
+    last = 0
+    for index, match in enumerate(_INLINE_BLANK.finditer(text)):
+        if index not in values:
+            continue
+        blank = match.group()
+        value = values[index].replace("\n", " ").strip()
+        if blank[0] in "(（":
+            filled = f"{blank[0]} {value} {blank[-1]}"
+        elif blank[0] in ":：":
+            filled = f"{blank[0]} {value} )"
+        elif blank.startswith("_"):
+            filled = value
+        else:
+            filled = f" {value} "
+        pieces.append(text[last:match.start()])
+        pieces.append(filled)
+        last = match.end()
+    pieces.append(text[last:])
+    return "".join(pieces)
+
+
+def _compact(text: str) -> str:
+    return re.sub(r"\s+", "", text or "").casefold()
+
+
+def chosen_options(content: str, options: list[str]) -> list[str] | None:
+    """모델이 쓴 선택 결과를 선택지 목록과 맞춥니다. 선택지에 없는 말이 있으면 None.
+
+    "수출초보"처럼 괄호 설명을 뺀 이름도 같은 선택지로 봅니다.
+    """
+    def match(piece: str) -> str | None:
+        key = _compact(_CHECKBOX.sub("", piece)).strip("■☑✔✓v")
+        if not key:
+            return None
+        exact = [option for option in options if _compact(option) == key]
+        if len(exact) == 1:
+            return exact[0]
+        short = [option for option in options if _compact(re.sub(r"\(.*", "", option)) == key]
+        return short[0] if len(short) == 1 else None
+
+    chosen = []
+    for piece in re.split(r"[,，\n]", content or ""):
+        if not piece.strip():
+            continue
+        option = match(piece)
+        if option is None:
+            parts = [part for part in re.split(r"[/\s]+", piece) if part]
+            matched = [match(part) for part in parts]
+            if not parts or None in matched:
+                return None
+            chosen.extend(matched)
+        else:
+            chosen.append(option)
+    return list(dict.fromkeys(chosen)) or None
+
+
+def mark_options(text: str, chosen: list[str]) -> tuple[str, int]:
+    """칸 글자에서 고른 선택지 앞의 상자를 ■로 바꿉니다. (새 글자, 표시한 개수)"""
+    marked = 0
+    for option in chosen:
+        letters = [re.escape(char) for char in option if not char.isspace()]
+        pattern = re.compile(_CHECKBOX.pattern + r"(?=\s*" + r"\s*".join(letters) + ")")
+        text, count = pattern.subn(_CHECKED, text, count=1)
+        marked += count
+    return text, marked
 
 
 def choice_options(text: str) -> list[str]:
@@ -201,6 +308,10 @@ def _header_above(cell: Cell, grid, kinds) -> tuple[str, int] | None:
             return None
         kind = kinds[_key(other)]
         if kind == "label":
+            # 열 머리글은 이 칸의 폭을 다 덮어야 합니다(좁은 머리글 아래 표 폭 전체의 빈 줄은 제외).
+            if (other["column"] > cell["column"]
+                    or other["column"] + other["column_span"] < cell["column"] + cell["column_span"]):
+                return None
             text = _label_text(other, kind)
             return None if _UNIT_ONLY.match(text) else (text, other["row"])
         if kind != "note" and kind != own:
@@ -209,54 +320,128 @@ def _header_above(cell: Cell, grid, kinds) -> tuple[str, int] | None:
     return None
 
 
-def find_slots(cells: list[Cell], title: str | None = None) -> list[Slot]:
-    """표의 입력 자리와 그 이름 경로를 찾습니다. title은 표 바로 위 제목 문단입니다."""
+def _cell_path(cell: Cell, grid, kinds) -> list[str]:
+    """칸 하나의 이름 경로(표 제목 제외): 왼쪽 머리글들 + 위쪽 열 머리글."""
+    left = grid.get((cell["row"], cell["column"] - 1))
+    left_kind = kinds[_key(left)] if left is not None else None
+    header = None if left_kind == "label" else _header_above(cell, grid, kinds)
+    path = _left_labels(cell, grid, kinds, header[1] if header else None)
+    if header and header[0] not in path:
+        path.append(header[0])
+    return path
+
+
+def _heading_path(title: str | list[str] | None) -> list[str]:
+    if isinstance(title, list):
+        return [part for part in title if part]
+    heading = clean_title(title)
+    return [heading] if heading else []
+
+
+def cell_context(cells: list[Cell], row: int, column: int,
+                 title: str | list[str] | None = None) -> list[str]:
+    """표 안의 한 칸이 놓인 자리의 이름 경로. 칸 속 표(중첩 표)의 상위 경로로 씁니다."""
     grid = _grid(cells)
     kinds = {_key(c): classify_cell(c["text"]) for c in cells}
-    heading = clean_title(title)
+    cell = grid.get((row, column))
+    if cell is None:
+        return _heading_path(title)
+    return list(dict.fromkeys([*_heading_path(title), *_cell_path(cell, grid, kinds)]))
+
+
+def find_slots(cells: list[Cell], title: str | list[str] | None = None,
+               skip: set[tuple[int, int]] | frozenset = frozenset()) -> list[Slot]:
+    """표의 입력 자리와 그 이름 경로를 찾습니다.
+
+    title은 표 바로 위 제목 문단(글자) 또는 이미 정해진 상위 경로(목록)입니다.
+    skip은 자리로 보지 않을 칸(속에 다른 표가 든 칸 등)의 (행, 열)입니다.
+    """
+    grid = _grid(cells)
+    kinds = {_key(c): classify_cell(c["text"]) for c in cells}
+    # "□ | 동의함 | □ | 동의하지 않음"처럼 상자만 있는 칸은 오른쪽 칸 글자가 선택지 이름입니다.
+    # 그 이름 칸은 다른 자리의 머리글로 쓰지 않습니다.
+    # "동의함 | □ | 동의하지 않음 | □"처럼 이름이 왼쪽에 있는 줄도 있습니다. 줄마다 모든 빈 상자에
+    # 오른쪽 이름이 있으면 오른쪽, 아니면 모든 빈 상자에 왼쪽 이름이 있을 때 왼쪽을 씁니다.
+    option_names: dict[tuple[int, int], str] = {}
+    empty_boxes: dict[int, list[Cell]] = {}
+    for cell in cells:
+        if kinds[_key(cell)] == "option" and not _label_text(cell, "option"):
+            empty_boxes.setdefault(cell["row"], []).append(cell)
+
+    def neighbour_label(cell: Cell, side: int) -> Cell | None:
+        column = cell["column"] + cell["column_span"] if side > 0 else cell["column"] - 1
+        other = grid.get((cell["row"], column))
+        return other if other is not None and kinds[_key(other)] == "label" else None
+
+    for boxes in empty_boxes.values():
+        for side in (1, -1):
+            names = [neighbour_label(box, side) for box in boxes]
+            if all(names):
+                for box, name in zip(boxes, names):
+                    option_names[_key(box)] = _label_text(name, "label")
+                    kinds[_key(name)] = "note"
+                break
+    heading = _heading_path(title)
     slots: list[Slot] = []
     option_groups: dict[tuple[str, ...], Slot] = {}
-    for cell in sorted(cells, key=lambda c: (c["row"], c["column"])):
-        kind = kinds[_key(cell)]
-        if kind in ("label", "note"):
-            continue
-        left = grid.get((cell["row"], cell["column"] - 1))
-        left_kind = kinds[_key(left)] if left is not None else None
-        if kind == "blank" and left_kind == "option":
-            continue  # 선택지 줄 끝의 남는 빈 칸
-        header = None if left_kind == "label" else _header_above(cell, grid, kinds)
-        path = _left_labels(cell, grid, kinds, header[1] if header else None)
-        if header and header[0] not in path:
-            path.append(header[0])
-        if kind == "inline":
-            path.append(_label_text(cell, kind))
-        if kind == "placeholder" and _PHONE_PREFIX.match(cell["text"] or ""):
-            path.append("전화번호")
-        if heading:
-            path.insert(0, heading)
-        path = list(dict.fromkeys(p for p in path if p))
-        if kind == "option":
-            # 같은 머리글 아래 흩어진 선택지 칸들을 선택 자리 하나로 묶습니다.
-            group_key = tuple(path)
-            group = option_groups.get(group_key)
-            option = _label_text(cell, kind)
-            if group is None:
-                group = {"row": cell["row"], "column": cell["column"], "kind": "choice",
-                         "label": "", "label_path": path, "options": [], "cells": [], "text": ""}
-                option_groups[group_key] = group
-                slots.append(group)
-            group["options"].append(option)
-            group["cells"].append([cell["row"], cell["column"]])
-            continue
-        if len(path) <= (1 if heading else 0):
-            continue  # 이름을 붙일 수 없는 자리(장식용 빈 칸 등)
+
+    def add(cell: Cell, kind: CellKind, path: list[str], blank_index: int | None = None) -> None:
         slots.append({
             "row": cell["row"], "column": cell["column"], "kind": kind, "label": "",
             "label_path": path,
             "options": choice_options(cell["text"]) if kind == "choice" else [],
             "cells": [[cell["row"], cell["column"]]],
             "text": _clean(cell["text"]),
+            "blank_index": blank_index,
+            "cell_options": None,
         })
+
+    for cell in sorted(cells, key=lambda c: (c["row"], c["column"])):
+        kind = kinds[_key(cell)]
+        if kind in ("label", "note") or _key(cell) in skip:
+            continue
+        left = grid.get((cell["row"], cell["column"] - 1))
+        if kind == "blank" and left is not None and kinds[_key(left)] == "option":
+            continue  # 선택지 줄 끝의 남는 빈 칸
+        path = [*heading, *_cell_path(cell, grid, kinds)]
+        if kind == "placeholder" and _PHONE_PREFIX.match(cell["text"] or ""):
+            path.append("전화번호")
+        path = list(dict.fromkeys(p for p in path if p))
+        if kind == "option":
+            # 같은 머리글 아래 흩어진 선택지 칸들을 선택 자리 하나로 묶습니다.
+            group_key = tuple(path)
+            group = option_groups.get(group_key)
+            if group is None:
+                group = {"row": cell["row"], "column": cell["column"], "kind": "choice",
+                         "label": "", "label_path": path, "options": [], "cells": [],
+                         "text": "", "blank_index": None, "cell_options": []}
+                option_groups[group_key] = group
+                slots.append(group)
+            name = option_names.get(_key(cell)) or _label_text(cell, kind)
+            if not name:
+                continue
+            group["options"].append(name)
+            group["cell_options"].append(name)
+            group["cells"].append([cell["row"], cell["column"]])
+            continue
+        if kind == "inline":
+            # 빈칸마다 자리 하나("국내 매출 (%)", "주요고객")
+            # 뒤쪽 빈칸은 첫 빈칸의 이름 아래에 둡니다("해외 매출 > 주요고객").
+            names = inline_blank_labels(cell["text"])
+            first = re.sub(r"\s*\([^()]*\)$", "", names[0]) if names else ""
+            for index, name in enumerate(names):
+                prefix = [first] if index and first and first != name else []
+                add(cell, kind, list(dict.fromkeys([*path, *prefix, name])), index)
+            continue
+        if len(path) <= len(heading):
+            continue  # 이름을 붙일 수 없는 자리(장식용 빈 칸 등)
+        add(cell, kind, path)
+    # 선택지가 하나도 없는 선택 자리는 뺍니다.
+    slots = [slot for slot in slots if slot["kind"] != "choice" or slot["options"]]
+    for slot in slots:
+        if slot["kind"] == "choice" and len(slot["label_path"]) <= len(heading):
+            # 머리글이 없는 선택 줄은 선택지로 이름을 붙입니다("동의함 / 동의하지 않음").
+            slot["label_path"] = [*slot["label_path"], " / ".join(slot["options"])]
     # 같은 이름 경로가 여러 번 나오면 순번을 붙여 구분합니다("(영문)", "(영문) 2").
     counts: dict[tuple[str, ...], int] = {}
     for slot in slots:

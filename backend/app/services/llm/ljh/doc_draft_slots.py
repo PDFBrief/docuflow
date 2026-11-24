@@ -1,0 +1,261 @@
+"""표 입력 자리(form_slots)를 초안 항목과 파일 입력으로 연결합니다.
+
+예전에는 표도 모델이 읽고 항목명과 칸 좌표를 직접 맞혔습니다. 모델이 칸 좌표를 틀리거나
+"(영문)"처럼 어느 칸인지 모를 이름을 붙여 다른 칸 값이 들어가는 문제가 많았습니다.
+이제 원본 칸 구조를 아는 표(hwp 원본 표, docx 표)는 form_slots가 자리와 이름 경로를
+정하고, 모델은 표 밖 문단만 읽습니다. 끄려면 환경변수 DRAFT_FORM_SLOTS=0.
+
+자리 종류(fill_target["slot_kind"])별 파일 입력
+- blank: 빈 칸에 값을 넣습니다(예전과 같음).
+- placeholder: "010-", "ㅇ" 같은 자리표시 글자를 값으로 바꿉니다.
+- inline: 칸 글자 속 빈칸("(   )건", "   %")에만 값을 넣습니다.
+- choice: 고른 선택지 앞의 □를 ■로 바꿉니다.
+자리표시·빈칸·선택 칸은 원본 칸 글자가 분석 때와 같을 때만 바꿉니다.
+"""
+import logging
+import os
+from pathlib import Path
+
+from app.services.llm.contracts import ToolSource
+from .form_slots import (
+    cell_context,
+    chosen_options,
+    docx_table_cells,
+    fill_inline,
+    find_slots,
+    mark_options,
+)
+
+log = logging.getLogger(__name__)
+
+SLOT_KINDS_WITH_TEXT = ("placeholder", "inline", "choice")
+
+
+def form_slots_enabled() -> bool:
+    return os.environ.get("DRAFT_FORM_SLOTS", "1") != "0"
+
+
+def docx_slot_structures(path: Path) -> dict[int, dict]:
+    """docx 최상위 표마다 칸 목록과 표 위 제목 문단을 만듭니다. {표 번호: structure}"""
+    from docx import Document as DocxDocument
+    from docx.oxml.ns import qn
+    from docx.table import Table
+
+    document = DocxDocument(str(path))
+    structures: dict[int, dict] = {}
+    title = None
+    table_index = 0
+    for element in document.element.body.iterchildren():
+        if element.tag == qn("w:p"):
+            text = " ".join("".join(t.text or "" for t in element.iter(qn("w:t"))).split())
+            if text:
+                title = text
+        elif element.tag == qn("w:tbl"):
+            structures[table_index] = {
+                "cells": docx_table_cells(Table(element, document)),
+                "title": title,
+            }
+            table_index += 1
+    return structures
+
+
+def _rules(slot: dict) -> list[str]:
+    if slot["kind"] == "choice":
+        return [
+            "선택지 중 해당하는 것을 선택지 글자 그대로 쓰세요. 여러 개면 쉼표로 구분하세요: "
+            + " / ".join(slot["options"])
+        ]
+    if slot["kind"] == "inline":
+        return ["칸 속 빈칸에 들어갈 값만 쓰세요. 양식에 이미 있는 단위와 글자는 빼세요."]
+    if slot["kind"] == "placeholder" and slot["text"].startswith(("※", "*", "(")):
+        return [f"작성 안내: {slot['text'][:200]}"]
+    return []
+
+
+def slot_form_fields(blocks: list[dict], selected: dict) -> tuple[list[dict], set[int]]:
+    """칸 구조를 아는 표에서 초안 항목을 만듭니다. (항목 목록, 처리한 블록 번호)
+
+    항목에는 field_key와 position이 없습니다. 호출한 쪽에서 순서대로 붙입니다.
+    """
+    name = selected["name"].lower()
+    hancom = name.endswith((".hwp", ".hwpx"))
+    docx = name.endswith(".docx")
+    if not (hancom or docx):
+        return [], set()
+
+    def structure_of(block: dict) -> dict | None:
+        return block.get("native_structure") if hancom else block.get("slot_structure")
+
+    by_location = {
+        (block["source_locator"].get("section_index"),
+         block["source_locator"].get("table_index_in_section")): block
+        for block in blocks if hancom and block.get("native_structure")
+    }
+    # 칸 속에 다른 표가 든 칸은 빈 칸처럼 보여도 입력 자리가 아닙니다.
+    nested_parent_cells: dict[int, set[tuple[int, int]]] = {}
+    for block in blocks:
+        parent = (structure_of(block) or {}).get("parent")
+        if parent:
+            owner = by_location.get((block["source_locator"].get("section_index"), parent["table_index"]))
+            if owner is not None:
+                nested_parent_cells.setdefault(owner["block_index"], set()).add(
+                    (parent["row"], parent["column"])
+                )
+
+    prefixes: dict[int, list[str]] = {}
+
+    def prefix_of(block: dict, depth: int = 0) -> list[str] | str | None:
+        """표 이름 경로의 첫 부분. 중첩 표는 바깥 표에서 그 칸이 놓인 자리의 경로입니다."""
+        structure = structure_of(block) or {}
+        parent = structure.get("parent")
+        if not parent or depth > 8:
+            return structure.get("title")
+        if block["block_index"] not in prefixes:
+            owner = by_location.get((block["source_locator"].get("section_index"), parent["table_index"]))
+            if owner is None:
+                return None
+            prefixes[block["block_index"]] = cell_context(
+                structure_of(owner)["cells"], parent["row"], parent["column"],
+                prefix_of(owner, depth + 1),
+            )
+        return prefixes[block["block_index"]]
+
+    fields: list[dict] = []
+    handled: set[int] = set()
+    for block in sorted(blocks, key=lambda item: item["block_index"]):
+        structure = structure_of(block)
+        if block["block_type"] != "table" or not structure or not structure.get("cells"):
+            continue
+        handled.add(block["block_index"])
+        table_data = block.get("table_data") if isinstance(block.get("table_data"), dict) else {}
+        rows = table_data.get("rows", [])
+        writable = table_data.get("writable_cells", [])
+        texts = {(cell["row"], cell["column"]): cell["text"] for cell in structure["cells"]}
+        source = ToolSource(
+            document_id=selected["document_id"],
+            version_id=selected["version_id"],
+            block_id=None if block.get("native_block_id") else block["block_id"],
+            native_block_id=block.get("native_block_id"),
+            page_number=block["page_number"],
+            excerpt=block["content"][:500],
+            source_type="template",
+        )
+        slots = find_slots(
+            structure["cells"], prefix_of(block),
+            nested_parent_cells.get(block["block_index"], set()),
+        )
+        for slot in slots:
+            target_cells = [
+                {"row": row, "column": column, "text": texts[(row, column)]}
+                for row, column in slot["cells"]
+            ]
+            if hancom:
+                # 한글은 원본 표에서 안전하게 다시 쓸 수 있는 칸만 고릅니다.
+                usable = (
+                    [slot["row"], slot["column"]] in writable
+                    if slot["kind"] == "blank"
+                    else all(
+                        cell["row"] < len(rows) and cell["column"] < len(rows[cell["row"]])
+                        and rows[cell["row"]][cell["column"]] == cell["text"]
+                        for cell in target_cells
+                    )
+                )
+            else:
+                usable = block["source_locator"].get("table_index") is not None
+            fill_target = None
+            if usable:
+                fill_target = {
+                    "kind": "table_cell",
+                    "block_index": block["block_index"],
+                    "row": slot["row"],
+                    "column": slot["column"],
+                    "source_locator": block["source_locator"],
+                    "slot_kind": slot["kind"],
+                }
+                if slot["kind"] in SLOT_KINDS_WITH_TEXT:
+                    fill_target.update(
+                        cells=target_cells, options=slot["options"],
+                        blank_index=slot["blank_index"], cell_options=slot["cell_options"],
+                    )
+            fields.append({
+                "field_label": slot["label"],
+                "label_path": slot["label_path"],
+                "writing_rules": _rules(slot),
+                "required": None,
+                "value_status": "blank",
+                "existing_value": None,
+                "fill_target": fill_target,
+                "sources": [source],
+            })
+    return fields, handled
+
+
+def slot_content_problem(field: dict, content: str) -> str | None:
+    """선택 자리에 선택지에 없는 값을 쓴 경우의 안내 문구입니다."""
+    target = field.get("fill_target") or {}
+    if target.get("slot_kind") != "choice" or not content.strip():
+        return None
+    if chosen_options(content, target.get("options") or []) is None:
+        return "선택지에 없는 값을 썼습니다. 선택지 중에서 직접 골라 주세요"
+    return None
+
+
+def plan_slot_edits(
+    items: list[tuple[dict, str]], current_text, table_key
+) -> tuple[dict[tuple, tuple[str, bool]], list[set[tuple]]]:
+    """자리표시·빈칸·선택 자리의 새 칸 글자를 계산합니다.
+
+    items: (fill_target, 내용) 목록.
+    current_text(target, row, column): 지금 파일의 칸 글자(없으면 None).
+    table_key(target): 파일 형식별 표 위치(docx 표 번호, 한글 (구역, 표 번호)).
+    반환: ({(표 위치, 행, 열): (새 글자, 칸 전체 교체 여부)}, 적용할 항목마다 바꾸는 칸들).
+    칸 전체 교체(자리표시)는 첫 문단에 값을 넣고 나머지 문단을 비웁니다. 아니면(빈칸·선택)
+    문단 구성을 그대로 두고 줄마다 글자만 바꿉니다. 칸 글자가 분석 때와 다르면 건너뜁니다.
+    """
+    edits: dict[tuple, tuple[str, bool]] = {}
+    originals: dict[tuple, str] = {}
+    inline_values: dict[tuple, dict[int, str]] = {}
+    section_cells: list[set[tuple]] = []
+
+    def key(target: dict, row: int, column: int) -> tuple:
+        return (table_key(target), row, column)
+
+    for target, content in items:
+        cells = target.get("cells") or []
+        if not cells or any(current_text(target, c["row"], c["column"]) != c["text"] for c in cells):
+            continue
+        kind = target.get("slot_kind")
+        if kind == "placeholder":
+            cell = cells[0]
+            edits[key(target, cell["row"], cell["column"])] = (content, True)
+            section_cells.append({key(target, cell["row"], cell["column"])})
+        elif kind == "inline" and isinstance(target.get("blank_index"), int):
+            cell = cells[0]
+            cell_key = key(target, cell["row"], cell["column"])
+            originals[cell_key] = cell["text"]
+            inline_values.setdefault(cell_key, {})[target["blank_index"]] = content
+            section_cells.append({cell_key})
+        elif kind == "choice":
+            chosen = chosen_options(content, target.get("options") or [])
+            if not chosen:
+                continue
+            marked_cells = {}
+            total = 0
+            cell_options = target.get("cell_options") or [None] * len(cells)
+            for cell, own_option in zip(cells, cell_options):
+                if own_option is not None:
+                    # 칸마다 선택지 하나: 고른 선택지의 칸이면 그 칸의 상자를 표시합니다.
+                    if own_option not in chosen:
+                        continue
+                    new_text, count = mark_options(cell["text"], [""])
+                else:
+                    new_text, count = mark_options(cell["text"], chosen)
+                total += count
+                if count:
+                    marked_cells[key(target, cell["row"], cell["column"])] = (new_text, False)
+            if total == len(chosen):
+                edits.update(marked_cells)
+                section_cells.append(set(marked_cells))
+    for cell_key, values in inline_values.items():
+        edits[cell_key] = (fill_inline(originals[cell_key], values), False)
+    return edits, section_cells

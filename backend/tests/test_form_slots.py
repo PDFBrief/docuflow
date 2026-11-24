@@ -84,11 +84,67 @@ def test_column_header_slots_keep_their_column_and_not_the_row_label():
     assert labels(find_slots(cells)) == [
         "수출품목 ➀ > 품목 상태",
         "수출품목 ➀ > 기능 및 용도",
-        "수출품목 ➀ > 주요 고객 > 국내 매출",
-        "수출품목 ➀ > 주요 고객 > 해외 매출",
+        "수출품목 ➀ > 주요 고객 > 국내 매출 (%)",
+        "수출품목 ➀ > 주요 고객 > 국내 매출 > 주요고객",
+        "수출품목 ➀ > 주요 고객 > 해외 매출 (%)",
+        "수출품목 ➀ > 주요 고객 > 해외 매출 > 주요고객",
     ]
 
 
 def test_unit_cells_do_not_name_the_next_slot():
     cells = [cell(0, 0, "매출액"), cell(0, 1), cell(0, 2, "원"), cell(0, 3, "고용인원"), cell(0, 4)]
     assert labels(find_slots(cells)) == ["매출액", "고용인원"]
+
+
+def test_inline_cell_gets_one_slot_per_blank():
+    from app.services.llm.ljh.form_slots import fill_inline, inline_blank_labels
+
+    text = "ㅇ국내 매출      % (주요고객 :        )"
+    assert inline_blank_labels(text) == ["국내 매출 (%)", "주요고객"]
+    assert inline_blank_labels("신청 (    )건") == ["신청 (건)"]
+    assert fill_inline(text, {0: "79", 1: "독일 유통사"}) == "ㅇ국내 매출 79 % (주요고객 : 독일 유통사 )"
+    assert fill_inline(text, {1: "독일 유통사"}) == "ㅇ국내 매출      % (주요고객 : 독일 유통사 )"
+
+
+def test_choice_answers_are_matched_to_options_and_marked():
+    from app.services.llm.ljh.form_slots import chosen_options, mark_options
+
+    options = ["수출초보(수출 5만달러~10만달러 미만)", "중국", "러시아·CIS"]
+    assert chosen_options("수출초보", options) == ["수출초보(수출 5만달러~10만달러 미만)"]
+    assert chosen_options("중국, 러시아·CIS", options) == ["중국", "러시아·CIS"]
+    assert chosen_options("미국", options) is None
+    assert mark_options("□ 중 국 □ 일 본", ["중국"]) == ("■ 중 국 □ 일 본", 1)
+
+
+def test_filled_squares_are_bullets_not_checkboxes():
+    assert classify_cell("■ 개인정보 처리에 관한 자세한 사항은 홈페이지를 참고") != "choice"
+    assert classify_cell("▣ 신청방법 : 해당 항목에 표기") != "option"
+    # 상자 앞에 긴 안내문이 있는 칸은 선택 칸이 아닙니다.
+    assert classify_cell("기술분야는 아래 중에서 해당하는 것을 모두 고르세요 □ 기계 □ 전기") != "choice"
+
+
+def test_empty_boxes_take_their_name_from_the_neighbouring_label():
+    # 이름이 왼쪽: "선택정보 | 동의함 | □ | 동의하지 않음 | □"
+    cells = [cell(0, 0, "선택정보"), cell(0, 1, "동의함"), cell(0, 2, "□"),
+             cell(0, 3, "동의하지 않음"), cell(0, 4, "□")]
+    slots = find_slots(cells)
+    assert [(s["label"], s["options"], s["cell_options"]) for s in slots] == [
+        ("선택정보", ["동의함", "동의하지 않음"], ["동의함", "동의하지 않음"]),
+    ]
+    # 이름이 오른쪽이고 머리글이 없는 줄은 선택지로 이름을 붙입니다.
+    cells = [cell(0, 0, "□"), cell(0, 1, "동의"), cell(0, 2, "□"), cell(0, 3, "비동의")]
+    assert labels(find_slots(cells)) == ["동의 / 비동의"]
+
+
+def test_full_width_blank_row_is_not_named_after_a_narrow_header_above():
+    cells = [cell(0, 0, "이메일"), cell(0, 1), cell(1, 0, column_span=2)]
+    assert labels(find_slots(cells)) == ["이메일"]
+
+
+def test_cell_holding_a_nested_table_is_not_a_slot_and_names_the_nested_table():
+    from app.services.llm.ljh.form_slots import cell_context
+
+    cells = [cell(0, 0, "기업 정보", row_span=2), cell(0, 1, "담당자"), cell(0, 2),
+             cell(1, 1, "주소"), cell(1, 2)]
+    assert labels(find_slots(cells, skip={(0, 2)})) == ["기업 정보 > 주소"]
+    assert cell_context(cells, 0, 2, "□ 신청기업") == ["신청기업", "기업 정보", "담당자"]

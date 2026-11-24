@@ -5,6 +5,29 @@ from pathlib import Path
 
 from app.services.llm.contracts import ToolFailure
 from .doc_draft_models import _is_blank_slot
+from .doc_draft_slots import SLOT_KINDS_WITH_TEXT, plan_slot_edits
+
+
+def _slot_items(sections: list[dict]) -> list[tuple[dict, str]]:
+    """자리표시·빈칸·선택 자리(form_slots)로 채울 항목들입니다."""
+    return [
+        (section["fill_target"], section.get("content", "").strip())
+        for section in sections
+        if (section.get("fill_target") or {}).get("slot_kind") in SLOT_KINDS_WITH_TEXT
+        and section.get("content", "").strip()
+        and section.get("value_status") != "filled"
+    ]
+
+
+def _set_paragraph_text(paragraph, text: str) -> None:
+    """문단 글자를 바꿉니다. 첫 글자 조각(run)의 서식을 씁니다."""
+    runs = paragraph.runs
+    if runs:
+        runs[0].text = text
+        for run in runs[1:]:
+            run.text = ""
+    elif text:
+        paragraph.add_run(text)
 
 
 def _draft_section_lines(sections: list[dict]) -> tuple[list[str], str]:
@@ -75,12 +98,42 @@ def _render_docx_filled(
     from docx import Document as DocxDocument
 
     document = DocxDocument(str(template_path))
-    applied = 0
+
+    def docx_cell(target, row, column):
+        try:
+            return document.tables[int(target["source_locator"]["table_index"])].cell(row, column)
+        except (KeyError, IndexError, TypeError, ValueError):
+            return None
+
+    def docx_text(target, row, column):
+        cell = docx_cell(target, row, column)
+        return None if cell is None else cell.text
+
+    edits, section_cells = plan_slot_edits(
+        _slot_items(sections), docx_text,
+        lambda target: int(target["source_locator"]["table_index"]),
+    )
+    skipped_cells = set()
+    for cell_key, (text, whole) in edits.items():
+        table_index, row, column = cell_key
+        cell = document.tables[table_index].cell(row, column)
+        paragraphs = cell.paragraphs
+        lines = [text] if whole else text.split("\n")
+        if not whole and len(lines) != len(paragraphs):
+            skipped_cells.add(cell_key)
+            continue
+        for index, paragraph in enumerate(paragraphs):
+            line = lines[index] if index < len(lines) else ""
+            if paragraph.text != line:
+                _set_paragraph_text(paragraph, line)
+    applied = sum(not (keys & skipped_cells) for keys in section_cells)
     for section in sections:
         target = section.get("fill_target")
         content = section.get("content", "").strip()
         if not target or not content or section.get("value_status") == "filled":
             continue
+        if target.get("slot_kind") in SLOT_KINDS_WITH_TEXT:
+            continue  # 위에서 처리했습니다.
         locator = target.get("source_locator") or {}
         if target.get("kind") == "table_cell":
             try:
@@ -228,10 +281,12 @@ def _render_hwpx_filled(
         for section in sections
         if section.get("fill_target")
         and section["fill_target"].get("kind") == "table_cell"
+        and section["fill_target"].get("slot_kind") not in SLOT_KINDS_WITH_TEXT
         and section.get("content", "").strip()
         and section.get("value_status") != "filled"
     ]
-    if not targets:
+    slot_items = _slot_items(sections)
+    if not targets and not slot_items:
         return original, _draft_section_lines(sections)[1], 0
     source = as_hwpx(original, suffix)
     tables, _ = native_form_tables(source, ".hwpx")
@@ -239,6 +294,34 @@ def _render_hwpx_filled(
     cells = []
     expected_cells = []
     seen = set()
+
+    def table_key(target):
+        locator = target.get("source_locator") or {}
+        return int(locator["section_index"]), int(locator["table_index_in_section"])
+
+    def hancom_text(target, row, column):
+        # 원본 표에서 안전하게 다시 쓸 수 있는 칸만 글자가 그대로 나옵니다.
+        try:
+            rows = by_position[table_key(target)]["table_data"]["rows"]
+            return rows[row][column]
+        except (KeyError, IndexError, TypeError, ValueError):
+            return None
+
+    slot_edits, slot_section_cells = plan_slot_edits(slot_items, hancom_text, table_key)
+    slot_positions = set()
+    for ((section_index, table_index), row, column), (text, whole) in slot_edits.items():
+        slot_positions.add((section_index, table_index, row, column))
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        seen.add((section_index, table_index, row, column))
+        expected_cells.append(((section_index, table_index, row, column), text))
+        cells.append({
+            "section_path": f"Contents/section{section_index}.xml",
+            "table_index": table_index,
+            "row": row,
+            "col": column,
+            # 칸 전체 교체는 첫 문단에 줄바꿈(\r)으로, 아니면 문단(\n)을 그대로 둡니다.
+            "text": text.replace("\n", "\r") if whole else text,
+        })
     for target, content in targets:
         locator = target.get("source_locator") or {}
         try:
@@ -267,27 +350,58 @@ def _render_hwpx_filled(
             "col": column,
             "text": normalized_content.replace("\n", "\r"),
         })
-    result = fill_cells(source, cells)
-    if result.skipped or len(result.applied) != len(cells):
-        raise ToolFailure("unavailable", "한글 신청서의 일부 입력 위치를 파일에 적용하지 못했습니다.")
-    if suffix == ".hwp":
-        output = BytesIO()
-        HwpxDocument.open(result.data).save_to_stream(output, format="hwp", fallback="error")
-        content_bytes = output.getvalue()
-    else:
-        content_bytes = result.data
-    verified, _ = native_form_tables(content_bytes, suffix)
-    verified_tables = {(t["section_index"], t["table_index"]): t for t in verified}
-    for (section_index, table_index, row, column), expected in expected_cells:
-        table = verified_tables.get((section_index, table_index))
-        if (
-            table is None
-            or row >= len(table["table_data"]["rows"])
-            or column >= len(table["table_data"]["rows"][row])
-            or table["table_data"]["rows"][row][column] != expected
-        ):
+    def position(cell: dict) -> tuple:
+        section_index = int(cell["section_path"].removeprefix("Contents/section").removesuffix(".xml"))
+        return section_index, cell["table_index"], cell["row"], cell["col"]
+
+    # 빈 칸(blank)은 하나라도 실패하면 예전처럼 파일 만들기를 멈춥니다. 자리표시·빈칸·선택
+    # 칸(form_slots)은 실패한 칸만 빼고 다시 만듭니다(원본 칸 모양이 특이한 경우).
+    dropped: set[tuple] = set()
+    for _attempt in range(3):
+        active = [cell for cell in cells if position(cell) not in dropped]
+        result = fill_cells(source, active)
+        failed = {position(cell) for cell in active} - {
+            position({"section_path": item.section_path, "table_index": item.table_index,
+                      "row": item.row, "col": item.col})
+            for item in result.applied
+        }
+        if failed - slot_positions:
+            raise ToolFailure("unavailable", "한글 신청서의 일부 입력 위치를 파일에 적용하지 못했습니다.")
+        if failed:
+            dropped |= failed
+            continue
+        if suffix == ".hwp":
+            output = BytesIO()
+            HwpxDocument.open(result.data).save_to_stream(output, format="hwp", fallback="error")
+            content_bytes = output.getvalue()
+        else:
+            content_bytes = result.data
+        verified, _ = native_form_tables(content_bytes, suffix)
+        verified_tables = {(t["section_index"], t["table_index"]): t for t in verified}
+        mismatched = set()
+        for (section_index, table_index, row, column), expected in expected_cells:
+            if (section_index, table_index, row, column) in dropped:
+                continue
+            table = verified_tables.get((section_index, table_index))
+            if (
+                table is None
+                or row >= len(table["table_data"]["rows"])
+                or column >= len(table["table_data"]["rows"][row])
+                or table["table_data"]["rows"][row][column].rstrip("\n") != expected.rstrip("\n")
+            ):
+                mismatched.add((section_index, table_index, row, column))
+        if mismatched - slot_positions:
             raise ToolFailure("unavailable", "한글 파일에 입력한 내용이 완전하게 저장되지 않았습니다.")
-    return content_bytes, _draft_section_lines(sections)[1], len(result.applied)
+        if not mismatched:
+            break
+        dropped |= mismatched
+    else:
+        raise ToolFailure("unavailable", "한글 신청서의 일부 입력 위치를 파일에 적용하지 못했습니다.")
+    slot_applied = sum(
+        not any((*table, row, column) in dropped for table, row, column in keys)
+        for keys in slot_section_cells
+    )
+    return content_bytes, _draft_section_lines(sections)[1], len(targets) + slot_applied
 
 
 def _render_pptx_filled(

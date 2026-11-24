@@ -13,6 +13,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import or_, select
 
 from app.services.llm.contracts import AgentContext, ToolFailure, ToolSource
+from .doc_draft_slots import (
+    docx_slot_structures,
+    form_slots_enabled,
+    slot_content_problem,
+    slot_form_fields,
+)
 from .doc_draft_models import (
     DraftReviewItem,
     DraftWorkflowState,
@@ -398,6 +404,22 @@ def load_selected_form_node(state: DraftWorkflowState) -> dict:
                 }
             )
         load_warnings = []
+        if document.name.lower().endswith(".docx") and form_slots_enabled():
+            # docx 표의 병합 구조는 추출 블록에 없으므로 원본을 다시 읽습니다.
+            from app.services.notice_store import storage_path
+
+            try:
+                structures = docx_slot_structures(storage_path(version.storage_key))
+            except Exception:
+                log.warning(
+                    "draft_docx_slot_structure_failed request_id=%s", context.request_id,
+                    exc_info=True,
+                )
+                structures = {}
+            for block in form_blocks:
+                table_index = block["source_locator"].get("table_index")
+                if block["block_type"] == "table" and table_index in structures:
+                    block["slot_structure"] = structures[table_index]
         if is_hancom:
             import hashlib
             from zipfile import BadZipFile
@@ -1037,14 +1059,26 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
         raise ToolFailure("invalid_arguments", "신청서가 먼저 확인되어야 합니다.")
 
     llm = get_agent_llm()
-    source_blocks = [_form_prompt_block(block) for block in blocks]
+    # 칸 구조를 아는 표는 코드가 입력 자리를 정합니다(doc_draft_slots). 모델은 나머지만 읽습니다.
+    slot_fields, slot_blocks = (
+        slot_form_fields(blocks, selected) if form_slots_enabled() else ([], set())
+    )
+    if slot_blocks:
+        log.info(
+            "draft_form_slots request_id=%s table_count=%d slot_count=%d targeted_count=%d model_block_count=%d",
+            state["context"].request_id, len(slot_blocks), len(slot_fields),
+            sum(bool(field["fill_target"]) for field in slot_fields),
+            len(blocks) - len(slot_blocks),
+        )
+    model_blocks = [block for block in blocks if block["block_index"] not in slot_blocks]
+    source_blocks = [_form_prompt_block(block) for block in model_blocks]
     source_by_index = {block["block_index"]: block for block in blocks}
     native_by_location = {
         (block["source_locator"]["section_index"], block["source_locator"]["table_index_in_section"]): block
         for block in blocks
         if block.get("native_structure")
     }
-    for prompt_block, original in zip(source_blocks, blocks):
+    for prompt_block, original in zip(source_blocks, model_blocks):
         if original.get("native_structure"):
             prompt_block["ancestor_context"] = _native_ancestor_context(
                 original, native_by_location
@@ -1764,7 +1798,7 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
             llm.model,
             len(duplicate_warnings),
         )
-    if not extracted_fields:
+    if not extracted_fields and not slot_fields:
         return {
             "form_field_extraction_status": "no_fields",
             "form_fields": [],
@@ -1928,6 +1962,10 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
                 "sources": sources,
             }
         )
+
+    for field in slot_fields:
+        position = len(form_fields)
+        form_fields.append({"field_key": f"field_{position + 1:03d}", "position": position, **field})
 
     return {
         "form_field_extraction_status": "ready",
@@ -2736,18 +2774,27 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                 {"category": "information", "message": message}
                 for message in item.missing_information
             )
+            # 선택 자리는 선택지 중에서 골랐는지 먼저 봅니다.
+            problem = (
+                slot_content_problem(field, item.content)
+                if field["value_status"] != "filled" else None
+            )
             if (
                 field["value_status"] != "filled"
                 and item.content.strip()
-                and not _grounded_content(field, item.content, used, item.evidence_label)
+                and (
+                    problem
+                    or not _grounded_content(field, item.content, used, item.evidence_label)
+                )
             ):
                 verification = "failed"
                 # 예전에는 여기서 내용을 지워(item=None) 모델이 무엇을 썼는지도 알 수 없었습니다.
                 # 이제 내용은 남기고 파일 위치만 비워, 검증된 값만 파일에 들어가게 합니다.
                 unverified = True
                 message = (
-                    f"{field['field_label']}: 작성한 내용을 고른 근거에서 확인하지 못했습니다. "
-                    f"내용을 직접 확인해 주세요 ({_field_location_text(field)})"
+                    f"{field['field_label']}: "
+                    f"{problem or '작성한 내용을 고른 근거에서 확인하지 못했습니다. 내용을 직접 확인해 주세요'}"
+                    f" ({_field_location_text(field)})"
                 )
                 absent.append(message)
                 review_items.append({"category": "evidence", "message": message})
