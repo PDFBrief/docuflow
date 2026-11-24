@@ -274,6 +274,7 @@ def _render_hwpx_filled(
     from hwpx import HwpxDocument
     from hwpx.table_patch import fill_cells
     from .doc_draft_hancom import as_hwpx, native_form_tables
+    from .doc_draft_body import fill_body, verify_body
 
     original = template_path.read_bytes()
     targets = [
@@ -286,9 +287,21 @@ def _render_hwpx_filled(
         and section.get("value_status") != "filled"
     ]
     slot_items = _slot_items(sections)
-    if not targets and not slot_items:
+    body_items = [
+        (section["fill_target"], section.get("content", "").strip())
+        for section in sections
+        if (section.get("fill_target") or {}).get("kind") == "hancom_body"
+        and section.get("content", "").strip()
+        and section.get("value_status") != "filled"
+    ]
+    if not targets and not slot_items and not body_items:
         return original, _draft_section_lines(sections)[1], 0
     source = as_hwpx(original, suffix)
+    if body_items:
+        try:
+            source = fill_body(source, body_items)
+        except ValueError as exc:
+            raise ToolFailure("unavailable", str(exc)) from exc
     tables, _ = native_form_tables(source, ".hwpx")
     by_position = {(t["section_index"], t["table_index"]): t for t in tables}
     cells = []
@@ -401,7 +414,12 @@ def _render_hwpx_filled(
         not any((*table, row, column) in dropped for table, row, column in keys)
         for keys in slot_section_cells
     )
-    return content_bytes, _draft_section_lines(sections)[1], len(targets) + slot_applied
+    if body_items:
+        try:
+            verify_body(content_bytes, suffix, body_items)
+        except ValueError as exc:
+            raise ToolFailure("unavailable", str(exc)) from exc
+    return content_bytes, _draft_section_lines(sections)[1], len(targets) + slot_applied + len(body_items)
 
 
 def _render_pptx_filled(
