@@ -14,6 +14,7 @@
 """
 import logging
 import os
+from io import BytesIO
 from pathlib import Path
 
 from app.services.llm.contracts import ToolSource
@@ -36,13 +37,13 @@ def form_slots_enabled() -> bool:
     return os.environ.get("DRAFT_FORM_SLOTS", "1") != "0"
 
 
-def docx_slot_structures(path: Path) -> dict[int, dict]:
+def docx_slot_structures(path: Path | BytesIO) -> dict[int, dict]:
     """docx 최상위 표마다 칸 목록과 표 위 제목 문단을 만듭니다. {표 번호: structure}"""
     from docx import Document as DocxDocument
     from docx.oxml.ns import qn
     from docx.table import Table
 
-    document = DocxDocument(str(path))
+    document = DocxDocument(str(path) if isinstance(path, Path) else path)
     structures: dict[int, dict] = {}
     before: list[str] = []
     table_index = 0
@@ -52,9 +53,11 @@ def docx_slot_structures(path: Path) -> dict[int, dict]:
             if text:
                 before = [*before[-2:], text]
         elif element.tag == qn("w:tbl"):
+            table = Table(element, document)
             structures[table_index] = {
-                "cells": docx_table_cells(Table(element, document)),
+                "cells": docx_table_cells(table),
                 "title": pick_title(before),
+                "rows": [[cell.text for cell in row.cells] for row in table.rows],
             }
             table_index += 1
     return structures

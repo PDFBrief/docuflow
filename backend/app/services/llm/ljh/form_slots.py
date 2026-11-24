@@ -90,6 +90,8 @@ def classify_cell(text: str) -> CellKind:
         return "option"
     if _FILL_MARKS.match(value) or _PHONE_PREFIX.match(value):
         return "placeholder"
+    if value.startswith(("※", "*")) and "\n" in raw.strip() and len(value) > _MAX_LABEL_CHARS:
+        return "note"
     if value.startswith(("※", "*")) or (value.startswith("(") and _GUIDE.search(value)):
         return "placeholder"
     lines = [line for line in raw.splitlines() if line.strip()]
@@ -199,8 +201,19 @@ def chosen_options(content: str, options: list[str]) -> list[str] | None:
         short = [option for option in options if _compact(re.sub(r"\(.*", "", option)) == key]
         return short[0] if len(short) == 1 else None
 
+    pieces = []
+    start = depth = 0
+    for index, character in enumerate(content or ""):
+        if character in "(（":
+            depth += 1
+        elif character in ")）" and depth:
+            depth -= 1
+        elif character in ",，\n" and not depth:
+            pieces.append(content[start:index])
+            start = index + 1
+    pieces.append((content or "")[start:])
     chosen = []
-    for piece in re.split(r"[,，\n]", content or ""):
+    for piece in pieces:
         if not piece.strip():
             continue
         option = match(piece)

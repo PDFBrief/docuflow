@@ -10,7 +10,8 @@ from uuid import UUID, uuid4
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import aliased
 
 from app.services.llm.contracts import AgentContext, ToolFailure, ToolSource
 from .doc_draft_slots import (
@@ -406,21 +407,81 @@ def load_selected_form_node(state: DraftWorkflowState) -> dict:
             )
         load_warnings = []
         if document.name.lower().endswith(".docx") and form_slots_enabled():
-            # docx 표의 병합 구조는 추출 블록에 없으므로 원본을 다시 읽습니다.
+            import hashlib
+            from io import BytesIO
+            from zipfile import BadZipFile
+            from docx.opc.exceptions import PackageNotFoundError
+            from lxml.etree import XMLSyntaxError
+            from sqlalchemy import text
+            from app.models import NativeFormBlock
             from app.services.notice_store import storage_path
 
             try:
-                structures = docx_slot_structures(storage_path(version.storage_key))
-            except Exception:
-                log.warning(
-                    "draft_docx_slot_structure_failed request_id=%s", context.request_id,
-                    exc_info=True,
+                path = storage_path(version.storage_key)
+                original = path.read_bytes()
+                if hashlib.sha256(original).hexdigest() != version.sha256:
+                    raise ToolFailure(
+                        "unavailable", "신청서 원본이 저장된 버전과 일치하지 않습니다."
+                    )
+                structures = docx_slot_structures(BytesIO(original))
+            except (OSError, BadZipFile, PackageNotFoundError, XMLSyntaxError, ValueError, KeyError) as exc:
+                log.exception("draft_docx_slot_structure_failed request_id=%s", context.request_id)
+                raise ToolFailure(
+                    "unavailable", "워드 신청서의 원본 표를 읽지 못했습니다.", retryable=True
+                ) from exc
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
+                {"key": f"docuflow:native-form:{version.id}"},
+            )
+            current = db.scalar(
+                select(DocumentVersion)
+                .where(DocumentVersion.id == version.id, DocumentVersion.is_current.is_(True))
+                .with_for_update()
+            )
+            if current is None or current.sha256 != version.sha256:
+                raise ToolFailure("revision_conflict", "신청서 버전이 변경되었습니다. 다시 요청해 주세요.")
+            existing = {
+                item.table_index: item
+                for item in db.scalars(
+                    select(NativeFormBlock).where(
+                        NativeFormBlock.version_id == version.id,
+                        NativeFormBlock.section_index == 0,
+                    )
                 )
-                structures = {}
-            for block in form_blocks:
-                table_index = block["source_locator"].get("table_index")
-                if block["block_type"] == "table" and table_index in structures:
-                    block["slot_structure"] = structures[table_index]
+            }
+            native_blocks = []
+            for table_index, structure in structures.items():
+                rows = structure["rows"]
+                content = "\n".join(" | ".join(row) for row in rows)
+                table_data = {"rows": rows}
+                item = existing.get(table_index)
+                if item is None:
+                    item = NativeFormBlock(
+                        id=uuid4(), version_id=version.id, section_index=0,
+                        table_index=table_index, content=content, table_data=table_data,
+                    )
+                    db.add(item)
+                elif item.content != content or item.table_data != table_data:
+                    raise ToolFailure(
+                        "unavailable", "저장된 워드 원본 좌표가 현재 분석 결과와 일치하지 않습니다."
+                    )
+                native_blocks.append((item, structure))
+            db.commit()
+            next_index = max((block["block_index"] for block in form_blocks), default=-1) + 1
+            form_blocks = [block for block in form_blocks if block["block_type"] != "table"]
+            for item, structure in native_blocks:
+                form_blocks.append({
+                    "block_id": item.id,
+                    "native_block_id": item.id,
+                    "block_index": next_index,
+                    "block_type": "table",
+                    "page_number": None,
+                    "content": item.content,
+                    "table_data": item.table_data,
+                    "slot_structure": structure,
+                    "source_locator": {"table_index": item.table_index},
+                })
+                next_index += 1
         if is_hancom:
             import hashlib
             from zipfile import BadZipFile
@@ -1999,6 +2060,10 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
                     and field.target_marker in target_block["content"]
                     and _is_blank_slot(field.target_marker)
                     and selected["name"].lower().endswith((".docx", ".pptx"))
+                    and (
+                        not selected["name"].lower().endswith(".docx")
+                        or str(target_block["source_locator"].get("paragraph_path", "")).startswith("docx/paragraph/")
+                    )
                 ):
                     fill_target = {
                         "kind": "paragraph_marker",
@@ -2143,7 +2208,7 @@ def _contains_value(text: str, value: str) -> bool:
 _LABELED_VALUE = re.compile(r"([^:：|;\n]+?)\s*[:：]\s*([^|;\n]*)")
 _FIELD_ALIASES = (
     frozenset(("회사명", "기업명", "업체명")),
-    frozenset(("주소", "소재지")),
+    frozenset(("주소", "소재지", "소재지주소")),
     frozenset(("대표자", "대표자명", "대표이사")),
     frozenset(("설립일", "설립연월일")),
     frozenset(("생산품", "주요생산품", "대표생산품")),
@@ -2152,7 +2217,7 @@ _FIELD_ALIASES = (
 _RECOVERABLE_FIELDS = frozenset((
     "회사명", "기업명", "업체명", "대표자", "대표자명", "대표이사",
     "대표자생년월일", "사업자등록번호", "법인등록번호", "설립일", "설립연월일",
-    "주소", "소재지", "업태", "종목", "생산품", "주요생산품", "대표생산품", "홈페이지",
+    "주소", "소재지", "소재지주소", "업태", "종목", "생산품", "주요생산품", "대표생산품", "홈페이지",
 ))
 
 
@@ -2343,7 +2408,9 @@ def _recover_labeled_value(
 
 
 def _evidence_query(field: FormFieldState) -> str:
-    return (field["field_label"] + " " + " ".join(field["writing_rules"])).strip()
+    path = field.get("label_path") or []
+    label = " ".join(path[-2:]) if path else field["field_label"]
+    return (label + " " + " ".join(field["writing_rules"])).strip()
 
 
 def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
@@ -2364,6 +2431,16 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
     from app.services.company_information_service import search_units
     from app.services.summary_embedding import embed_summary
 
+    first_link = aliased(DocumentParagraphBlock)
+    first_order = (
+        select(func.min(first_link.source_order))
+        .where(
+            first_link.paragraph_id == DocumentParagraph.id,
+            first_link.version_id == DocumentParagraph.version_id,
+        )
+        .correlate(DocumentParagraph)
+        .scalar_subquery()
+    )
     ctx = state["context"]
     model = os.getenv("SUMMARY_EMBEDDING_MODEL", "bge-m3:latest")
     _, _, _, chunking_signature = paragraph_settings()
@@ -2419,7 +2496,9 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                 )
                 .join(
                     DocumentParagraphBlock,
-                    DocumentParagraphBlock.paragraph_id == DocumentParagraph.id,
+                    (DocumentParagraphBlock.paragraph_id == DocumentParagraph.id)
+                    & (DocumentParagraphBlock.version_id == DocumentParagraph.version_id)
+                    & (DocumentParagraphBlock.source_order == first_order),
                 )
                 .join(
                     DocumentBlock, DocumentBlock.id == DocumentParagraphBlock.block_id

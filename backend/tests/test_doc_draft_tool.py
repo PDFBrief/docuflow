@@ -56,7 +56,7 @@ class FormFieldExtractionTests(unittest.TestCase):
                     "page_number": 1,
                     "content": "회사명: 가나다 주식회사",
                     "table_data": None,
-                    "source_locator": {},
+                    "source_locator": {"paragraph_index": 0, "paragraph_path": "docx/paragraph/1"},
                 }
             ],
         }
@@ -1734,6 +1734,16 @@ class DraftGenerationBatchTests(unittest.TestCase):
             })] for index in range(count)],
         }
 
+    def test_evidence_search_uses_local_field_context_instead_of_form_title(self):
+        from app.services.llm.ljh.doc_draft_workflow import _evidence_query
+
+        field = self.fields_state(1)["form_fields"][0]
+        field["field_label"] = "<서식1> > 기업정보 > 기업명"
+        field["label_path"] = ["<서식1>", "기업정보", "기업명"]
+        self.assertEqual(_evidence_query(field), "기업정보 기업명")
+        field["label_path"] = ["담당자 정보", "성명"]
+        self.assertEqual(_evidence_query(field), "담당자 정보 성명")
+
     def test_empty_query_is_skipped_while_other_field_is_searched_and_generated(self):
         from unittest.mock import MagicMock
         from app.services.llm.ljh.doc_draft_workflow import retrieve_evidence_node
@@ -2406,6 +2416,7 @@ class DraftGenerationBatchTests(unittest.TestCase):
         )
 
     def test_file_render_log_reports_positions_values_and_applied_count(self):
+        import hashlib
         from tempfile import TemporaryDirectory
         from unittest.mock import MagicMock
         from app.services.llm.ljh.doc_draft_persistence import create_draft_file_node
@@ -2432,15 +2443,22 @@ class DraftGenerationBatchTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             template = Path(directory) / "application.docx"
             template.write_bytes(b"fixture")
-            with self.assertLogs("app.services.llm.ljh.doc_draft_persistence", level="INFO") as logs, patch(
+            with patch(
                 "app.database.get_session_factory", return_value=lambda: session
             ), patch("app.services.notice_store.storage_path", return_value=template), patch(
                 "app.services.llm.ljh.doc_draft_persistence._require_current_scope",
                 return_value=SimpleNamespace(id=preparation_id),
             ), patch("app.services.llm.ljh.doc_draft_persistence.render_draft_file",
                 return_value=(b"", "", ".docx", "application/test", 0)
-            ):
-                result = create_draft_file_node(self.context, uuid4(), sections)
+            ) as render:
+                with self.assertRaises(ToolFailure) as error:
+                    create_draft_file_node(self.context, uuid4(), sections)
+                self.assertEqual(error.exception.result.error.code, "revision_conflict")
+                render.assert_not_called()
+                version.sha256 = hashlib.sha256(b"fixture").hexdigest()
+                db.get.side_effect = [version, SimpleNamespace()]
+                with self.assertLogs("app.services.llm.ljh.doc_draft_persistence", level="INFO") as logs:
+                    result = create_draft_file_node(self.context, uuid4(), sections)
         self.assertIsNone(result["output_document_id"])
         entry = "\n".join(logs.output)
         self.assertIn("section_count=3 target_count=2 content_count=2", entry)
@@ -4082,6 +4100,132 @@ class FormSlotDraftTests(unittest.TestCase):
             "slot_structure": docx_slot_structures(template)[0],
         }]
         return helper, template
+
+    @unittest.skipUnless(os.getenv("RUN_DB_TESTS") == "1", "Requires local PostgreSQL")
+    def test_pdf_extracted_docx_uses_original_table_coordinates_and_sources(self):
+        import hashlib
+        from tempfile import TemporaryDirectory
+        from docx import Document as DocxDocument
+        from sqlalchemy import insert, select
+        from sqlalchemy.orm import sessionmaker
+        from app.database import get_engine
+        from app.models import (
+            Announcement, Document, DocumentBlock, DocumentVersion, DraftSectionSource, Folder,
+            NativeFormBlock, Preparation, User,
+        )
+        from app.services.llm.ljh.doc_draft_persistence import persist_draft_node
+        from app.services.llm.ljh.doc_draft_workflow import load_selected_form_node
+
+        user, folder, prep, doc_id, version_id = [uuid4() for _ in range(5)]
+        notice = "DOCX_NATIVE_" + uuid4().hex
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        helper.state["context"] = helper.state["context"].model_copy(
+            update={"user_id": user, "announcement_id": notice}
+        )
+        connection = get_engine().connect()
+        transaction = connection.begin()
+        try:
+            with TemporaryDirectory() as directory:
+                root = Path(directory)
+                template = root / "original.docx"
+                document = DocxDocument()
+                for label in ("기업명", "담당자"):
+                    table = document.add_table(rows=1, cols=2)
+                    table.cell(0, 0).text = label
+                document.save(template)
+                original = template.read_bytes()
+                connection.execute(insert(User).values(id=user, username="docx-" + user.hex, password_hash="test"))
+                connection.execute(insert(Announcement).values(id=notice, title="DOCX form test"))
+                root_folder = connection.scalar(
+                    select(Folder.id).where(Folder.owner_id == user, Folder.parent_id.is_(None))
+                )
+                connection.execute(insert(Folder).values(id=folder, owner_id=user, parent_id=root_folder, name="Test"))
+                connection.execute(insert(Preparation).values(id=prep, owner_id=user, folder_id=folder, announcement_id=notice))
+                connection.execute(insert(Document).values(
+                    id=doc_id, owner_id=user, folder_id=folder, preparation_id=prep,
+                    source_type="user_upload", name="original.docx", relative_path="original.docx",
+                ))
+                connection.execute(insert(DocumentVersion).values(
+                    id=version_id, document_id=doc_id, version_number=1,
+                    sha256=hashlib.sha256(original).hexdigest(), storage_key="original.docx",
+                    mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    byte_size=len(original), is_current=True, extraction_status="completed",
+                ))
+                for index, content in enumerate(("기업명 | ", "담당자 | ")):
+                    connection.execute(insert(DocumentBlock).values(
+                        id=uuid4(), version_id=version_id, block_index=index,
+                        block_type="table", page_number=index + 1, content=content,
+                        table_data={"rows": [[content, ""]]},
+                        source_locator={"table_index": 0, "page_number": index + 1},
+                        extraction_method="direct",
+                    ))
+                connection.execute(insert(DocumentBlock).values(
+                    id=uuid4(), version_id=version_id, block_index=2,
+                    block_type="paragraph", page_number=2, content="서명 ____",
+                    source_locator={"paragraph_index": 0, "page_number": 2},
+                    extraction_method="direct",
+                ))
+                factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint", expire_on_commit=False)
+                with patch("app.database.get_session_factory", return_value=factory), patch(
+                    "app.services.llm.ljh.doc_draft_workflow._require_current_scope",
+                    return_value=SimpleNamespace(id=prep, folder_id=folder),
+                ), patch("app.services.document_readiness.completed_embedding_version_ids",
+                    return_value={version_id}
+                ), patch("app.services.notice_store.storage_path", side_effect=lambda key: root / key), patch(
+                    "app.services.llm.ljh.doc_draft_persistence._require_current_scope",
+                    return_value=SimpleNamespace(id=prep, folder_id=folder),
+                ):
+                    state = {"context": helper.state["context"], "form_document_id": doc_id}
+                    loaded = load_selected_form_node(state)
+                    repeated = load_selected_form_node(state)
+                    native = [block for block in loaded["form_blocks"] if block["block_type"] == "table"]
+                    self.assertEqual(len(native), 2)
+                    self.assertEqual([block["source_locator"]["table_index"] for block in native], [0, 1])
+                    self.assertEqual(
+                        [block["native_block_id"] for block in native],
+                        [block["native_block_id"] for block in repeated["form_blocks"] if block["block_type"] == "table"],
+                    )
+                    self.assertEqual(
+                        len(connection.scalars(select(NativeFormBlock).where(NativeFormBlock.version_id == version_id)).all()),
+                        2,
+                    )
+                    helper.state.update(loaded)
+                    extracted = helper.run_extraction([{
+                        "label": "서명", "value_status": "blank", "source_block_indexes": [2],
+                        "target_block_index": 2, "target_marker": "____",
+                    }])
+                    fields = {field["field_label"]: field for field in extracted["form_fields"]}
+                    self.assertIsNone(fields["서명"]["fill_target"])
+                    self.assertEqual(fields["기업명"]["sources"][0].native_block_id, native[0]["native_block_id"])
+                    self.assertEqual(fields["담당자"]["sources"][0].native_block_id, native[1]["native_block_id"])
+                    sections = [
+                        {"field_key": fields[label]["field_key"], "field_label": label,
+                         "position": position, "writing_rules": {}, "content": value,
+                         "value_status": "blank", "fill_target": fields[label]["fill_target"],
+                         "sources": fields[label]["sources"], "missing_information": [], "status": "generated"}
+                        for position, (label, value) in enumerate((("기업명", "가나다"), ("담당자", "홍길동")))
+                    ]
+                    saved = persist_draft_node(helper.state["context"], {
+                        "preparation_id": prep, "selected_form": loaded["selected_form"],
+                        "sections": sections, "missing_information": [],
+                    })
+                    stored_sources = connection.execute(
+                        select(DraftSectionSource).where(DraftSectionSource.version_id == version_id)
+                    ).all()
+                    self.assertEqual(
+                        {source.native_block_id for source in stored_sources},
+                        {block["native_block_id"] for block in native},
+                    )
+                    payload, _, _, _, applied = render_draft_file(template, "Draft", saved["sections"])
+                    rendered = DocxDocument(BytesIO(payload))
+                    self.assertEqual(applied, 2)
+                    self.assertEqual(rendered.tables[0].cell(0, 1).text, "가나다")
+                    self.assertEqual(rendered.tables[1].cell(0, 1).text, "홍길동")
+                    self.assertEqual(template.read_bytes(), original)
+        finally:
+            transaction.rollback()
+            connection.close()
 
     def test_docx_table_slots_skip_the_model_and_fill_choice_placeholder_and_inline(self):
         from tempfile import TemporaryDirectory
