@@ -76,8 +76,8 @@ def resolve_current_document(db, context: AgentContext):
         if exc.status_code == 404:
             raise CompanyInformationUnavailable() from exc
         raise
-    _, digest = snapshot(db, prep)
-    document = available(db, prep, digest)
+    current, digest = snapshot(db, prep)
+    document = available(db, prep, digest, current)
     if document is None:
         raise CompanyInformationUnavailable()
     return str(document.id)
