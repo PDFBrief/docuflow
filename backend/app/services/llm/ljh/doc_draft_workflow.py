@@ -1107,14 +1107,18 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
     slot_fields, slot_blocks = (
         slot_form_fields(blocks, selected) if form_slots_enabled() else ([], set())
     )
+    model_blocks = [block for block in blocks if block["block_index"] not in slot_blocks]
+    if slot_blocks and selected["name"].lower().endswith((".hwp", ".hwpx")):
+        # 한글 파일은 표 칸에만 값을 넣을 수 있습니다. 표 밖 문단에서 뽑은 항목은 파일에 들어가지
+        # 못하고 "위치 특정 못함" 안내만 늘려서(창원 양식: 문단 292개 → 항목 158개, 7분) 건너뜁니다.
+        model_blocks = []
     if slot_blocks:
         log.info(
             "draft_form_slots request_id=%s table_count=%d slot_count=%d targeted_count=%d model_block_count=%d",
             state["context"].request_id, len(slot_blocks), len(slot_fields),
             sum(bool(field["fill_target"]) for field in slot_fields),
-            len(blocks) - len(slot_blocks),
+            len(model_blocks),
         )
-    model_blocks = [block for block in blocks if block["block_index"] not in slot_blocks]
     source_blocks = [_form_prompt_block(block) for block in model_blocks]
     source_by_index = {block["block_index"]: block for block in blocks}
     native_by_location = {

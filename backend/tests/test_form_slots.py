@@ -155,3 +155,12 @@ def test_cell_holding_a_nested_table_is_not_a_slot_and_names_the_nested_table():
              cell(1, 1, "주소"), cell(1, 2)]
     assert labels(find_slots(cells, skip={(0, 2)})) == ["기업 정보 > 주소"]
     assert cell_context(cells, 0, 2, "□ 신청기업") == ["신청기업", "기업 정보", "담당자"]
+
+
+def test_guidance_paragraphs_above_a_table_are_not_used_as_its_title():
+    from app.services.llm.ljh.form_slots import pick_title
+
+    assert pick_title(["Ⅰ. 신청서", "○ 모집공고문 필독사항 및 5.유의사항 내용 확인 필수 ※ 제출시 해당 페이지 삭제"]) == "Ⅰ. 신청서"
+    assert pick_title(["1-1. 개발기술/제품 개요", "※ 요약서는 2쪽 이내로 작성"]) == "1-1. 개발기술/제품 개요"
+    assert pick_title(["추가 증빙 서류를 별도로 요청할 수 있음"]) is None
+    assert pick_title(["□ 신청기업 현황"]) == "신청기업 현황"
