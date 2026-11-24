@@ -502,6 +502,8 @@ def load_selected_form_node(state: DraftWorkflowState) -> dict:
                     )
                 suffix = ".hwpx" if document.name.lower().endswith(".hwpx") else ".hwp"
                 native_tables, skipped = native_form_tables(original, suffix)
+                from .doc_draft_body import body_regions
+                selected_form["body_regions"] = body_regions(original, suffix)
             except (OSError, BadZipFile, ParseError, HwpxError, Hwp5Error, ValueError) as exc:
                 log.exception("draft_native_form_read_failed request_id=%s", context.request_id)
                 raise ToolFailure(
@@ -1170,10 +1172,38 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
         slot_form_fields(blocks, selected) if form_slots_enabled() else ([], set())
     )
     model_blocks = [block for block in blocks if block["block_index"] not in slot_blocks]
-    if slot_blocks and selected["name"].lower().endswith((".hwp", ".hwpx")):
-        # 한글 파일은 표 칸에만 값을 넣을 수 있습니다. 표 밖 문단에서 뽑은 항목은 파일에 들어가지
-        # 못하고 "위치 특정 못함" 안내만 늘려서(창원 양식: 문단 292개 → 항목 158개, 7분) 건너뜁니다.
+    body_warnings = []
+    if (selected["name"].lower().endswith((".hwp", ".hwpx"))
+            and (slot_blocks or (form_slots_enabled() and "body_regions" in selected))):
+        # 표 밖 본문도 원본 XML로 확인한 제목/빈 문단 좌표를 사용합니다.
+        # 모델에게 위치를 추측시키지 않아 목차와 작성요령을 덮어쓰지 않습니다.
         model_blocks = []
+        for region in selected.get("body_regions", []):
+            # 저장 시 문서 접근권한을 검증할 수 있는 실제 본문 블록과 연결합니다.
+            heading_block = next((block for block in blocks
+                if block.get("block_id") and not block.get("native_block_id")
+                and block.get("block_type") != "table"
+                and any(_normalize_text(region["title"]) == _normalize_text(line)
+                        for line in block["content"].splitlines())), None)
+            if heading_block is None:
+                log.warning("draft_body_source_missing request_id=%s heading=%s",
+                            state["context"].request_id, region["title"])
+                body_warnings.append(f"{region['title']}: 원본 본문 출처를 연결하지 못해 자동 작성에서 제외했습니다.")
+                continue
+            slot_fields.append({
+                "field_label": region["title"], "label_path": [region["title"]],
+                "writing_rules": region["rules"], "required": None,
+                "value_status": "blank", "existing_value": None,
+                "fill_target": region["target"],
+                "sources": [ToolSource(
+                    document_id=selected["document_id"], version_id=selected["version_id"],
+                    block_id=heading_block["block_id"], page_number=heading_block.get("page_number"),
+                    source_type="template", excerpt=region["title"],
+                )],
+            })
+        log.info("draft_body_regions request_id=%s detected_count=%d targeted_count=%d",
+                 state["context"].request_id, len(selected.get("body_regions", [])),
+                 sum((f.get("fill_target") or {}).get("kind") == "hancom_body" for f in slot_fields))
     if slot_blocks:
         log.info(
             "draft_form_slots request_id=%s table_count=%d slot_count=%d targeted_count=%d model_block_count=%d",
@@ -1208,7 +1238,7 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
     extracted_fields: list[ParsedFormField] = []
     discarded_fields: list[ParsedFormField] = []
     blocked_indexes: set[int] = set()
-    extraction_warnings: list[str] = list(state.get("form_load_warnings", []))
+    extraction_warnings: list[str] = [*state.get("form_load_warnings", []), *body_warnings]
     retry_fields: dict[str, list[ParsedFormField]] = {}
     retry_kinds: dict[str, str] = {}
     blocked_rows: set[tuple[int, int]] = set()
@@ -2924,6 +2954,8 @@ def _field_location_text(field: FormFieldState) -> str:
         parts.append(f"'{target['marker']}' 표시 자리")
     elif target.get("kind") == "pdf_acro_field":
         parts.append(f"입력란 '{target['name']}'")
+    elif target.get("kind") == "hancom_body":
+        parts.append(f"'{target['heading_text']}' 제목 아래 본문")
     else:
         parts.append("입력 칸 위치 미확인")
     return ", ".join(parts)
