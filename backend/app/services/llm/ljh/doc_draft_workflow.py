@@ -1217,7 +1217,7 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
                 "num_ctx": llm.context,
                 "num_gpu": llm.gpu_layers,
                 "num_predict": output_limit,
-                "temperature": 0,
+                "temperature": 0.1,
             },
         }
         writable_count = sum(len(_native_writable_in_fragment(block)) for block in chunk)
@@ -2552,7 +2552,7 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                     "num_ctx": llm.context,
                     "num_gpu": llm.gpu_layers,
                     "num_predict": output_limit,
-                    "temperature": 0,
+                    "temperature": 0.1,
                 },
             }
             try:
