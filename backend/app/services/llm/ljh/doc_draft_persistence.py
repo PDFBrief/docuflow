@@ -122,7 +122,7 @@ def persist_draft_node(context: AgentContext, result: DraftWorkflowState) -> dic
                         "출처 위치가 없어 초안을 안전하게 저장할 수 없습니다.",
                     )
                 if source.native_block_id is not None and source.source_type != "template":
-                    raise ToolFailure("permission_denied", "한글 원본 좌표는 신청서 출처로만 사용할 수 있습니다.")
+                    raise ToolFailure("permission_denied", "원본 표 좌표는 신청서 출처로만 사용할 수 있습니다.")
                 block_model = NativeFormBlock if source.native_block_id else DocumentBlock
                 block_id = source.native_block_id or source.block_id
                 source_row = db.execute(
@@ -317,7 +317,7 @@ def create_draft_file_node(
         form_version_id = form_version.id
         form_checksum = form_version.sha256
 
-    if template_path.suffix.lower() in {".hwp", ".hwpx"} and (
+    if template_path.suffix.lower() in {".docx", ".hwp", ".hwpx"} and (
         hashlib.sha256(template_path.read_bytes()).hexdigest() != form_checksum
     ):
         raise ToolFailure("revision_conflict", "신청서 원본이 저장된 버전과 일치하지 않습니다.")

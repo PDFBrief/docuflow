@@ -114,6 +114,10 @@ def test_choice_answers_are_matched_to_options_and_marked():
     assert chosen_options("중국, 러시아·CIS", options) == ["중국", "러시아·CIS"]
     assert chosen_options("미국", options) is None
     assert mark_options("□ 중 국 □ 일 본", ["중국"]) == ("■ 중 국 □ 일 본", 1)
+    options = ["체험형 (공예, 가공, 만들기 등)", "교육(원데이 클래스 등)"]
+    assert chosen_options(options[0], options) == [options[0]]
+    assert chosen_options(f"{options[0]}, 교육", options) == options
+    assert chosen_options(f"{options[0]}, 없는선택지", options) is None
 
 
 def test_filled_squares_are_bullets_not_checkboxes():
@@ -121,6 +125,8 @@ def test_filled_squares_are_bullets_not_checkboxes():
     assert classify_cell("▣ 신청방법 : 해당 항목에 표기") != "option"
     # 상자 앞에 긴 안내문이 있는 칸은 선택 칸이 아닙니다.
     assert classify_cell("기술분야는 아래 중에서 해당하는 것을 모두 고르세요 □ 기계 □ 전기") != "choice"
+    assert classify_cell("※ 물품구매내역서 필수이며 구매내역과 활용방안을 포함합니다.\n① 영수증과 활용 결과를 보관합니다.") == "note"
+    assert classify_cell("*선정결과 전송 예정") == "placeholder"
 
 
 def test_empty_boxes_take_their_name_from_the_neighbouring_label():
@@ -139,6 +145,13 @@ def test_empty_boxes_take_their_name_from_the_neighbouring_label():
 def test_full_width_blank_row_is_not_named_after_a_narrow_header_above():
     cells = [cell(0, 0, "이메일"), cell(0, 1), cell(1, 0, column_span=2)]
     assert labels(find_slots(cells)) == ["이메일"]
+
+
+def test_form_number_heading_spacer_is_not_an_input_slot():
+    for form_number in ("서식1", "서식 2", "서식3"):
+        cells = [cell(0, 0, form_number), cell(0, 1), cell(0, 2, "참가 신청서")]
+        assert find_slots(cells) == []
+    assert labels(find_slots([cell(0, 0, "기업명"), cell(0, 1), cell(0, 2, "대표자")])) == ["기업명"]
 
 
 def test_cell_holding_a_nested_table_is_not_a_slot_and_names_the_nested_table():
