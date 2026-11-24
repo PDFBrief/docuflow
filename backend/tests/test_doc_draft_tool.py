@@ -4423,3 +4423,46 @@ class FormSlotDraftTests(unittest.TestCase):
         money = {"field_label": "사업비 (단위 : 천원) > 현금(라)", "label_path": [], "writing_rules": []}
         self.assertTrue(_grounded_content(money, "20,000", [source], ""))
         self.assertFalse(_grounded_content(money, "20", [source], ""))
+
+    def test_slot_values_written_in_company_prose_are_grounded_by_nearby_label_words(self):
+        # 회사 자료는 "기관명: …"이 아니라 문장으로 씁니다. 값 앞뒤 토막의 낱말로 자리를 확인합니다.
+        from app.services.llm.ljh.doc_draft_workflow import _grounded_content
+
+        texts = [
+            "주식회사 가온메디모듈 / 시작품 연구개발 지원 / 2026.11.20",
+            "가온메디모듈은 2020년 3월 설립하고 2021년 6월부터 창원시 성산구 소재 본사·공장을 운영한다.\n"
+            "상시근로자는 12명, 연구개발인력은 5명이다. 대표는 김하린, 과제책임자는 정규직 개발팀장 이도현으로 설정한다.",
+            "시지원금 50백만원, 민간현금 20백만원, 총사업비 70백만원으로 계획한다.",
+        ]
+        sources = [ToolSource(document_id=uuid4(), version_id=uuid4(), source_type="applicant", excerpt=text)
+                   for text in texts]
+
+        def field(*path, kind="blank", options=()):
+            return {"field_label": " > ".join(path), "label_path": list(path), "writing_rules": [],
+                    "fill_target": {"slot_kind": kind, "options": list(options)}}
+
+        money = ("사업비 (단위 : 천원)",)
+        accepted = [
+            (field("주관기관", "기관명"), "주식회사 가온메디모듈"),
+            (field("주관기관", "설립년월일", kind="placeholder"), "2020. 03."),
+            (field("주관기관", "상시근로자수(명)"), "12"),
+            (field("주관기관", "대표자 성명"), "김하린"),
+            (field("과제책임자", "성명"), "이도현"),
+            (field("과제책임자", "직위"), "개발팀장"),
+            (field(*money, "시 지원금액(나)", "선정금액"), "50,000"),
+            (field(*money, "민간(기업) 부담금액", "현금(라)"), "20,000"),
+            (field("지원 신청·분야", "제품개발", kind="choice",
+                   options=("시작품 연구개발 지원", "고도화 연구개발 지원")), "시작품 연구개발 지원"),
+        ]
+        rejected = [
+            (field("주관기관", "대표자 성명"), "이도현"),
+            (field("과제책임자", "성명"), "김하린"),
+            (field("주관기관", "상시근로자수(명)"), "5"),
+            (field(*money, "시 지원금액(나)", "선정금액"), "20,000"),
+            (field("지원 신청·분야", "제품개발", kind="choice",
+                   options=("시작품 연구개발 지원", "고도화 연구개발 지원")), "고도화 연구개발 지원"),
+        ]
+        for item, value in accepted:
+            self.assertTrue(_grounded_content(item, value, sources, ""), (item["field_label"], value))
+        for item, value in rejected:
+            self.assertFalse(_grounded_content(item, value, sources, ""), (item["field_label"], value))
