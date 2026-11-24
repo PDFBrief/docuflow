@@ -1955,6 +1955,119 @@ class DraftGenerationBatchTests(unittest.TestCase):
         self.assertEqual(rendered.tables[0].cell(0, 1).text, address)
         self.assertEqual(rendered.tables[0].cell(1, 1).text, narrative)
 
+    def test_wrong_values_are_recovered_from_unambiguous_labeled_sources(self):
+        from docx import Document as DocxDocument
+        from tempfile import TemporaryDirectory
+
+        state = self.fields_state(4)
+        choices = ["온라인", "오프라인"]
+        cases = [
+            ("법인등록번호", "505-86-00000", "사업자등록번호"),
+            ("홈페이지", "구운 곡물스낵", "주요 생산품"),
+            ("소재지", "부산광역시", "주소"),
+            ("희망 입점 채널", "오프라인", "희망 입점 채널"),
+        ]
+        excerpt = (
+            "사업자등록번호 / 법인등록번호 | 505-86-00000 / 175111-0000000\n"
+            "주요 생산품 | 구운 곡물스낵\n홈페이지 | https://example.com\n주소 | 부산광역시\n"
+            "희망 입점 채널 | 온라인 ☑ / 오프라인 ☑"
+        )
+        for index, (label, _, _) in enumerate(cases):
+            field = state["form_fields"][index]
+            field["field_label"] = label
+            field["fill_target"] = {
+                "kind": "table_cell", "row": index, "column": 1,
+                "source_locator": {"table_index": 0},
+            }
+            if label == "희망 입점 채널":
+                field["fill_target"].update(slot_kind="choice", options=choices, cells=[])
+            state["field_evidence"][index] = [self.source.model_copy(update={
+                "source_type": "applicant", "excerpt": excerpt,
+            })]
+        by_label = {label: (value, evidence_label) for label, value, evidence_label in cases}
+        real_client = httpx.Client
+
+        def respond(request):
+            payload = json.loads(request.content)
+            fields = json.loads(payload["messages"][1]["content"])["fields"]
+            return httpx.Response(200, json={"done": True, "message": {
+                "content": json.dumps({"sections": [
+                    {"content": by_label[field["label"]][0],
+                     "evidence_label": by_label[field["label"]][1], "evidence_indexes": [0]}
+                    for field in fields
+                ]}, ensure_ascii=False),
+            }})
+
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="INFO") as logs, patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+        ):
+            sections = generate_grounded_sections_node(state)["sections"]
+        self.assertEqual([bool(section["fill_target"]) for section in sections], [True, True, True, False])
+        self.assertEqual([section["status"] for section in sections], [
+            "generated", "generated", "generated", "needs_input",
+        ])
+        recoveries = [record.getMessage() for record in logs.records
+                      if "draft_diagnostic_recovery" in record.getMessage()]
+        self.assertEqual(len(recoveries), 2)
+        first = json.loads(recoveries[0].split(" data=", 1)[1])
+        self.assertEqual(first["proposed_value"], "505-86-00000")
+        self.assertEqual(first["recovered_value"], "175111-0000000")
+        self.assertEqual(first["evidence_indexes"], [0])
+        with TemporaryDirectory() as directory:
+            template = Path(directory) / "application.docx"
+            document = DocxDocument()
+            document.add_table(rows=4, cols=2)
+            document.save(template)
+            serialized = [
+                {**section, "sources": [source.model_dump(mode="json") for source in section["sources"]]}
+                for section in sections
+            ]
+            data, _, _, _, applied = render_draft_file(template, "Draft", serialized)
+        table = DocxDocument(BytesIO(data)).tables[0]
+        self.assertEqual(applied, 3)
+        self.assertEqual([table.cell(row, 1).text for row in range(4)], [
+            "175111-0000000", "https://example.com", "부산광역시", "",
+        ])
+
+    def test_recovery_keeps_conflicts_and_explicit_missing_information_for_review(self):
+        state = self.fields_state(2)
+        state["form_fields"][0]["field_label"] = "기업명"
+        state["form_fields"][1]["field_label"] = "법인등록번호"
+        state["field_evidence"] = [
+            [self.source.model_copy(update={"source_type": "applicant", "excerpt": text})
+             for text in ("기업명 | 가나다", "기업명 | 다른회사")],
+            [self.source.model_copy(update={
+                "source_type": "applicant", "excerpt": "법인등록번호 | 175111-0000000",
+            })],
+        ]
+        answers = {
+            "기업명": {"content": "없는회사", "evidence_indexes": [0]},
+            "법인등록번호": {
+                "content": "", "evidence_indexes": [], "missing_information": ["직접 확인 필요"],
+            },
+        }
+        real_client = httpx.Client
+
+        def respond(request):
+            payload = json.loads(request.content)
+            fields = json.loads(payload["messages"][1]["content"])["fields"]
+            return httpx.Response(200, json={"done": True, "message": {
+                "content": json.dumps({"sections": [answers[field["label"]] for field in fields]}),
+            }})
+
+        with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+        ):
+            sections = generate_grounded_sections_node(state)["sections"]
+        self.assertIsNone(sections[0]["fill_target"])
+        self.assertEqual(sections[0]["status"], "needs_input")
+        self.assertEqual(sections[1]["content"], "")
+        self.assertIn("직접 확인 필요", sections[1]["missing_information"])
+
     def test_missing_location_and_information_have_separate_review_categories(self):
         state = self.fields_state(1)
         state["form_fields"][0]["fill_target"] = None
@@ -2020,14 +2133,18 @@ class DraftGenerationBatchTests(unittest.TestCase):
         ):
             sections = generate_grounded_sections_node(state)["sections"]
 
-        # 앞의 두 항목만 검증을 통과해 파일 위치가 유지됩니다.
+        # 항목명과 근거 라벨의 안전한 유의어는 모델 라벨이 없어도 통과합니다.
         self.assertEqual([section["content"] for section in sections][:2], [
             "부산광역시 가람구 샘빛로 42", "가공식품",
         ])
         self.assertTrue(all(section["fill_target"] for section in sections[:2]))
-        # 잘린 값, 다른 라벨(담당자)의 값, 라벨이 다른 값, 공고문 근거는 탈락합니다.
+        self.assertIsNotNone(sections[4]["fill_target"])
+        # 잘린 값은 원문에서 완전한 값으로 복구합니다.
+        self.assertEqual(sections[2]["content"], "부산광역시 가람구 샘빛로 42")
+        self.assertIsNotNone(sections[2]["fill_target"])
+        # 다른 라벨(담당자)의 값과 공고문 근거는 탈락합니다.
         # 탈락한 내용은 사용자가 확인할 수 있게 DB에 남지만 파일 위치는 비워 파일에는 넣지 않습니다.
-        for section in sections[2:]:
+        for section in (sections[3], sections[5]):
             self.assertEqual(section["review_items"][0]["category"], "evidence")
             self.assertIsNone(section["fill_target"])
             self.assertEqual(section["status"], "needs_input")
@@ -2746,6 +2863,7 @@ class DraftExtractionWarningTests(unittest.TestCase):
 
 
 class NativeHancomCoordinatesTests(unittest.TestCase):
+    @patch.dict(os.environ, {"DRAFT_FORM_SLOTS": "0"})
     def test_header_coordinates_resolve_to_unambiguous_blank_cells_below(self):
         from hwpx import HwpxDocument
         from app.services.llm.ljh.doc_draft_hancom import native_form_tables
@@ -2893,8 +3011,7 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
         self.assertTrue(all(row >= 1 for row, _ in fragment["writable_cells"]))
         self.assertNotIn("_native_cells", fragment)
 
-    def test_grounding_accepts_values_found_in_evidence_without_matching_label(self):
-        # 근거 원문은 양식 항목명과 다르게 적혀 있어도, 쓴 값이 근거 안에 그대로 있으면 통과합니다.
+    def test_grounding_requires_values_to_match_the_form_field(self):
         from app.services.llm.ljh.doc_draft_workflow import _grounded_content
 
         def source(text):
@@ -2908,8 +3025,8 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
         )]
         value_field = {"field_label": "대표자", "writing_rules": []}
         self.assertTrue(_grounded_content(value_field, "이서진", evidence, ""))
-        self.assertTrue(_grounded_content(value_field, "2,400,000,000", evidence, ""))
-        self.assertTrue(_grounded_content(value_field, "9025.19", evidence, ""))
+        self.assertFalse(_grounded_content(value_field, "2,400,000,000", evidence, ""))
+        self.assertFalse(_grounded_content(value_field, "9025.19", evidence, ""))
         # 설명을 덧붙인 값, 근거에 없는 값, 다른 숫자의 일부는 탈락합니다.
         self.assertFalse(_grounded_content(value_field, "이서진이라는 근거가 있습니다", evidence, ""))
         self.assertFalse(_grounded_content(value_field, "김철수", evidence, ""))
@@ -2923,12 +3040,12 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
         evidence = [ToolSource(
             document_id=uuid4(), version_id=uuid4(), source_type="applicant",
             excerpt=("주식회사 솔여울계측 | 2019년 설립 | 중소기업 | 제조업. 대표자는 이\n"
-                     "서진이며 해외영업팀장 정유림이 사업을 담당한다. 희망시장 선택은 유럽이며\n"
+                     "서진이며 해외영업팀장 정유림이 사업을 담당한다.\n수출 희망 시장: 유럽\n"
                      "수출 희망 시장 조사를 진행한다."),
         )]
         value_field = {"field_label": "대표자", "writing_rules": []}
         self.assertTrue(_grounded_content(value_field, "이서진", evidence, ""))
-        self.assertTrue(_grounded_content(value_field, "정유림", evidence, ""))
+        self.assertFalse(_grounded_content(value_field, "정유림", evidence, ""))
         # 항목명을 그대로 쓴 내용은 근거에 같은 글자가 있어도 탈락합니다.
         echo_field = {"field_label": "수출 희망 시장", "writing_rules": ["희망 시장을 기재"]}
         self.assertFalse(_grounded_content(echo_field, "수출 희망 시장", evidence, ""))
@@ -2942,7 +3059,7 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
 
         evidence = [ToolSource(
             document_id=uuid4(), version_id=uuid4(), source_type="company",
-            excerpt=("희망시장 선택은 유럽이며 우선 진출국은 독일이다. 기존 아시아 유통망에 더해 "
+            excerpt=("수출 필요성: 희망시장 선택은 유럽이며 우선 진출국은 독일이다. 기존 아시아 유통망에 더해 "
                      "독일 계측기 전문 유통사를 확보하려 한다. 1년 내 유럽 매출 30,000달러를 목표로 한다."),
         )]
         sentence_field = {"field_label": "수출 필요성", "writing_rules": ["진출 희망 지역을 기재"]}
@@ -2960,6 +3077,71 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
         ))
         self.assertFalse(_grounded_content(
             sentence_field, "북미 반도체 장비 시장의 급성장에 대응하기 위해 진출합니다.", evidence, "",
+        ))
+
+    def test_grounding_rejects_mismatched_labels_and_incomplete_choices(self):
+        from app.services.llm.ljh.doc_draft_workflow import _grounded_content
+
+        evidence = [ToolSource(
+            document_id=uuid4(), version_id=uuid4(), source_type="applicant",
+            excerpt=(
+                "사업자등록번호 / 법인등록번호 | 505-86-00000 / 175111-0000000\n"
+                "주요 생산품 | 구운 곡물스낵\n"
+                "홈페이지 | https://example.com\n"
+                "희망 입점 채널 | 온라인 ☑ / 오프라인 ☑"
+            ),
+        )]
+        legal = {"field_label": "법인등록번호", "writing_rules": []}
+        homepage = {"field_label": "홈페이지", "writing_rules": []}
+        choice = {
+            "field_label": "희망 입점 채널",
+            "writing_rules": [],
+            "fill_target": {"slot_kind": "choice", "options": ["온라인", "오프라인"]},
+        }
+        self.assertFalse(_grounded_content(legal, "505-86-00000", evidence, "사업자등록번호"))
+        self.assertTrue(_grounded_content(legal, "175111-0000000", evidence, "법인등록번호"))
+        self.assertFalse(_grounded_content(homepage, "구운 곡물스낵", evidence, "주요 생산품"))
+        self.assertTrue(_grounded_content(homepage, "https://example.com", evidence, "홈페이지"))
+        self.assertFalse(_grounded_content(choice, "오프라인", evidence, "희망 입점 채널"))
+        self.assertTrue(_grounded_content(choice, "온라인, 오프라인", evidence, "희망 입점 채널"))
+        prefix = "홈페이지 | https://example."
+        value = "https://example." + "x" * (500 - len(prefix))
+        truncated = evidence[0].model_copy(update={"excerpt": "홈페이지 | " + value})
+        self.assertEqual(len(truncated.excerpt), 500)
+        self.assertFalse(_grounded_content(homepage, value, [truncated], "홈페이지"))
+        prose = evidence[0].model_copy(update={"excerpt": "홈페이지 https://example.com"})
+        self.assertFalse(_grounded_content(homepage, "https://example", [prose], "홈페이지"))
+
+    def test_recovery_requires_unambiguous_complete_labeled_values(self):
+        from app.services.llm.ljh.doc_draft_workflow import _recover_labeled_value
+
+        def source(excerpt):
+            return ToolSource(document_id=uuid4(), version_id=uuid4(),
+                              source_type="applicant", excerpt=excerpt)
+
+        field = {
+            "field_label": "기업명", "writing_rules": [],
+            "fill_target": {"kind": "table_cell"},
+        }
+        same = [source("기업명 | 가나다"), source("회사명: 가나다")]
+        self.assertEqual(_recover_labeled_value(field, same), ("가나다", [0, 1]))
+        self.assertIsNone(_recover_labeled_value(field, [*same, source("기업명 | 다른회사")]))
+        self.assertIsNone(_recover_labeled_value(field, [source("기업명 | 가나다\n회사명 | 다른회사")]))
+        self.assertIsNone(_recover_labeled_value(field, [source("담당자 | 가나다")]))
+        self.assertIsNone(_recover_labeled_value({**field, "fill_target": None}, same))
+        self.assertIsNone(_recover_labeled_value({
+            **field, "fill_target": {"slot_kind": "choice", "options": ["가나다"]},
+        }, same))
+        birthday = {**field, "field_label": "대표자생년월일"}
+        self.assertEqual(_recover_labeled_value(
+            birthday, [source("대표자명 / 생년월일 | 최은서 / 1984. 07. 19.")],
+        ), ("1984. 07. 19.", [0]))
+        self.assertIsNone(_recover_labeled_value(
+            birthday, [source("담당자명 / 생년월일 | 최은서 / 1984. 07. 19.")],
+        ))
+        website = {**field, "field_label": "홈페이지"}
+        self.assertIsNone(_recover_labeled_value(
+            website, [source("홈페이지 | https://example.")],
         ))
 
     def test_hierarchical_label_uses_leaf_for_exact_evidence_check(self):
@@ -3944,7 +4126,7 @@ class FormSlotDraftTests(unittest.TestCase):
 
     def test_choice_answer_outside_the_options_is_kept_but_not_written_to_the_file(self):
         source = ToolSource(document_id=uuid4(), version_id=uuid4(), page_number=1,
-                            excerpt="당사는 중소기업이며 사회적기업 인증을 받았다.",
+                            excerpt="기업구분: 중소기업\n인증: 사회적기업",
                             source_type="applicant")
         field = {
             "field_key": "field_001", "field_label": "기업구분", "label_path": ["기업구분"],

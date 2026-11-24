@@ -19,6 +19,7 @@ from .doc_draft_slots import (
     slot_content_problem,
     slot_form_fields,
 )
+from .form_slots import chosen_options
 from .doc_draft_models import (
     DraftReviewItem,
     DraftWorkflowState,
@@ -2136,36 +2137,72 @@ def _contains_value(text: str, value: str) -> bool:
 
 # "라벨: 값"처럼 콜론으로 이어진 항목입니다. 값은 다음 구분자(| ;)나 줄 끝까지입니다.
 _LABELED_VALUE = re.compile(r"([^:：|;\n]+?)\s*[:：]\s*([^|;\n]*)")
+_FIELD_ALIASES = (
+    frozenset(("회사명", "기업명", "업체명")),
+    frozenset(("주소", "소재지")),
+    frozenset(("대표자", "대표자명", "대표이사")),
+    frozenset(("설립일", "설립연월일")),
+    frozenset(("생산품", "주요생산품", "대표생산품")),
+    frozenset(("전화", "전화번호")),
+)
+_RECOVERABLE_FIELDS = frozenset((
+    "회사명", "기업명", "업체명", "대표자", "대표자명", "대표이사",
+    "대표자생년월일", "사업자등록번호", "법인등록번호", "설립일", "설립연월일",
+    "주소", "소재지", "업태", "종목", "생산품", "주요생산품", "대표생산품", "홈페이지",
+))
 
 
-def _short_value_grounded(text: str, value: str, labels: set[str]) -> bool:
-    """짧은 값이 근거 원문에 있는지 봅니다.
+def _label_key(text: str) -> str:
+    return re.sub(r"[^0-9a-z가-힣]", "", _normalize_text(text))
 
-    - 문장 안에 있는 값("대표자는 이서진이며")은 그대로 인정합니다.
-    - "라벨: 값" 형태의 항목에 있는 값은 기존 규칙을 유지합니다. 라벨이 모델이 밝힌
-      근거 라벨이나 양식 항목명과 같아야 하고(다른 사람·다른 항목의 값을 막음),
-      값이 그 항목 전체여야 합니다(잘린 주소 등을 막음).
-    """
-    labeled_spans = []
-    for match in _LABELED_VALUE.finditer(text):
-        label = re.sub(r"\s+", "", match.group(1))
-        labeled_spans.append((match.start(2), match.end(2), label, match.group(2).strip()))
-    seen_in_line = False
-    for found in _value_matches(text, value):
-        seen_in_line = True
-        span = next(
-            (item for item in labeled_spans if item[0] <= found.start() < item[1]), None
+
+def _field_names(field: FormFieldState) -> set[str]:
+    name = _label_key((field.get("label_path") or [field["field_label"]])[-1])
+    return next((set(group) for group in _FIELD_ALIASES if name in group), {name})
+
+
+def _matching_field_values(text: str, names: set[str]) -> list[str]:
+    values = []
+
+    def add(label: str, content: str) -> None:
+        labels = label.split("/")
+        if len(labels) == 1:
+            if _label_key(label) in names:
+                values.append(content.strip())
+            return
+        parts = content.split("/")
+        if len(labels) == len(parts):
+            for index, (name, part) in enumerate(zip(labels, parts)):
+                key = _label_key(name)
+                representative_birth = (
+                    key == "생년월일" and index > 0
+                    and _label_key(labels[index - 1]) in {"대표자", "대표자명", "대표이사"}
+                    and "대표자생년월일" in names
+                )
+                if key in names or representative_birth:
+                    values.append(part.strip())
+
+    for line in text.splitlines():
+        for match in _LABELED_VALUE.finditer(line):
+            add(match.group(1), match.group(2))
+        parts = line.split("|")
+        for label, content in zip(parts, parts[1:]):
+            add(label, content)
+    return values
+
+
+def _prose_value_grounded(text: str, value: str, names: set[str]) -> bool:
+    for name in names:
+        if not name:
+            continue
+        pattern = (
+            r"(?<![0-9a-z가-힣])" + r"\s*".join(map(re.escape, name))
+            + r"(?:은|는|이|가)?\s+" + re.escape(value)
+            + r"(?![0-9a-z])(?![-.,/][0-9a-z])"
         )
-        if span is None:
+        if any(re.search(pattern, variant) for variant in (text, *_joined_variants(text))):
             return True
-        _, _, label, whole = span
-        if any(label.endswith(name) for name in labels) and whole == value:
-            return True
-    if seen_in_line:
-        return False
-    # PDF는 낱말 중간에서 줄이 바뀝니다("대표자는 이⏎서진이며"). 한 줄에서 찾지 못한 값만
-    # 줄을 이어 붙인 원문에서 다시 찾습니다(붙여서, 또는 공백으로 이어서).
-    return any(_contains_value(joined, value) for joined in _joined_variants(text))
+    return False
 
 
 def _joined_variants(text: str) -> tuple[str, str]:
@@ -2202,38 +2239,50 @@ def _echoes_label(field: FormFieldState, value: str) -> bool:
 
 
 def _grounded_content(
-    field: FormFieldState, content: str, sources: list[ToolSource], evidence_label: str
+    field: FormFieldState, content: str, sources: list[ToolSource], _: str
 ) -> bool:
-    """모델이 쓴 내용이 모델이 고른 근거에서 왔는지 확인합니다.
-
-    예전에는 근거 원문 한 줄(앞 300자)에 "항목명 : 값 전체"가 그대로 있어야 통과해서,
-    회사 자료의 표현("대표이사 이서진")이나 문장형 항목은 모두 탈락했습니다.
-    이제 항목명은 비교하지 않고 내용의 종류에 따라 확인합니다.
-    - 짧은 값(이름, 연도, 금액 등): 쓴 값이 근거 원문 안에 그대로 있어야 합니다.
-      설명을 덧붙인 값("이서진이라는 근거가 있습니다")은 원문에 없으므로 탈락합니다.
-      원문이 "라벨: 값" 형태면 라벨과 값 전체가 맞아야 합니다(_short_value_grounded).
-      PDF 줄바꿈으로 값이 끊긴 경우도 찾습니다. 낱말이 4개 미만이면 문장 칸이어도 값으로 봅니다.
-    - 항목명을 그대로 쓴 내용은 탈락합니다.
-    - 문장(수출 필요성 등): 숫자는 모두 근거에 있어야 하고, 주요 낱말의 절반 이상이
-      근거에서 와야 합니다. 지어낸 수치나 근거와 무관한 문장을 막습니다.
-    """
+    """신청 항목에 대응하는 원문에서 값이나 서술을 확인합니다."""
     value = _comparable(content)
     texts = [
-        _comparable(source.excerpt)
+        _comparable(
+            source.excerpt.rpartition("\n")[0]
+            if len(source.excerpt) >= 500 and not source.excerpt.endswith("\n")
+            else source.excerpt
+        )
         for source in sources
         if source.source_type in ("applicant", "company")
     ]
     if not value or not texts or _echoes_label(field, value):
         return False
+    names = _field_names(field)
+    names.discard("")
+    if not names:
+        return False
+    matches = [
+        match for text in texts for match in _matching_field_values(text, names)
+        if match
+    ]
+    target = field.get("fill_target") or {}
+    if target.get("slot_kind") == "choice":
+        options = target.get("options") or []
+        chosen = chosen_options(content, options)
+        if not chosen:
+            return False
+        for match in matches:
+            if re.search(r"[□☐◻]", match):
+                continue
+            marked = re.sub(r"[☑✔✓■]", "", match).replace("/", ",")
+            supported = chosen_options(marked, options)
+            if supported and set(chosen) == set(supported):
+                return True
+        return False
     if _is_short_value(field, value):
-        labels = {
-            re.sub(r"\s+", "", _normalize_text(name))
-            for name in (evidence_label, (field.get("label_path") or [field["field_label"]])[-1])
-            if name and name.strip()
-        }
-        return any(_short_value_grounded(text, value, labels) for text in texts)
+        compact = re.sub(r"\s+", "", value)
+        return any(re.sub(r"\s+", "", match) == compact for match in matches) or any(
+            _prose_value_grounded(text, value, names) for text in texts
+        )
     # 줄바꿈으로 끊긴 숫자·낱말도 찾도록 줄을 이어 붙인 원문도 함께 봅니다.
-    evidence = "\n".join(texts)
+    evidence = "\n".join(matches)
     variants = (evidence, *_joined_variants(evidence))
     if any(
         not any(_contains_value(text, number) for text in variants)
@@ -2249,6 +2298,44 @@ def _grounded_content(
         for word in words
     )
     return found / len(words) >= 0.5
+
+
+def _recover_labeled_value(
+    field: FormFieldState, sources: list[ToolSource]
+) -> tuple[str, list[int]] | None:
+    target = field.get("fill_target") or {}
+    name = _label_key((field.get("label_path") or [field["field_label"]])[-1])
+    if (
+        not target or target.get("slot_kind") == "choice"
+        or name not in _RECOVERABLE_FIELDS
+    ):
+        return None
+    names = _field_names(field)
+    candidates: dict[str, tuple[str, list[int]]] = {}
+    for index, source in enumerate(sources):
+        if source.source_type not in ("applicant", "company"):
+            continue
+        excerpt = source.excerpt
+        if len(excerpt) >= 500 and not excerpt.endswith("\n"):
+            excerpt = excerpt.rpartition("\n")[0]
+        for value in _matching_field_values(excerpt, names):
+            value = value.strip()
+            if (
+                not value or "\n" in value or len(value) > 200
+                or (":" in value and not value.casefold().startswith(("http://", "https://")))
+                or (name == "홈페이지" and value.endswith((".", "/", ":")))
+                or not _is_short_value(field, _comparable(value))
+                or not _grounded_content(field, value, [source], "")
+            ):
+                continue
+            key = re.sub(r"\s+", "", _comparable(value))
+            if key not in candidates:
+                candidates[key] = (value, [])
+            if index not in candidates[key][1]:
+                candidates[key][1].append(index)
+    if len(candidates) != 1:
+        return None
+    return next(iter(candidates.values()))
 
 
 def _evidence_query(field: FormFieldState) -> str:
@@ -2877,6 +2964,28 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                 {"category": "information", "message": message}
                 for message in item.missing_information
             )
+            if (
+                field["value_status"] != "filled"
+                and not item.missing_information
+                and (
+                    not item.content.strip()
+                    or not _grounded_content(field, item.content, used, item.evidence_label)
+                )
+            ):
+                recovered = _recover_labeled_value(field, sources)
+                if recovered:
+                    value, indexes = recovered
+                    log.info(
+                        "draft_diagnostic_recovery request_id=%s field_position=%d data=%s",
+                        state["context"].request_id, index,
+                        json.dumps({
+                            "proposed_value": item.content,
+                            "recovered_value": value,
+                            "evidence_indexes": indexes,
+                        }, ensure_ascii=False),
+                    )
+                    item = item.model_copy(update={"content": value, "evidence_indexes": indexes})
+                    used = [sources[i] for i in indexes]
             # 선택 자리는 선택지 중에서 골랐는지 먼저 봅니다.
             problem = (
                 slot_content_problem(field, item.content)

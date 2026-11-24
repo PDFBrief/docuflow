@@ -65,6 +65,7 @@ _INNER_GUIDE = re.compile(r"\([^()]*(삽입|기입|기재|작성)[^()]*\)")
 _LABEL_MARKS = re.compile(r"[*＊⁑※]+$")
 # 빈칸 바로 뒤의 단위("(   )건", "    %")
 _UNIT_AFTER = re.compile(r"[ \t]*(%|건|원|명|개|년|월|일|세|달러|만원|천원|백만원)")
+_FORM_NUMBER = re.compile(r"^서식\s*\d+$")
 
 
 def _clean(text: str) -> str:
@@ -403,6 +404,15 @@ def find_slots(cells: list[Cell], title: str | list[str] | None = None,
         left = grid.get((cell["row"], cell["column"] - 1))
         if kind == "blank" and left is not None and kinds[_key(left)] == "option":
             continue  # 선택지 줄 끝의 남는 빈 칸
+        right = grid.get((cell["row"], cell["column"] + cell["column_span"]))
+        if (
+            kind == "blank" and left is not None and right is not None
+            and _FORM_NUMBER.fullmatch(_clean(left["text"]))
+            and _clean(right["text"])
+            and len({_key(c) for c in cells if c["row"] == cell["row"]}) == 3
+            and len({c["row"] for c in cells}) == 1
+        ):
+            continue
         path = [*heading, *_cell_path(cell, grid, kinds)]
         if kind == "placeholder" and _PHONE_PREFIX.match(cell["text"] or ""):
             path.append("전화번호")

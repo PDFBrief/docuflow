@@ -141,6 +141,13 @@ def test_full_width_blank_row_is_not_named_after_a_narrow_header_above():
     assert labels(find_slots(cells)) == ["이메일"]
 
 
+def test_form_number_heading_spacer_is_not_an_input_slot():
+    for form_number in ("서식1", "서식 2", "서식3"):
+        cells = [cell(0, 0, form_number), cell(0, 1), cell(0, 2, "참가 신청서")]
+        assert find_slots(cells) == []
+    assert labels(find_slots([cell(0, 0, "기업명"), cell(0, 1), cell(0, 2, "대표자")])) == ["기업명"]
+
+
 def test_cell_holding_a_nested_table_is_not_a_slot_and_names_the_nested_table():
     from app.services.llm.ljh.form_slots import cell_context
 
