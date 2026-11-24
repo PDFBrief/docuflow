@@ -477,6 +477,9 @@ def _render_pdf_filled(
 
 def render_draft_file(template_path: Path, title: str, sections: list[dict]):
     """원본 양식에서 확인된 빈칸만 채웁니다. 뒤에 새 페이지를 덧붙이지 않습니다."""
+    # 이전 초안은 상태가 없으므로 기존 동작을 유지합니다. 새 초안은 검증 결과로 차단합니다.
+    sections = [section if section.get('status') == 'user_edited' or section.get('verification_status') in (None, 'passed', 'user_edited')
+                else {**section, 'fill_target': None} for section in sections]
     suffix = template_path.suffix.lower()
     renderers = {
         ".docx": _render_docx_filled,
