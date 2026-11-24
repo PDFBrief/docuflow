@@ -43,6 +43,8 @@ export type CompanyInformationStatus = {
   readyForDraft: boolean
   availableDocumentId?: string | null
   stale: boolean
+  /** Uploads added after the A that drafts use; that A stays usable, these files are not in it. */
+  unreflectedUploads?: string[]
   unitCount: number
   verificationCounts?: { verified: number; pending: number; rejected: number } | null
   reviewItems?: unknown[]

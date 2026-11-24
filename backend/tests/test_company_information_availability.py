@@ -82,6 +82,37 @@ def test_old_snapshot_empty_a_and_other_scopes_are_excluded(scope):
         assert svc.available(db, SimpleNamespace(**scope_values), "current") is None
 
 
+def _snapshot(company, notice=(("notice-doc", "notice-v1"),), recipe="recipe-1"):
+    return {"company": [{"document_id": d, "version_id": v, "name": n} for d, v, n in company],
+            "notice": [{"document_id": d, "version_id": v, "name": "공고문"} for d, v in notice],
+            "recipe": recipe, "model": "bge-m3"}
+
+
+def test_a_stays_usable_when_uploads_are_only_added(scope):
+    # 초안용 양식처럼 파일이 추가되기만 했다면 기존 A를 계속 쓰고, 추가된 파일은 '반영 안 됨'으로 알린다.
+    db, prep, add = scope
+    built = _snapshot([("company-doc", "v1", "회사소개.pdf")])
+    row = add("ready", digest="old", snapshot=built)
+    current = _snapshot([("company-doc", "v1", "회사소개.pdf"), ("form-doc", "f1", "신청서.docx")])
+    assert svc.available(db, prep, "new", current).id == row.id
+    assert svc.unreflected_uploads(row, current) == ["신청서.docx"]
+    # Without the current snapshot only an exact match is used (previous behaviour).
+    assert svc.available(db, prep, "new") is None
+
+
+@pytest.mark.parametrize("current", [
+    _snapshot([]),                                                   # A의 파일이 삭제됨
+    _snapshot([("company-doc", "v2", "회사소개.pdf")]),              # 같은 파일이 새 버전으로 교체됨
+    _snapshot([("company-doc", "v1", "회사소개.pdf")], notice=(("notice-doc", "notice-v2"),)),  # 공고 첨부 변경
+    _snapshot([("company-doc", "v1", "회사소개.pdf")], recipe="recipe-2"),  # 생성 방식 변경
+])
+def test_a_is_not_used_after_deletion_replacement_or_notice_change(scope, current):
+    # 지운 자료나 예전 값이 초안 근거로 나오면 안 되므로, 추가 외의 변경은 기존처럼 다시 준비해야 한다.
+    db, prep, add = scope
+    add("ready", digest="old", snapshot=_snapshot([("company-doc", "v1", "회사소개.pdf")]))
+    assert svc.available(db, prep, "new", current) is None
+
+
 def test_status_reports_usable_but_review_required(scope):
     db, prep, add = scope
     row = add("needs_review")
