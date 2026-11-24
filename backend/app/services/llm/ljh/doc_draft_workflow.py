@@ -10,7 +10,8 @@ from uuid import UUID, uuid4
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import aliased
 
 from app.services.llm.contracts import AgentContext, ToolFailure, ToolSource
 from .doc_draft_slots import (
@@ -19,6 +20,7 @@ from .doc_draft_slots import (
     slot_content_problem,
     slot_form_fields,
 )
+from .form_slots import chosen_options
 from .doc_draft_models import (
     DraftReviewItem,
     DraftWorkflowState,
@@ -405,21 +407,81 @@ def load_selected_form_node(state: DraftWorkflowState) -> dict:
             )
         load_warnings = []
         if document.name.lower().endswith(".docx") and form_slots_enabled():
-            # docx 표의 병합 구조는 추출 블록에 없으므로 원본을 다시 읽습니다.
+            import hashlib
+            from io import BytesIO
+            from zipfile import BadZipFile
+            from docx.opc.exceptions import PackageNotFoundError
+            from lxml.etree import XMLSyntaxError
+            from sqlalchemy import text
+            from app.models import NativeFormBlock
             from app.services.notice_store import storage_path
 
             try:
-                structures = docx_slot_structures(storage_path(version.storage_key))
-            except Exception:
-                log.warning(
-                    "draft_docx_slot_structure_failed request_id=%s", context.request_id,
-                    exc_info=True,
+                path = storage_path(version.storage_key)
+                original = path.read_bytes()
+                if hashlib.sha256(original).hexdigest() != version.sha256:
+                    raise ToolFailure(
+                        "unavailable", "신청서 원본이 저장된 버전과 일치하지 않습니다."
+                    )
+                structures = docx_slot_structures(BytesIO(original))
+            except (OSError, BadZipFile, PackageNotFoundError, XMLSyntaxError, ValueError, KeyError) as exc:
+                log.exception("draft_docx_slot_structure_failed request_id=%s", context.request_id)
+                raise ToolFailure(
+                    "unavailable", "워드 신청서의 원본 표를 읽지 못했습니다.", retryable=True
+                ) from exc
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
+                {"key": f"docuflow:native-form:{version.id}"},
+            )
+            current = db.scalar(
+                select(DocumentVersion)
+                .where(DocumentVersion.id == version.id, DocumentVersion.is_current.is_(True))
+                .with_for_update()
+            )
+            if current is None or current.sha256 != version.sha256:
+                raise ToolFailure("revision_conflict", "신청서 버전이 변경되었습니다. 다시 요청해 주세요.")
+            existing = {
+                item.table_index: item
+                for item in db.scalars(
+                    select(NativeFormBlock).where(
+                        NativeFormBlock.version_id == version.id,
+                        NativeFormBlock.section_index == 0,
+                    )
                 )
-                structures = {}
-            for block in form_blocks:
-                table_index = block["source_locator"].get("table_index")
-                if block["block_type"] == "table" and table_index in structures:
-                    block["slot_structure"] = structures[table_index]
+            }
+            native_blocks = []
+            for table_index, structure in structures.items():
+                rows = structure["rows"]
+                content = "\n".join(" | ".join(row) for row in rows)
+                table_data = {"rows": rows}
+                item = existing.get(table_index)
+                if item is None:
+                    item = NativeFormBlock(
+                        id=uuid4(), version_id=version.id, section_index=0,
+                        table_index=table_index, content=content, table_data=table_data,
+                    )
+                    db.add(item)
+                elif item.content != content or item.table_data != table_data:
+                    raise ToolFailure(
+                        "unavailable", "저장된 워드 원본 좌표가 현재 분석 결과와 일치하지 않습니다."
+                    )
+                native_blocks.append((item, structure))
+            db.commit()
+            next_index = max((block["block_index"] for block in form_blocks), default=-1) + 1
+            form_blocks = [block for block in form_blocks if block["block_type"] != "table"]
+            for item, structure in native_blocks:
+                form_blocks.append({
+                    "block_id": item.id,
+                    "native_block_id": item.id,
+                    "block_index": next_index,
+                    "block_type": "table",
+                    "page_number": None,
+                    "content": item.content,
+                    "table_data": item.table_data,
+                    "slot_structure": structure,
+                    "source_locator": {"table_index": item.table_index},
+                })
+                next_index += 1
         if is_hancom:
             import hashlib
             from zipfile import BadZipFile
@@ -967,6 +1029,49 @@ def _form_field_target(field: ParsedFormField) -> tuple[str | int, ...] | None:
     if field.target_marker:
         return ("paragraph_marker", field.target_block_index, field.target_marker)
     return None
+
+
+def _recover_header_cell_target(field: ParsedFormField, fragments: list[dict]) -> ParsedFormField:
+    if (
+        field.value_status != "blank"
+        or field.existing_value is not None
+        or field.hierarchy_unclear
+        or len(field.label_path) > 1
+        or field.target_row != 0
+        or field.target_column is None
+        or field.target_block_index not in field.source_block_indexes
+        or field.target_marker is not None
+        or field.target_acro_field is not None
+    ):
+        return field
+    for block in fragments:
+        rows = block.get("rows")
+        cells = block.get("_native_cells")
+        if (
+            block.get("row_offset", 0) != 0
+            or "column_start" in block
+            or block.get("ancestor_context")
+            or not isinstance(rows, list) or len(rows) != 2
+            or not all(isinstance(row, list) for row in rows)
+            or len(rows[0]) < 2 or len(rows[0]) != len(rows[1])
+            or not isinstance(cells, list) or len(cells) != len(rows[0]) * 2
+            or any(cell["row_span"] != 1 or cell["column_span"] != 1 for cell in cells)
+            or field.target_column >= len(rows[0])
+        ):
+            continue
+        compact = lambda value: "".join(str(value or "").casefold().split())
+        labels = [compact(cell) for cell in rows[0]]
+        if (
+            not all(labels)
+            or any(_is_blank_slot(cell) for cell in rows[0])
+            or any(not _is_blank_slot(cell) for cell in rows[1])
+            or len(set(labels)) != len(labels)
+            or labels[field.target_column] != compact(field.label)
+            or any([1, column] not in block.get("writable_cells", []) for column in range(len(labels)))
+        ):
+            continue
+        return field.model_copy(update={"target_row": 1})
+    return field
 
 
 def _is_attachment_heading(field: ParsedFormField, blocks: dict[int, FormBlock]) -> bool:
@@ -1554,6 +1659,17 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
         column_fragment = next(
             (block for block in chunk if "column_start" in block), None
         )
+        corrected_fields = [
+            _recover_header_cell_target(field, chunk_blocks_by_index.get(field.target_block_index, []))
+            for field in parsed.fields
+        ]
+        corrected_count = sum(before is not after for before, after in zip(parsed.fields, corrected_fields))
+        if corrected_count:
+            log.info(
+                "draft_form_structure_header_targets_corrected request_id=%s chunk=%s field_count=%d",
+                state["context"].request_id, chunk_label, corrected_count,
+            )
+        parsed.fields = corrected_fields
         invalid_targets: list[ParsedFormField] = []
         for field in parsed.fields:
             if blocked_indexes.intersection(field.source_block_indexes):
@@ -1944,6 +2060,10 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
                     and field.target_marker in target_block["content"]
                     and _is_blank_slot(field.target_marker)
                     and selected["name"].lower().endswith((".docx", ".pptx"))
+                    and (
+                        not selected["name"].lower().endswith(".docx")
+                        or str(target_block["source_locator"].get("paragraph_path", "")).startswith("docx/paragraph/")
+                    )
                 ):
                     fill_target = {
                         "kind": "paragraph_marker",
@@ -1965,6 +2085,16 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
                 "fill_target": fill_target,
                 "sources": sources,
             }
+        )
+        log.info(
+            "draft_diagnostic_field request_id=%s field_position=%d data=%s",
+            state["context"].request_id, position,
+            json.dumps({
+                "field_label": form_fields[-1]["field_label"],
+                "value_status": value_status,
+                "existing_value": existing_value,
+                "fill_target": fill_target,
+            }, ensure_ascii=False),
         )
 
     for field in slot_fields:
@@ -2076,36 +2206,72 @@ def _contains_value(text: str, value: str) -> bool:
 
 # "라벨: 값"처럼 콜론으로 이어진 항목입니다. 값은 다음 구분자(| ;)나 줄 끝까지입니다.
 _LABELED_VALUE = re.compile(r"([^:：|;\n]+?)\s*[:：]\s*([^|;\n]*)")
+_FIELD_ALIASES = (
+    frozenset(("회사명", "기업명", "업체명")),
+    frozenset(("주소", "소재지", "소재지주소")),
+    frozenset(("대표자", "대표자명", "대표이사")),
+    frozenset(("설립일", "설립연월일")),
+    frozenset(("생산품", "주요생산품", "대표생산품")),
+    frozenset(("전화", "전화번호")),
+)
+_RECOVERABLE_FIELDS = frozenset((
+    "회사명", "기업명", "업체명", "대표자", "대표자명", "대표이사",
+    "대표자생년월일", "사업자등록번호", "법인등록번호", "설립일", "설립연월일",
+    "주소", "소재지", "소재지주소", "업태", "종목", "생산품", "주요생산품", "대표생산품", "홈페이지",
+))
 
 
-def _short_value_grounded(text: str, value: str, labels: set[str]) -> bool:
-    """짧은 값이 근거 원문에 있는지 봅니다.
+def _label_key(text: str) -> str:
+    return re.sub(r"[^0-9a-z가-힣]", "", _normalize_text(text))
 
-    - 문장 안에 있는 값("대표자는 이서진이며")은 그대로 인정합니다.
-    - "라벨: 값" 형태의 항목에 있는 값은 기존 규칙을 유지합니다. 라벨이 모델이 밝힌
-      근거 라벨이나 양식 항목명과 같아야 하고(다른 사람·다른 항목의 값을 막음),
-      값이 그 항목 전체여야 합니다(잘린 주소 등을 막음).
-    """
-    labeled_spans = []
-    for match in _LABELED_VALUE.finditer(text):
-        label = re.sub(r"\s+", "", match.group(1))
-        labeled_spans.append((match.start(2), match.end(2), label, match.group(2).strip()))
-    seen_in_line = False
-    for found in _value_matches(text, value):
-        seen_in_line = True
-        span = next(
-            (item for item in labeled_spans if item[0] <= found.start() < item[1]), None
+
+def _field_names(field: FormFieldState) -> set[str]:
+    name = _label_key((field.get("label_path") or [field["field_label"]])[-1])
+    return next((set(group) for group in _FIELD_ALIASES if name in group), {name})
+
+
+def _matching_field_values(text: str, names: set[str]) -> list[str]:
+    values = []
+
+    def add(label: str, content: str) -> None:
+        labels = label.split("/")
+        if len(labels) == 1:
+            if _label_key(label) in names:
+                values.append(content.strip())
+            return
+        parts = content.split("/")
+        if len(labels) == len(parts):
+            for index, (name, part) in enumerate(zip(labels, parts)):
+                key = _label_key(name)
+                representative_birth = (
+                    key == "생년월일" and index > 0
+                    and _label_key(labels[index - 1]) in {"대표자", "대표자명", "대표이사"}
+                    and "대표자생년월일" in names
+                )
+                if key in names or representative_birth:
+                    values.append(part.strip())
+
+    for line in text.splitlines():
+        for match in _LABELED_VALUE.finditer(line):
+            add(match.group(1), match.group(2))
+        parts = line.split("|")
+        for label, content in zip(parts, parts[1:]):
+            add(label, content)
+    return values
+
+
+def _prose_value_grounded(text: str, value: str, names: set[str]) -> bool:
+    for name in names:
+        if not name:
+            continue
+        pattern = (
+            r"(?<![0-9a-z가-힣])" + r"\s*".join(map(re.escape, name))
+            + r"(?:은|는|이|가)?\s+" + re.escape(value)
+            + r"(?![0-9a-z])(?![-.,/][0-9a-z])"
         )
-        if span is None:
+        if any(re.search(pattern, variant) for variant in (text, *_joined_variants(text))):
             return True
-        _, _, label, whole = span
-        if any(label.endswith(name) for name in labels) and whole == value:
-            return True
-    if seen_in_line:
-        return False
-    # PDF는 낱말 중간에서 줄이 바뀝니다("대표자는 이⏎서진이며"). 한 줄에서 찾지 못한 값만
-    # 줄을 이어 붙인 원문에서 다시 찾습니다(붙여서, 또는 공백으로 이어서).
-    return any(_contains_value(joined, value) for joined in _joined_variants(text))
+    return False
 
 
 def _joined_variants(text: str) -> tuple[str, str]:
@@ -2142,38 +2308,50 @@ def _echoes_label(field: FormFieldState, value: str) -> bool:
 
 
 def _grounded_content(
-    field: FormFieldState, content: str, sources: list[ToolSource], evidence_label: str
+    field: FormFieldState, content: str, sources: list[ToolSource], _: str
 ) -> bool:
-    """모델이 쓴 내용이 모델이 고른 근거에서 왔는지 확인합니다.
-
-    예전에는 근거 원문 한 줄(앞 300자)에 "항목명 : 값 전체"가 그대로 있어야 통과해서,
-    회사 자료의 표현("대표이사 이서진")이나 문장형 항목은 모두 탈락했습니다.
-    이제 항목명은 비교하지 않고 내용의 종류에 따라 확인합니다.
-    - 짧은 값(이름, 연도, 금액 등): 쓴 값이 근거 원문 안에 그대로 있어야 합니다.
-      설명을 덧붙인 값("이서진이라는 근거가 있습니다")은 원문에 없으므로 탈락합니다.
-      원문이 "라벨: 값" 형태면 라벨과 값 전체가 맞아야 합니다(_short_value_grounded).
-      PDF 줄바꿈으로 값이 끊긴 경우도 찾습니다. 낱말이 4개 미만이면 문장 칸이어도 값으로 봅니다.
-    - 항목명을 그대로 쓴 내용은 탈락합니다.
-    - 문장(수출 필요성 등): 숫자는 모두 근거에 있어야 하고, 주요 낱말의 절반 이상이
-      근거에서 와야 합니다. 지어낸 수치나 근거와 무관한 문장을 막습니다.
-    """
+    """신청 항목에 대응하는 원문에서 값이나 서술을 확인합니다."""
     value = _comparable(content)
     texts = [
-        _comparable(source.excerpt)
+        _comparable(
+            source.excerpt.rpartition("\n")[0]
+            if len(source.excerpt) >= 500 and not source.excerpt.endswith("\n")
+            else source.excerpt
+        )
         for source in sources
         if source.source_type in ("applicant", "company")
     ]
     if not value or not texts or _echoes_label(field, value):
         return False
+    names = _field_names(field)
+    names.discard("")
+    if not names:
+        return False
+    matches = [
+        match for text in texts for match in _matching_field_values(text, names)
+        if match
+    ]
+    target = field.get("fill_target") or {}
+    if target.get("slot_kind") == "choice":
+        options = target.get("options") or []
+        chosen = chosen_options(content, options)
+        if not chosen:
+            return False
+        for match in matches:
+            if re.search(r"[□☐◻]", match):
+                continue
+            marked = re.sub(r"[☑✔✓■]", "", match).replace("/", ",")
+            supported = chosen_options(marked, options)
+            if supported and set(chosen) == set(supported):
+                return True
+        return False
     if _is_short_value(field, value):
-        labels = {
-            re.sub(r"\s+", "", _normalize_text(name))
-            for name in (evidence_label, (field.get("label_path") or [field["field_label"]])[-1])
-            if name and name.strip()
-        }
-        return any(_short_value_grounded(text, value, labels) for text in texts)
+        compact = re.sub(r"\s+", "", value)
+        return any(re.sub(r"\s+", "", match) == compact for match in matches) or any(
+            _prose_value_grounded(text, value, names) for text in texts
+        )
     # 줄바꿈으로 끊긴 숫자·낱말도 찾도록 줄을 이어 붙인 원문도 함께 봅니다.
-    evidence = "\n".join(texts)
+    evidence = "\n".join(matches)
     variants = (evidence, *_joined_variants(evidence))
     if any(
         not any(_contains_value(text, number) for text in variants)
@@ -2191,8 +2369,48 @@ def _grounded_content(
     return found / len(words) >= 0.5
 
 
+def _recover_labeled_value(
+    field: FormFieldState, sources: list[ToolSource]
+) -> tuple[str, list[int]] | None:
+    target = field.get("fill_target") or {}
+    name = _label_key((field.get("label_path") or [field["field_label"]])[-1])
+    if (
+        not target or target.get("slot_kind") == "choice"
+        or name not in _RECOVERABLE_FIELDS
+    ):
+        return None
+    names = _field_names(field)
+    candidates: dict[str, tuple[str, list[int]]] = {}
+    for index, source in enumerate(sources):
+        if source.source_type not in ("applicant", "company"):
+            continue
+        excerpt = source.excerpt
+        if len(excerpt) >= 500 and not excerpt.endswith("\n"):
+            excerpt = excerpt.rpartition("\n")[0]
+        for value in _matching_field_values(excerpt, names):
+            value = value.strip()
+            if (
+                not value or "\n" in value or len(value) > 200
+                or (":" in value and not value.casefold().startswith(("http://", "https://")))
+                or (name == "홈페이지" and value.endswith((".", "/", ":")))
+                or not _is_short_value(field, _comparable(value))
+                or not _grounded_content(field, value, [source], "")
+            ):
+                continue
+            key = re.sub(r"\s+", "", _comparable(value))
+            if key not in candidates:
+                candidates[key] = (value, [])
+            if index not in candidates[key][1]:
+                candidates[key][1].append(index)
+    if len(candidates) != 1:
+        return None
+    return next(iter(candidates.values()))
+
+
 def _evidence_query(field: FormFieldState) -> str:
-    return (field["field_label"] + " " + " ".join(field["writing_rules"])).strip()
+    path = field.get("label_path") or []
+    label = " ".join(path[-2:]) if path else field["field_label"]
+    return (label + " " + " ".join(field["writing_rules"])).strip()
 
 
 def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
@@ -2213,10 +2431,32 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
     from app.services.company_information_service import search_units
     from app.services.summary_embedding import embed_summary
 
+    first_link = aliased(DocumentParagraphBlock)
+    first_order = (
+        select(func.min(first_link.source_order))
+        .where(
+            first_link.paragraph_id == DocumentParagraph.id,
+            first_link.version_id == DocumentParagraph.version_id,
+        )
+        .correlate(DocumentParagraph)
+        .scalar_subquery()
+    )
     ctx = state["context"]
     model = os.getenv("SUMMARY_EMBEDDING_MODEL", "bge-m3:latest")
     _, _, _, chunking_signature = paragraph_settings()
     per_field: list[list[ToolSource]] = []
+
+    def log_original_source(index: int, source: ToolSource, paragraph_id: UUID, content: str) -> None:
+        log.info(
+            "draft_diagnostic_source request_id=%s field_position=%d data=%s",
+            ctx.request_id, index,
+            json.dumps({
+                "source": source.model_dump(mode="json"),
+                "paragraph_id": str(paragraph_id),
+                "original_text": content,
+            }, ensure_ascii=False),
+        )
+
     with get_session_factory()() as db:
         prep = _require_current_scope(db, ctx)
         for index, field in enumerate(state.get("form_fields", [])):
@@ -2256,7 +2496,9 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                 )
                 .join(
                     DocumentParagraphBlock,
-                    DocumentParagraphBlock.paragraph_id == DocumentParagraph.id,
+                    (DocumentParagraphBlock.paragraph_id == DocumentParagraph.id)
+                    & (DocumentParagraphBlock.version_id == DocumentParagraph.version_id)
+                    & (DocumentParagraphBlock.source_order == first_order),
                 )
                 .join(
                     DocumentBlock, DocumentBlock.id == DocumentParagraphBlock.block_id
@@ -2315,6 +2557,7 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                 )
                 if source not in sources:
                     sources.append(source)
+                    log_original_source(index, source, paragraph.id, paragraph.content)
             if state.get("company_summary_ready_for_draft"):
                 try:
                     company = search_units(
@@ -2389,6 +2632,7 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                             )
                             if source not in sources:
                                 sources.append(source)
+                                log_original_source(index, source, paragraph_id, locator[4])
                         else:
                             missing_paragraphs += 1
             counts = Counter(source.source_type for source in sources)
@@ -2463,6 +2707,18 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
             "sections": [],
             "missing_information": list(state.get("form_extraction_warnings", [])),
         }
+
+    for index, sources in enumerate(evidence):
+        log.info(
+            "draft_diagnostic_evidence request_id=%s field_position=%d data=%s",
+            state["context"].request_id, index,
+            json.dumps({
+                "candidates": [
+                    {"index": source_index, **source.model_dump(mode="json")}
+                    for source_index, source in enumerate(sources)
+                ],
+            }, ensure_ascii=False),
+        )
 
     empty_queries = {
         index for index, field in enumerate(fields) if not _evidence_query(field)
@@ -2708,6 +2964,19 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                     if value < 0 or value >= len(evidence[index])
                 ]
                 log.info(
+                    "draft_diagnostic_proposal request_id=%s field_position=%d data=%s",
+                    state["context"].request_id, index,
+                    json.dumps({
+                        "proposed_value": item.content,
+                        "evidence_label": item.evidence_label,
+                        "evidence_indexes": item.evidence_indexes,
+                        "evidence_source_types": [
+                            source.source_type for source in evidence[index]
+                        ],
+                        "invalid_reference_count": len(invalid_indexes),
+                    }, ensure_ascii=False),
+                )
+                log.info(
                     "draft_section_model_result request_id=%s batch=%d field_position=%d "
                     "evidence_count=%d selected_count=%d invalid_reference_count=%d "
                     "content_present=%s evidence_label_present=%s missing_count=%d",
@@ -2778,6 +3047,28 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                 {"category": "information", "message": message}
                 for message in item.missing_information
             )
+            if (
+                field["value_status"] != "filled"
+                and not item.missing_information
+                and (
+                    not item.content.strip()
+                    or not _grounded_content(field, item.content, used, item.evidence_label)
+                )
+            ):
+                recovered = _recover_labeled_value(field, sources)
+                if recovered:
+                    value, indexes = recovered
+                    log.info(
+                        "draft_diagnostic_recovery request_id=%s field_position=%d data=%s",
+                        state["context"].request_id, index,
+                        json.dumps({
+                            "proposed_value": item.content,
+                            "recovered_value": value,
+                            "evidence_indexes": indexes,
+                        }, ensure_ascii=False),
+                    )
+                    item = item.model_copy(update={"content": value, "evidence_indexes": indexes})
+                    used = [sources[i] for i in indexes]
             # 선택 자리는 선택지 중에서 골랐는지 먼저 봅니다.
             problem = (
                 slot_content_problem(field, item.content)

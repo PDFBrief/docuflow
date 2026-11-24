@@ -65,6 +65,7 @@ _INNER_GUIDE = re.compile(r"\([^()]*(삽입|기입|기재|작성)[^()]*\)")
 _LABEL_MARKS = re.compile(r"[*＊⁑※]+$")
 # 빈칸 바로 뒤의 단위("(   )건", "    %")
 _UNIT_AFTER = re.compile(r"[ \t]*(%|건|원|명|개|년|월|일|세|달러|만원|천원|백만원)")
+_FORM_NUMBER = re.compile(r"^서식\s*\d+$")
 
 
 def _clean(text: str) -> str:
@@ -89,6 +90,8 @@ def classify_cell(text: str) -> CellKind:
         return "option"
     if _FILL_MARKS.match(value) or _PHONE_PREFIX.match(value):
         return "placeholder"
+    if value.startswith(("※", "*")) and "\n" in raw.strip() and len(value) > _MAX_LABEL_CHARS:
+        return "note"
     if value.startswith(("※", "*")) or (value.startswith("(") and _GUIDE.search(value)):
         return "placeholder"
     lines = [line for line in raw.splitlines() if line.strip()]
@@ -200,8 +203,19 @@ def chosen_options(content: str, options: list[str]) -> list[str] | None:
         short = [option for option in options if _compact(re.sub(r"\(.*", "", option)) == key]
         return short[0] if len(short) == 1 else None
 
+    pieces = []
+    start = depth = 0
+    for index, character in enumerate(content or ""):
+        if character in "(（":
+            depth += 1
+        elif character in ")）" and depth:
+            depth -= 1
+        elif character in ",，\n" and not depth:
+            pieces.append(content[start:index])
+            start = index + 1
+    pieces.append((content or "")[start:])
     chosen = []
-    for piece in re.split(r"[,，\n]", content or ""):
+    for piece in pieces:
         if not piece.strip():
             continue
         option = match(piece)
@@ -529,6 +543,15 @@ def find_slots(cells: list[Cell], title: str | list[str] | None = None,
         left = grid.get((cell["row"], cell["column"] - 1))
         if kind == "blank" and left is not None and kinds[_key(left)] == "option":
             continue  # 선택지 줄 끝의 남는 빈 칸
+        right = grid.get((cell["row"], cell["column"] + cell["column_span"]))
+        if (
+            kind == "blank" and left is not None and right is not None
+            and _FORM_NUMBER.fullmatch(_clean(left["text"]))
+            and _clean(right["text"])
+            and len({_key(c) for c in cells if c["row"] == cell["row"]}) == 3
+            and len({c["row"] for c in cells}) == 1
+        ):
+            continue
         path = [*heading, *_cell_path(cell, grid, kinds)]
         if kind == "placeholder" and _PHONE_PREFIX.match(cell["text"] or ""):
             path.append("전화번호")

@@ -56,7 +56,7 @@ class FormFieldExtractionTests(unittest.TestCase):
                     "page_number": 1,
                     "content": "회사명: 가나다 주식회사",
                     "table_data": None,
-                    "source_locator": {},
+                    "source_locator": {"paragraph_index": 0, "paragraph_path": "docx/paragraph/1"},
                 }
             ],
         }
@@ -116,6 +116,22 @@ class FormFieldExtractionTests(unittest.TestCase):
         self.assertEqual(field["field_key"], "field_001")
         self.assertEqual(field["value_status"], "filled")
         self.assertEqual(field["sources"][0].block_id, self.block_id)
+
+    def test_field_diagnostic_logs_existing_value_and_blank_target(self):
+        self.state["form_blocks"][0]["content"] = "회사명: 가나다 주식회사\n대표자: ____"
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="INFO") as logs:
+            self.run_extraction([
+                {"label": "회사명", "value_status": "filled", "existing_value": "가나다 주식회사",
+                 "source_block_indexes": [0]},
+                {"label": "대표자", "value_status": "blank", "source_block_indexes": [0],
+                 "target_block_index": 0, "target_marker": "____"},
+            ])
+        records = [record.getMessage() for record in logs.records if "draft_diagnostic_field" in record.getMessage()]
+        self.assertEqual(len(records), 2)
+        first, second = [json.loads(entry.split(" data=", 1)[1]) for entry in records]
+        self.assertEqual((first["field_label"], first["existing_value"]), ("회사명", "가나다 주식회사"))
+        self.assertEqual(second["value_status"], "blank")
+        self.assertEqual(second["fill_target"]["marker"], "____")
 
     def test_attachment_heading_is_not_extracted_as_an_unlocated_field(self):
         self.state["form_blocks"][0]["content"] = "붙임 4\n회사명: ____"
@@ -1718,6 +1734,16 @@ class DraftGenerationBatchTests(unittest.TestCase):
             })] for index in range(count)],
         }
 
+    def test_evidence_search_uses_local_field_context_instead_of_form_title(self):
+        from app.services.llm.ljh.doc_draft_workflow import _evidence_query
+
+        field = self.fields_state(1)["form_fields"][0]
+        field["field_label"] = "<서식1> > 기업정보 > 기업명"
+        field["label_path"] = ["<서식1>", "기업정보", "기업명"]
+        self.assertEqual(_evidence_query(field), "기업정보 기업명")
+        field["label_path"] = ["담당자 정보", "성명"]
+        self.assertEqual(_evidence_query(field), "담당자 정보 성명")
+
     def test_empty_query_is_skipped_while_other_field_is_searched_and_generated(self):
         from unittest.mock import MagicMock
         from app.services.llm.ljh.doc_draft_workflow import retrieve_evidence_node
@@ -1939,6 +1965,119 @@ class DraftGenerationBatchTests(unittest.TestCase):
         self.assertEqual(rendered.tables[0].cell(0, 1).text, address)
         self.assertEqual(rendered.tables[0].cell(1, 1).text, narrative)
 
+    def test_wrong_values_are_recovered_from_unambiguous_labeled_sources(self):
+        from docx import Document as DocxDocument
+        from tempfile import TemporaryDirectory
+
+        state = self.fields_state(4)
+        choices = ["온라인", "오프라인"]
+        cases = [
+            ("법인등록번호", "505-86-00000", "사업자등록번호"),
+            ("홈페이지", "구운 곡물스낵", "주요 생산품"),
+            ("소재지", "부산광역시", "주소"),
+            ("희망 입점 채널", "오프라인", "희망 입점 채널"),
+        ]
+        excerpt = (
+            "사업자등록번호 / 법인등록번호 | 505-86-00000 / 175111-0000000\n"
+            "주요 생산품 | 구운 곡물스낵\n홈페이지 | https://example.com\n주소 | 부산광역시\n"
+            "희망 입점 채널 | 온라인 ☑ / 오프라인 ☑"
+        )
+        for index, (label, _, _) in enumerate(cases):
+            field = state["form_fields"][index]
+            field["field_label"] = label
+            field["fill_target"] = {
+                "kind": "table_cell", "row": index, "column": 1,
+                "source_locator": {"table_index": 0},
+            }
+            if label == "희망 입점 채널":
+                field["fill_target"].update(slot_kind="choice", options=choices, cells=[])
+            state["field_evidence"][index] = [self.source.model_copy(update={
+                "source_type": "applicant", "excerpt": excerpt,
+            })]
+        by_label = {label: (value, evidence_label) for label, value, evidence_label in cases}
+        real_client = httpx.Client
+
+        def respond(request):
+            payload = json.loads(request.content)
+            fields = json.loads(payload["messages"][1]["content"])["fields"]
+            return httpx.Response(200, json={"done": True, "message": {
+                "content": json.dumps({"sections": [
+                    {"content": by_label[field["label"]][0],
+                     "evidence_label": by_label[field["label"]][1], "evidence_indexes": [0]}
+                    for field in fields
+                ]}, ensure_ascii=False),
+            }})
+
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="INFO") as logs, patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+        ):
+            sections = generate_grounded_sections_node(state)["sections"]
+        self.assertEqual([bool(section["fill_target"]) for section in sections], [True, True, True, False])
+        self.assertEqual([section["status"] for section in sections], [
+            "generated", "generated", "generated", "needs_input",
+        ])
+        recoveries = [record.getMessage() for record in logs.records
+                      if "draft_diagnostic_recovery" in record.getMessage()]
+        self.assertEqual(len(recoveries), 2)
+        first = json.loads(recoveries[0].split(" data=", 1)[1])
+        self.assertEqual(first["proposed_value"], "505-86-00000")
+        self.assertEqual(first["recovered_value"], "175111-0000000")
+        self.assertEqual(first["evidence_indexes"], [0])
+        with TemporaryDirectory() as directory:
+            template = Path(directory) / "application.docx"
+            document = DocxDocument()
+            document.add_table(rows=4, cols=2)
+            document.save(template)
+            serialized = [
+                {**section, "sources": [source.model_dump(mode="json") for source in section["sources"]]}
+                for section in sections
+            ]
+            data, _, _, _, applied = render_draft_file(template, "Draft", serialized)
+        table = DocxDocument(BytesIO(data)).tables[0]
+        self.assertEqual(applied, 3)
+        self.assertEqual([table.cell(row, 1).text for row in range(4)], [
+            "175111-0000000", "https://example.com", "부산광역시", "",
+        ])
+
+    def test_recovery_keeps_conflicts_and_explicit_missing_information_for_review(self):
+        state = self.fields_state(2)
+        state["form_fields"][0]["field_label"] = "기업명"
+        state["form_fields"][1]["field_label"] = "법인등록번호"
+        state["field_evidence"] = [
+            [self.source.model_copy(update={"source_type": "applicant", "excerpt": text})
+             for text in ("기업명 | 가나다", "기업명 | 다른회사")],
+            [self.source.model_copy(update={
+                "source_type": "applicant", "excerpt": "법인등록번호 | 175111-0000000",
+            })],
+        ]
+        answers = {
+            "기업명": {"content": "없는회사", "evidence_indexes": [0]},
+            "법인등록번호": {
+                "content": "", "evidence_indexes": [], "missing_information": ["직접 확인 필요"],
+            },
+        }
+        real_client = httpx.Client
+
+        def respond(request):
+            payload = json.loads(request.content)
+            fields = json.loads(payload["messages"][1]["content"])["fields"]
+            return httpx.Response(200, json={"done": True, "message": {
+                "content": json.dumps({"sections": [answers[field["label"]] for field in fields]}),
+            }})
+
+        with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+        ):
+            sections = generate_grounded_sections_node(state)["sections"]
+        self.assertIsNone(sections[0]["fill_target"])
+        self.assertEqual(sections[0]["status"], "needs_input")
+        self.assertEqual(sections[1]["content"], "")
+        self.assertIn("직접 확인 필요", sections[1]["missing_information"])
+
     def test_missing_location_and_information_have_separate_review_categories(self):
         state = self.fields_state(1)
         state["form_fields"][0]["fill_target"] = None
@@ -2004,14 +2143,18 @@ class DraftGenerationBatchTests(unittest.TestCase):
         ):
             sections = generate_grounded_sections_node(state)["sections"]
 
-        # 앞의 두 항목만 검증을 통과해 파일 위치가 유지됩니다.
+        # 항목명과 근거 라벨의 안전한 유의어는 모델 라벨이 없어도 통과합니다.
         self.assertEqual([section["content"] for section in sections][:2], [
             "부산광역시 가람구 샘빛로 42", "가공식품",
         ])
         self.assertTrue(all(section["fill_target"] for section in sections[:2]))
-        # 잘린 값, 다른 라벨(담당자)의 값, 라벨이 다른 값, 공고문 근거는 탈락합니다.
+        self.assertIsNotNone(sections[4]["fill_target"])
+        # 잘린 값은 원문에서 완전한 값으로 복구합니다.
+        self.assertEqual(sections[2]["content"], "부산광역시 가람구 샘빛로 42")
+        self.assertIsNotNone(sections[2]["fill_target"])
+        # 다른 라벨(담당자)의 값과 공고문 근거는 탈락합니다.
         # 탈락한 내용은 사용자가 확인할 수 있게 DB에 남지만 파일 위치는 비워 파일에는 넣지 않습니다.
-        for section in sections[2:]:
+        for section in (sections[3], sections[5]):
             self.assertEqual(section["review_items"][0]["category"], "evidence")
             self.assertIsNone(section["fill_target"])
             self.assertEqual(section["status"], "needs_input")
@@ -2025,10 +2168,11 @@ class DraftGenerationBatchTests(unittest.TestCase):
         state["selected_form"] = {"version_id": uuid4()}
         state["company_summary_ready_for_draft"] = True
         paragraph_id, document_id, version_id, block_id = (uuid4() for _ in range(4))
+        original_text = "주소: 원본주소\n" + "x" * 550
         db = MagicMock()
         db.execute.side_effect = [
             SimpleNamespace(all=lambda: []),
-            SimpleNamespace(first=lambda: (document_id, version_id, block_id, 1, "주소: 원본주소")),
+            SimpleNamespace(first=lambda: (document_id, version_id, block_id, 1, original_text)),
         ]
         session = MagicMock()
         session.__enter__.return_value = db
@@ -2044,15 +2188,58 @@ class DraftGenerationBatchTests(unittest.TestCase):
         }):
             sources = retrieve_evidence_node(state)["field_evidence"][0]
         self.assertEqual(len(sources), 1)
-        self.assertEqual(sources[0].excerpt, "주소: 원본주소")
+        self.assertEqual(sources[0].excerpt, original_text[:500])
         self.assertEqual(sources[0].block_id, block_id)
-        entry = "\n".join(logs.output)
+        entry = next(record.getMessage() for record in logs.records
+                     if "draft_evidence_retrieved" in record.getMessage())
         self.assertIn("field_position=0", entry)
         self.assertIn("company_search=ok", entry)
         self.assertIn("company_result_count=1", entry)
         self.assertIn("company_count=1", entry)
         self.assertNotIn("원본주소", entry)
-        self.assertNotIn("요약주소", entry)
+        source_entry = next(record.getMessage() for record in logs.records
+                            if "draft_diagnostic_source" in record.getMessage())
+        diagnostic = json.loads(source_entry.split(" data=", 1)[1])
+        self.assertEqual(diagnostic["original_text"], original_text)
+        self.assertEqual(diagnostic["paragraph_id"], str(paragraph_id))
+        self.assertEqual(diagnostic["source"]["excerpt"], original_text[:500])
+        self.assertNotIn("요약주소", source_entry)
+
+    def test_applicant_retrieval_logs_full_original_paragraph(self):
+        from unittest.mock import MagicMock
+        from app.services.llm.ljh.doc_draft_workflow import retrieve_evidence_node
+
+        state = self.fields_state(1)
+        state["form_fields"][0]["sources"] = []
+        state["selected_form"] = {"version_id": uuid4()}
+        document_id, version_id, paragraph_id, block_id = (uuid4() for _ in range(4))
+        original_text = "업체명: 예시\n" + "x" * 550
+        row = (
+            SimpleNamespace(id=document_id, source_type="user_upload"),
+            SimpleNamespace(id=version_id),
+            SimpleNamespace(id=paragraph_id, content=original_text),
+            SimpleNamespace(),
+            SimpleNamespace(id=block_id, page_number=1),
+        )
+        db = MagicMock()
+        db.execute.return_value.all.return_value = [row]
+        session = MagicMock()
+        session.__enter__.return_value = db
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="INFO") as logs, patch(
+            "app.database.get_session_factory", return_value=lambda: session
+        ), patch("app.services.llm.ljh.doc_draft_workflow._require_current_scope",
+            return_value=SimpleNamespace(id=uuid4())
+        ), patch("app.services.summary_embedding.embed_summary",
+            return_value={"embedding": [0.1], "dimensions": 1}
+        ):
+            sources = retrieve_evidence_node(state)["field_evidence"][0]
+        entry = next(record.getMessage() for record in logs.records
+                     if "draft_diagnostic_source" in record.getMessage())
+        diagnostic = json.loads(entry.split(" data=", 1)[1])
+        self.assertEqual(diagnostic["original_text"], original_text)
+        self.assertEqual(diagnostic["paragraph_id"], str(paragraph_id))
+        self.assertEqual(diagnostic["source"]["source_type"], "applicant")
+        self.assertEqual(diagnostic["source"]["excerpt"], sources[0].excerpt)
 
     def test_company_retrieval_rejects_selected_form_and_accepts_all_other_refs(self):
         from unittest.mock import MagicMock
@@ -2115,28 +2302,40 @@ class DraftGenerationBatchTests(unittest.TestCase):
             "version_id": uuid4(), "source_type": "applicant", "excerpt": "Field 000: applicant",
         })
         company = self.source.model_copy(update={
-            "version_id": uuid4(), "source_type": "company", "excerpt": "Field 000: company",
+            "version_id": uuid4(), "source_type": "company",
+            "excerpt": "Field 000: company\n" + "x" * 320,
         })
-        state["field_evidence"] = [[applicant, company]]
+        state["field_evidence"] = [[applicant, self.source, company]]
         real_client = httpx.Client
 
         def respond(request):
             payload = json.loads(request.content)
             field = json.loads(payload["messages"][1]["content"])["fields"][0]
-            self.assertEqual(field["evidence"], [company.excerpt, applicant.excerpt])
+            self.assertEqual(field["evidence"], [company.excerpt[:300], applicant.excerpt])
             return httpx.Response(200, json={"done": True, "message": {
                 "content": json.dumps({"sections": [{
                     "content": "company", "evidence_indexes": [0],
                 }]}),
             }})
 
-        with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm), patch(
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="INFO") as logs, patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm
+        ), patch(
             "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
             side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
         ):
             section = generate_grounded_sections_node(state)["sections"][0]
         self.assertEqual(section["content"], "company")
         self.assertEqual(section["sources"], [company])
+        entry = next(record.getMessage() for record in logs.records
+                     if "draft_diagnostic_evidence" in record.getMessage())
+        self.assertIn("field_position=0", entry)
+        candidates = json.loads(entry.split(" data=", 1)[1])["candidates"]
+        self.assertEqual([candidate["index"] for candidate in candidates], [0, 1])
+        self.assertEqual([candidate["source_type"] for candidate in candidates], ["company", "applicant"])
+        self.assertEqual([candidate["excerpt"] for candidate in candidates], [company.excerpt, applicant.excerpt])
+        self.assertEqual(candidates[0]["version_id"], str(company.version_id))
+        self.assertEqual(candidates[0]["block_id"], str(company.block_id))
 
     def test_company_search_error_is_distinguishable_from_no_results(self):
         from fastapi import HTTPException
@@ -2200,9 +2399,24 @@ class DraftGenerationBatchTests(unittest.TestCase):
         self.assertIn("content_present=False", first)
         self.assertIn("verification=failed", second)
         self.assertIn("content_accepted=False", second)
-        self.assertNotIn("private", "\n".join(entries))
+        self.assertNotIn("private", first)
+        self.assertNotIn("private", second)
+        proposals = [entry for entry in entries if "draft_diagnostic_proposal" in entry]
+        self.assertEqual(len(proposals), 2)
+        diagnostic = json.loads(proposals[1].split(" data=", 1)[1])
+        self.assertEqual(diagnostic["proposed_value"], "private value")
+        self.assertEqual(diagnostic["evidence_indexes"], [0])
+        self.assertEqual(diagnostic["evidence_source_types"], ["applicant"])
+        self.assertNotIn("private source", "\n".join(proposals))
+        evidence = [entry for entry in entries if "draft_diagnostic_evidence" in entry]
+        self.assertEqual(len(evidence), 2)
+        self.assertEqual(
+            json.loads(evidence[1].split(" data=", 1)[1])["candidates"][0]["excerpt"],
+            "private source",
+        )
 
     def test_file_render_log_reports_positions_values_and_applied_count(self):
+        import hashlib
         from tempfile import TemporaryDirectory
         from unittest.mock import MagicMock
         from app.services.llm.ljh.doc_draft_persistence import create_draft_file_node
@@ -2229,15 +2443,22 @@ class DraftGenerationBatchTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             template = Path(directory) / "application.docx"
             template.write_bytes(b"fixture")
-            with self.assertLogs("app.services.llm.ljh.doc_draft_persistence", level="INFO") as logs, patch(
+            with patch(
                 "app.database.get_session_factory", return_value=lambda: session
             ), patch("app.services.notice_store.storage_path", return_value=template), patch(
                 "app.services.llm.ljh.doc_draft_persistence._require_current_scope",
                 return_value=SimpleNamespace(id=preparation_id),
             ), patch("app.services.llm.ljh.doc_draft_persistence.render_draft_file",
                 return_value=(b"", "", ".docx", "application/test", 0)
-            ):
-                result = create_draft_file_node(self.context, uuid4(), sections)
+            ) as render:
+                with self.assertRaises(ToolFailure) as error:
+                    create_draft_file_node(self.context, uuid4(), sections)
+                self.assertEqual(error.exception.result.error.code, "revision_conflict")
+                render.assert_not_called()
+                version.sha256 = hashlib.sha256(b"fixture").hexdigest()
+                db.get.side_effect = [version, SimpleNamespace()]
+                with self.assertLogs("app.services.llm.ljh.doc_draft_persistence", level="INFO") as logs:
+                    result = create_draft_file_node(self.context, uuid4(), sections)
         self.assertIsNone(result["output_document_id"])
         entry = "\n".join(logs.output)
         self.assertIn("section_count=3 target_count=2 content_count=2", entry)
@@ -2660,6 +2881,93 @@ class DraftExtractionWarningTests(unittest.TestCase):
 
 
 class NativeHancomCoordinatesTests(unittest.TestCase):
+    @patch.dict(os.environ, {"DRAFT_FORM_SLOTS": "0"})
+    def test_header_coordinates_resolve_to_unambiguous_blank_cells_below(self):
+        from hwpx import HwpxDocument
+        from app.services.llm.ljh.doc_draft_hancom import native_form_tables
+
+        doc = HwpxDocument.new()
+        table = doc.add_table(2, 2)
+        table.cell(0, 0).set_text("회사명")
+        table.cell(0, 1).set_text("대표자")
+        output = BytesIO()
+        doc.save_to_stream(output)
+        tables, skipped = native_form_tables(output.getvalue(), ".hwpx")
+        self.assertEqual(skipped, 0)
+        source = tables[0]
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        helper.state["selected_form"]["name"] = "application.hwpx"
+        block_id = uuid4()
+        helper.state["form_blocks"] = [{
+            "block_id": block_id, "native_block_id": block_id, "block_index": 0,
+            "page_number": None, "block_type": "table", "content": source["content"],
+            "table_data": source["table_data"], "native_structure": source["structure"],
+            "source_locator": {"section_index": 0, "table_index_in_section": 0},
+        }]
+        fields = [
+            {"label": label, "value_status": "blank", "source_block_indexes": [0],
+             "target_block_index": 0, "target_row": 0, "target_column": column}
+            for column, label in enumerate(("회사명", "대표자"))
+        ]
+        result = helper.run_extraction(fields)
+        self.assertEqual(
+            [(field["fill_target"]["row"], field["fill_target"]["column"])
+             for field in result["form_fields"]],
+            [(1, 0), (1, 1)],
+        )
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "form.hwpx"
+            original = output.getvalue()
+            path.write_bytes(original)
+            content, _, _, _, applied = render_draft_file(path, "Draft", [
+                {"field_label": field["field_label"], "content": value,
+                 "fill_target": field["fill_target"], "value_status": "blank"}
+                for field, value in zip(result["form_fields"], ("테스트 회사", "홍길동"))
+            ])
+            self.assertEqual(applied, 2)
+            rendered = HwpxDocument.open(content)
+            self.assertEqual(rendered.tables[0].cell(1, 0).text, "테스트 회사")
+            self.assertEqual(rendered.tables[0].cell(1, 1).text, "홍길동")
+            self.assertEqual(path.read_bytes(), original)
+
+        fields[0]["label"] = "다른 이름"
+        fields[1]["hierarchy_unclear"] = True
+        result = helper.run_extraction(fields)
+        self.assertTrue(all(field["fill_target"] is None for field in result["form_fields"]))
+
+    def test_header_coordinate_recovery_rejects_ambiguous_table_shapes(self):
+        from app.services.llm.ljh.doc_draft_workflow import _recover_header_cell_target
+
+        field = ParsedFormField.model_validate({
+            "label": "회사명", "value_status": "blank", "source_block_indexes": [0],
+            "target_block_index": 0, "target_row": 0, "target_column": 0,
+        })
+        block = {
+            "row_offset": 0, "rows": [["회사명", "대표자"], ["", ""]],
+            "writable_cells": [[1, 0], [1, 1]],
+            "_native_cells": [
+                {"row": row, "column": column, "row_span": 1, "column_span": 1}
+                for row in range(2) for column in range(2)
+            ],
+        }
+        cases = [
+            {**block, "rows": [["회사명", "회사명"], ["", ""]]},
+            {**block, "rows": [["회사명", "대표자"], ["기존 값", ""]]},
+            {**block, "writable_cells": [[1, 0]]},
+            {**block, "ancestor_context": [{"cells": []}]},
+            {**block, "column_start": 0, "column_end": 1},
+            {**block, "_native_cells": [
+                {**cell, "column_span": 2} if cell["row"] == 0 and cell["column"] == 0 else cell
+                for cell in block["_native_cells"]
+            ]},
+        ]
+        for ambiguous in cases:
+            with self.subTest(block=ambiguous):
+                self.assertIs(_recover_header_cell_target(field, [ambiguous]), field)
+
     def _nested_form(self):
         from hwpx import HwpxDocument
         from app.services.llm.ljh.doc_draft_hancom import native_form_tables
@@ -2721,8 +3029,7 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
         self.assertTrue(all(row >= 1 for row, _ in fragment["writable_cells"]))
         self.assertNotIn("_native_cells", fragment)
 
-    def test_grounding_accepts_values_found_in_evidence_without_matching_label(self):
-        # 근거 원문은 양식 항목명과 다르게 적혀 있어도, 쓴 값이 근거 안에 그대로 있으면 통과합니다.
+    def test_grounding_requires_values_to_match_the_form_field(self):
         from app.services.llm.ljh.doc_draft_workflow import _grounded_content
 
         def source(text):
@@ -2736,8 +3043,8 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
         )]
         value_field = {"field_label": "대표자", "writing_rules": []}
         self.assertTrue(_grounded_content(value_field, "이서진", evidence, ""))
-        self.assertTrue(_grounded_content(value_field, "2,400,000,000", evidence, ""))
-        self.assertTrue(_grounded_content(value_field, "9025.19", evidence, ""))
+        self.assertFalse(_grounded_content(value_field, "2,400,000,000", evidence, ""))
+        self.assertFalse(_grounded_content(value_field, "9025.19", evidence, ""))
         # 설명을 덧붙인 값, 근거에 없는 값, 다른 숫자의 일부는 탈락합니다.
         self.assertFalse(_grounded_content(value_field, "이서진이라는 근거가 있습니다", evidence, ""))
         self.assertFalse(_grounded_content(value_field, "김철수", evidence, ""))
@@ -2751,12 +3058,12 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
         evidence = [ToolSource(
             document_id=uuid4(), version_id=uuid4(), source_type="applicant",
             excerpt=("주식회사 솔여울계측 | 2019년 설립 | 중소기업 | 제조업. 대표자는 이\n"
-                     "서진이며 해외영업팀장 정유림이 사업을 담당한다. 희망시장 선택은 유럽이며\n"
+                     "서진이며 해외영업팀장 정유림이 사업을 담당한다.\n수출 희망 시장: 유럽\n"
                      "수출 희망 시장 조사를 진행한다."),
         )]
         value_field = {"field_label": "대표자", "writing_rules": []}
         self.assertTrue(_grounded_content(value_field, "이서진", evidence, ""))
-        self.assertTrue(_grounded_content(value_field, "정유림", evidence, ""))
+        self.assertFalse(_grounded_content(value_field, "정유림", evidence, ""))
         # 항목명을 그대로 쓴 내용은 근거에 같은 글자가 있어도 탈락합니다.
         echo_field = {"field_label": "수출 희망 시장", "writing_rules": ["희망 시장을 기재"]}
         self.assertFalse(_grounded_content(echo_field, "수출 희망 시장", evidence, ""))
@@ -2770,7 +3077,7 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
 
         evidence = [ToolSource(
             document_id=uuid4(), version_id=uuid4(), source_type="company",
-            excerpt=("희망시장 선택은 유럽이며 우선 진출국은 독일이다. 기존 아시아 유통망에 더해 "
+            excerpt=("수출 필요성: 희망시장 선택은 유럽이며 우선 진출국은 독일이다. 기존 아시아 유통망에 더해 "
                      "독일 계측기 전문 유통사를 확보하려 한다. 1년 내 유럽 매출 30,000달러를 목표로 한다."),
         )]
         sentence_field = {"field_label": "수출 필요성", "writing_rules": ["진출 희망 지역을 기재"]}
@@ -2788,6 +3095,71 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
         ))
         self.assertFalse(_grounded_content(
             sentence_field, "북미 반도체 장비 시장의 급성장에 대응하기 위해 진출합니다.", evidence, "",
+        ))
+
+    def test_grounding_rejects_mismatched_labels_and_incomplete_choices(self):
+        from app.services.llm.ljh.doc_draft_workflow import _grounded_content
+
+        evidence = [ToolSource(
+            document_id=uuid4(), version_id=uuid4(), source_type="applicant",
+            excerpt=(
+                "사업자등록번호 / 법인등록번호 | 505-86-00000 / 175111-0000000\n"
+                "주요 생산품 | 구운 곡물스낵\n"
+                "홈페이지 | https://example.com\n"
+                "희망 입점 채널 | 온라인 ☑ / 오프라인 ☑"
+            ),
+        )]
+        legal = {"field_label": "법인등록번호", "writing_rules": []}
+        homepage = {"field_label": "홈페이지", "writing_rules": []}
+        choice = {
+            "field_label": "희망 입점 채널",
+            "writing_rules": [],
+            "fill_target": {"slot_kind": "choice", "options": ["온라인", "오프라인"]},
+        }
+        self.assertFalse(_grounded_content(legal, "505-86-00000", evidence, "사업자등록번호"))
+        self.assertTrue(_grounded_content(legal, "175111-0000000", evidence, "법인등록번호"))
+        self.assertFalse(_grounded_content(homepage, "구운 곡물스낵", evidence, "주요 생산품"))
+        self.assertTrue(_grounded_content(homepage, "https://example.com", evidence, "홈페이지"))
+        self.assertFalse(_grounded_content(choice, "오프라인", evidence, "희망 입점 채널"))
+        self.assertTrue(_grounded_content(choice, "온라인, 오프라인", evidence, "희망 입점 채널"))
+        prefix = "홈페이지 | https://example."
+        value = "https://example." + "x" * (500 - len(prefix))
+        truncated = evidence[0].model_copy(update={"excerpt": "홈페이지 | " + value})
+        self.assertEqual(len(truncated.excerpt), 500)
+        self.assertFalse(_grounded_content(homepage, value, [truncated], "홈페이지"))
+        prose = evidence[0].model_copy(update={"excerpt": "홈페이지 https://example.com"})
+        self.assertFalse(_grounded_content(homepage, "https://example", [prose], "홈페이지"))
+
+    def test_recovery_requires_unambiguous_complete_labeled_values(self):
+        from app.services.llm.ljh.doc_draft_workflow import _recover_labeled_value
+
+        def source(excerpt):
+            return ToolSource(document_id=uuid4(), version_id=uuid4(),
+                              source_type="applicant", excerpt=excerpt)
+
+        field = {
+            "field_label": "기업명", "writing_rules": [],
+            "fill_target": {"kind": "table_cell"},
+        }
+        same = [source("기업명 | 가나다"), source("회사명: 가나다")]
+        self.assertEqual(_recover_labeled_value(field, same), ("가나다", [0, 1]))
+        self.assertIsNone(_recover_labeled_value(field, [*same, source("기업명 | 다른회사")]))
+        self.assertIsNone(_recover_labeled_value(field, [source("기업명 | 가나다\n회사명 | 다른회사")]))
+        self.assertIsNone(_recover_labeled_value(field, [source("담당자 | 가나다")]))
+        self.assertIsNone(_recover_labeled_value({**field, "fill_target": None}, same))
+        self.assertIsNone(_recover_labeled_value({
+            **field, "fill_target": {"slot_kind": "choice", "options": ["가나다"]},
+        }, same))
+        birthday = {**field, "field_label": "대표자생년월일"}
+        self.assertEqual(_recover_labeled_value(
+            birthday, [source("대표자명 / 생년월일 | 최은서 / 1984. 07. 19.")],
+        ), ("1984. 07. 19.", [0]))
+        self.assertIsNone(_recover_labeled_value(
+            birthday, [source("담당자명 / 생년월일 | 최은서 / 1984. 07. 19.")],
+        ))
+        website = {**field, "field_label": "홈페이지"}
+        self.assertIsNone(_recover_labeled_value(
+            website, [source("홈페이지 | https://example.")],
         ))
 
     def test_hierarchical_label_uses_leaf_for_exact_evidence_check(self):
@@ -3729,6 +4101,132 @@ class FormSlotDraftTests(unittest.TestCase):
         }]
         return helper, template
 
+    @unittest.skipUnless(os.getenv("RUN_DB_TESTS") == "1", "Requires local PostgreSQL")
+    def test_pdf_extracted_docx_uses_original_table_coordinates_and_sources(self):
+        import hashlib
+        from tempfile import TemporaryDirectory
+        from docx import Document as DocxDocument
+        from sqlalchemy import insert, select
+        from sqlalchemy.orm import sessionmaker
+        from app.database import get_engine
+        from app.models import (
+            Announcement, Document, DocumentBlock, DocumentVersion, DraftSectionSource, Folder,
+            NativeFormBlock, Preparation, User,
+        )
+        from app.services.llm.ljh.doc_draft_persistence import persist_draft_node
+        from app.services.llm.ljh.doc_draft_workflow import load_selected_form_node
+
+        user, folder, prep, doc_id, version_id = [uuid4() for _ in range(5)]
+        notice = "DOCX_NATIVE_" + uuid4().hex
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        helper.state["context"] = helper.state["context"].model_copy(
+            update={"user_id": user, "announcement_id": notice}
+        )
+        connection = get_engine().connect()
+        transaction = connection.begin()
+        try:
+            with TemporaryDirectory() as directory:
+                root = Path(directory)
+                template = root / "original.docx"
+                document = DocxDocument()
+                for label in ("기업명", "담당자"):
+                    table = document.add_table(rows=1, cols=2)
+                    table.cell(0, 0).text = label
+                document.save(template)
+                original = template.read_bytes()
+                connection.execute(insert(User).values(id=user, username="docx-" + user.hex, password_hash="test"))
+                connection.execute(insert(Announcement).values(id=notice, title="DOCX form test"))
+                root_folder = connection.scalar(
+                    select(Folder.id).where(Folder.owner_id == user, Folder.parent_id.is_(None))
+                )
+                connection.execute(insert(Folder).values(id=folder, owner_id=user, parent_id=root_folder, name="Test"))
+                connection.execute(insert(Preparation).values(id=prep, owner_id=user, folder_id=folder, announcement_id=notice))
+                connection.execute(insert(Document).values(
+                    id=doc_id, owner_id=user, folder_id=folder, preparation_id=prep,
+                    source_type="user_upload", name="original.docx", relative_path="original.docx",
+                ))
+                connection.execute(insert(DocumentVersion).values(
+                    id=version_id, document_id=doc_id, version_number=1,
+                    sha256=hashlib.sha256(original).hexdigest(), storage_key="original.docx",
+                    mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    byte_size=len(original), is_current=True, extraction_status="completed",
+                ))
+                for index, content in enumerate(("기업명 | ", "담당자 | ")):
+                    connection.execute(insert(DocumentBlock).values(
+                        id=uuid4(), version_id=version_id, block_index=index,
+                        block_type="table", page_number=index + 1, content=content,
+                        table_data={"rows": [[content, ""]]},
+                        source_locator={"table_index": 0, "page_number": index + 1},
+                        extraction_method="direct",
+                    ))
+                connection.execute(insert(DocumentBlock).values(
+                    id=uuid4(), version_id=version_id, block_index=2,
+                    block_type="paragraph", page_number=2, content="서명 ____",
+                    source_locator={"paragraph_index": 0, "page_number": 2},
+                    extraction_method="direct",
+                ))
+                factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint", expire_on_commit=False)
+                with patch("app.database.get_session_factory", return_value=factory), patch(
+                    "app.services.llm.ljh.doc_draft_workflow._require_current_scope",
+                    return_value=SimpleNamespace(id=prep, folder_id=folder),
+                ), patch("app.services.document_readiness.completed_embedding_version_ids",
+                    return_value={version_id}
+                ), patch("app.services.notice_store.storage_path", side_effect=lambda key: root / key), patch(
+                    "app.services.llm.ljh.doc_draft_persistence._require_current_scope",
+                    return_value=SimpleNamespace(id=prep, folder_id=folder),
+                ):
+                    state = {"context": helper.state["context"], "form_document_id": doc_id}
+                    loaded = load_selected_form_node(state)
+                    repeated = load_selected_form_node(state)
+                    native = [block for block in loaded["form_blocks"] if block["block_type"] == "table"]
+                    self.assertEqual(len(native), 2)
+                    self.assertEqual([block["source_locator"]["table_index"] for block in native], [0, 1])
+                    self.assertEqual(
+                        [block["native_block_id"] for block in native],
+                        [block["native_block_id"] for block in repeated["form_blocks"] if block["block_type"] == "table"],
+                    )
+                    self.assertEqual(
+                        len(connection.scalars(select(NativeFormBlock).where(NativeFormBlock.version_id == version_id)).all()),
+                        2,
+                    )
+                    helper.state.update(loaded)
+                    extracted = helper.run_extraction([{
+                        "label": "서명", "value_status": "blank", "source_block_indexes": [2],
+                        "target_block_index": 2, "target_marker": "____",
+                    }])
+                    fields = {field["field_label"]: field for field in extracted["form_fields"]}
+                    self.assertIsNone(fields["서명"]["fill_target"])
+                    self.assertEqual(fields["기업명"]["sources"][0].native_block_id, native[0]["native_block_id"])
+                    self.assertEqual(fields["담당자"]["sources"][0].native_block_id, native[1]["native_block_id"])
+                    sections = [
+                        {"field_key": fields[label]["field_key"], "field_label": label,
+                         "position": position, "writing_rules": {}, "content": value,
+                         "value_status": "blank", "fill_target": fields[label]["fill_target"],
+                         "sources": fields[label]["sources"], "missing_information": [], "status": "generated"}
+                        for position, (label, value) in enumerate((("기업명", "가나다"), ("담당자", "홍길동")))
+                    ]
+                    saved = persist_draft_node(helper.state["context"], {
+                        "preparation_id": prep, "selected_form": loaded["selected_form"],
+                        "sections": sections, "missing_information": [],
+                    })
+                    stored_sources = connection.execute(
+                        select(DraftSectionSource).where(DraftSectionSource.version_id == version_id)
+                    ).all()
+                    self.assertEqual(
+                        {source.native_block_id for source in stored_sources},
+                        {block["native_block_id"] for block in native},
+                    )
+                    payload, _, _, _, applied = render_draft_file(template, "Draft", saved["sections"])
+                    rendered = DocxDocument(BytesIO(payload))
+                    self.assertEqual(applied, 2)
+                    self.assertEqual(rendered.tables[0].cell(0, 1).text, "가나다")
+                    self.assertEqual(rendered.tables[1].cell(0, 1).text, "홍길동")
+                    self.assertEqual(template.read_bytes(), original)
+        finally:
+            transaction.rollback()
+            connection.close()
+
     def test_docx_table_slots_skip_the_model_and_fill_choice_placeholder_and_inline(self):
         from tempfile import TemporaryDirectory
 
@@ -3772,7 +4270,7 @@ class FormSlotDraftTests(unittest.TestCase):
 
     def test_choice_answer_outside_the_options_is_kept_but_not_written_to_the_file(self):
         source = ToolSource(document_id=uuid4(), version_id=uuid4(), page_number=1,
-                            excerpt="당사는 중소기업이며 사회적기업 인증을 받았다.",
+                            excerpt="기업구분: 중소기업\n인증: 사회적기업",
                             source_type="applicant")
         field = {
             "field_key": "field_001", "field_label": "기업구분", "label_path": ["기업구분"],

@@ -174,6 +174,7 @@ class ParagraphDatabaseTests(unittest.TestCase):
             Preparation, User,
         )
         from app.models.document_paragraphs import document_paragraph_embeddings as vectors
+        from app.models.document_paragraphs import DocumentParagraph, DocumentParagraphBlock
         from app.services.document_paragraph_embedding import ensure_version_paragraph_embeddings
         from app.services.llm.contracts import AgentContext
         from app.services.llm.ljh.doc_draft_workflow import retrieve_evidence_node
@@ -213,6 +214,22 @@ class ParagraphDatabaseTests(unittest.TestCase):
                 db.flush()
                 applicant_vector = {**fake_vector, "embedding": [0.0, 1.0]}
                 ensure_version_paragraph_embeddings(db, version.id, embed=lambda _: applicant_vector)
+                paragraph = db.scalar(select(DocumentParagraph).where(DocumentParagraph.version_id == version.id))
+                first_link = db.scalar(select(DocumentParagraphBlock).where(
+                    DocumentParagraphBlock.paragraph_id == paragraph.id
+                ))
+                second_block = DocumentBlock(
+                    version_id=version.id, block_index=1, block_type="paragraph", page_number=1,
+                    source_locator={}, content="둘째 출처", extraction_method="direct",
+                )
+                db.add(second_block)
+                db.flush()
+                db.add(DocumentParagraphBlock(
+                    paragraph_id=paragraph.id, version_id=version.id, block_id=second_block.id,
+                    source_order=first_link.source_order + 1, source_start=0, source_end=2,
+                    source_role="content",
+                ))
+                first_block_id = first_link.block_id
                 for index in range(3):
                     notice_document = Document(
                         source_type="announcement", announcement_id=notice,
@@ -253,6 +270,7 @@ class ParagraphDatabaseTests(unittest.TestCase):
                 self.assertEqual(len(result), 1)
                 self.assertEqual(result[0].excerpt, "회사명: 가람 상사")
                 self.assertEqual(result[0].source_type, "applicant")
+                self.assertEqual(result[0].block_id, first_block_id)
                 with factory() as db:
                     db.execute(update(vectors).values(input_hash="stale"))
                     db.commit()
