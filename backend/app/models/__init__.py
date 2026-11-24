@@ -1,4 +1,5 @@
 from app.models.auth import User, Session, Folder
+from app.models.document_classification import DocumentClassificationRun
 from app.models.announcement_jobs import AnnouncementEmbeddingJob
 from app.models.announcements import Announcement, Preparation, NoticeSyncState
 from app.models.documents import (
@@ -27,6 +28,7 @@ from app.models.drafts import Draft, DraftSection, DraftSectionSource, DraftRevi
 from app.models.document_paragraphs import DocumentParagraph, DocumentParagraphBlock
 
 __all__ = [
+    "DocumentClassificationRun",
     "CompanyInformationDocument",
     "CompanyInformationUnit",
     "DocumentParagraph",

@@ -18,6 +18,7 @@ from app.routers.auth import router as auth_router
 from app.routers.admin import router as admin_router
 from app.routers.chat import router as chat_router
 from app.routers.preparations import router as preparations_router
+from app.routers.document_classification import router as classification_router
 from app.routers.ocr import router as ocr_router
 from app.routers.company_information import router as company_information_router
 
@@ -30,6 +31,7 @@ async def lifespan(app):
     company_task = None
     from app.services.announcement_worker_process import supervise
     upload_task = asyncio.create_task(supervise(stop, module="app.services.chat_upload_worker"))
+    classification_task = asyncio.create_task(supervise(stop, module="app.services.document_classification_worker"))
     if os.getenv("COMPANY_INFORMATION_ENABLED", "true").lower() in ("1", "true", "yes"):
         from app.services.announcement_worker_process import supervise
 
@@ -53,6 +55,7 @@ async def lifespan(app):
     finally:
         stop.set()
         await upload_task
+        await classification_task
         if task:
             await task
         if embedding_task:
@@ -66,6 +69,7 @@ async def lifespan(app):
 
 app = FastAPI(title="AutoDocument API", version="0.1.0", lifespan=lifespan)
 app.include_router(notices_router)
+app.include_router(classification_router)
 app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(chat_router)
