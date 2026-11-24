@@ -9,6 +9,7 @@ from hwpx.hwp5.package import convert, to_hwpx_bytes
 from hwpx.opc.security import guard_xml_bytes, guard_zip_file, read_member
 
 from .doc_draft_models import _is_blank_slot
+from .form_slots import pick_title
 
 _SECTION = re.compile(r"Contents/section(\d+)\.xml")
 _SAFE_PARAGRAPH_TAGS = {
@@ -140,13 +141,14 @@ def native_form_tables(data: bytes, suffix: str) -> tuple[list[dict], int]:
                     while node is not None and node not in top_position:
                         node = parents.get(node)
                     if node is not None:
-                        title = next(
-                            (
-                                text for child in reversed(top_level[:top_position[node]])
-                                if (text := " ".join(_paragraph_text(child).split()))
-                            ),
-                            None,
-                        )
+                        before = []
+                        for child in reversed(top_level[:top_position[node]]):
+                            text = " ".join(_paragraph_text(child).split())
+                            if text:
+                                before.insert(0, text)
+                                if len(before) == 3:
+                                    break
+                        title = pick_title(before)
                 # title: 표 위 제목 문단(form_slots가 입력 자리 이름의 첫 단계로 씁니다).
                 structure = {"parent": parent, "cells": cells, "title": title}
                 validated_tables[table_index] = structure

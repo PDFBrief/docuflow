@@ -24,6 +24,7 @@ from .form_slots import (
     fill_inline,
     find_slots,
     mark_options,
+    pick_title,
 )
 
 log = logging.getLogger(__name__)
@@ -43,17 +44,17 @@ def docx_slot_structures(path: Path) -> dict[int, dict]:
 
     document = DocxDocument(str(path))
     structures: dict[int, dict] = {}
-    title = None
+    before: list[str] = []
     table_index = 0
     for element in document.element.body.iterchildren():
         if element.tag == qn("w:p"):
             text = " ".join("".join(t.text or "" for t in element.iter(qn("w:t"))).split())
             if text:
-                title = text
+                before = [*before[-2:], text]
         elif element.tag == qn("w:tbl"):
             structures[table_index] = {
                 "cells": docx_table_cells(Table(element, document)),
-                "title": title,
+                "title": pick_title(before),
             }
             table_index += 1
     return structures
