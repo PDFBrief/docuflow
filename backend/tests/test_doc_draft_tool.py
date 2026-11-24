@@ -2591,6 +2591,92 @@ class DraftExtractionWarningTests(unittest.TestCase):
 
 
 class NativeHancomCoordinatesTests(unittest.TestCase):
+    def test_header_coordinates_resolve_to_unambiguous_blank_cells_below(self):
+        from hwpx import HwpxDocument
+        from app.services.llm.ljh.doc_draft_hancom import native_form_tables
+
+        doc = HwpxDocument.new()
+        table = doc.add_table(2, 2)
+        table.cell(0, 0).set_text("회사명")
+        table.cell(0, 1).set_text("대표자")
+        output = BytesIO()
+        doc.save_to_stream(output)
+        tables, skipped = native_form_tables(output.getvalue(), ".hwpx")
+        self.assertEqual(skipped, 0)
+        source = tables[0]
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        helper.state["selected_form"]["name"] = "application.hwpx"
+        block_id = uuid4()
+        helper.state["form_blocks"] = [{
+            "block_id": block_id, "native_block_id": block_id, "block_index": 0,
+            "page_number": None, "block_type": "table", "content": source["content"],
+            "table_data": source["table_data"], "native_structure": source["structure"],
+            "source_locator": {"section_index": 0, "table_index_in_section": 0},
+        }]
+        fields = [
+            {"label": label, "value_status": "blank", "source_block_indexes": [0],
+             "target_block_index": 0, "target_row": 0, "target_column": column}
+            for column, label in enumerate(("회사명", "대표자"))
+        ]
+        result = helper.run_extraction(fields)
+        self.assertEqual(
+            [(field["fill_target"]["row"], field["fill_target"]["column"])
+             for field in result["form_fields"]],
+            [(1, 0), (1, 1)],
+        )
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "form.hwpx"
+            original = output.getvalue()
+            path.write_bytes(original)
+            content, _, _, _, applied = render_draft_file(path, "Draft", [
+                {"field_label": field["field_label"], "content": value,
+                 "fill_target": field["fill_target"], "value_status": "blank"}
+                for field, value in zip(result["form_fields"], ("테스트 회사", "홍길동"))
+            ])
+            self.assertEqual(applied, 2)
+            rendered = HwpxDocument.open(content)
+            self.assertEqual(rendered.tables[0].cell(1, 0).text, "테스트 회사")
+            self.assertEqual(rendered.tables[0].cell(1, 1).text, "홍길동")
+            self.assertEqual(path.read_bytes(), original)
+
+        fields[0]["label"] = "다른 이름"
+        fields[1]["hierarchy_unclear"] = True
+        result = helper.run_extraction(fields)
+        self.assertTrue(all(field["fill_target"] is None for field in result["form_fields"]))
+
+    def test_header_coordinate_recovery_rejects_ambiguous_table_shapes(self):
+        from app.services.llm.ljh.doc_draft_workflow import _recover_header_cell_target
+
+        field = ParsedFormField.model_validate({
+            "label": "회사명", "value_status": "blank", "source_block_indexes": [0],
+            "target_block_index": 0, "target_row": 0, "target_column": 0,
+        })
+        block = {
+            "row_offset": 0, "rows": [["회사명", "대표자"], ["", ""]],
+            "writable_cells": [[1, 0], [1, 1]],
+            "_native_cells": [
+                {"row": row, "column": column, "row_span": 1, "column_span": 1}
+                for row in range(2) for column in range(2)
+            ],
+        }
+        cases = [
+            {**block, "rows": [["회사명", "회사명"], ["", ""]]},
+            {**block, "rows": [["회사명", "대표자"], ["기존 값", ""]]},
+            {**block, "writable_cells": [[1, 0]]},
+            {**block, "ancestor_context": [{"cells": []}]},
+            {**block, "column_start": 0, "column_end": 1},
+            {**block, "_native_cells": [
+                {**cell, "column_span": 2} if cell["row"] == 0 and cell["column"] == 0 else cell
+                for cell in block["_native_cells"]
+            ]},
+        ]
+        for ambiguous in cases:
+            with self.subTest(block=ambiguous):
+                self.assertIs(_recover_header_cell_target(field, [ambiguous]), field)
+
     def _nested_form(self):
         from hwpx import HwpxDocument
         from app.services.llm.ljh.doc_draft_hancom import native_form_tables

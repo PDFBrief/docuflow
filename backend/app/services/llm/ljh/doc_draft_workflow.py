@@ -947,6 +947,49 @@ def _form_field_target(field: ParsedFormField) -> tuple[str | int, ...] | None:
     return None
 
 
+def _recover_header_cell_target(field: ParsedFormField, fragments: list[dict]) -> ParsedFormField:
+    if (
+        field.value_status != "blank"
+        or field.existing_value is not None
+        or field.hierarchy_unclear
+        or len(field.label_path) > 1
+        or field.target_row != 0
+        or field.target_column is None
+        or field.target_block_index not in field.source_block_indexes
+        or field.target_marker is not None
+        or field.target_acro_field is not None
+    ):
+        return field
+    for block in fragments:
+        rows = block.get("rows")
+        cells = block.get("_native_cells")
+        if (
+            block.get("row_offset", 0) != 0
+            or "column_start" in block
+            or block.get("ancestor_context")
+            or not isinstance(rows, list) or len(rows) != 2
+            or not all(isinstance(row, list) for row in rows)
+            or len(rows[0]) < 2 or len(rows[0]) != len(rows[1])
+            or not isinstance(cells, list) or len(cells) != len(rows[0]) * 2
+            or any(cell["row_span"] != 1 or cell["column_span"] != 1 for cell in cells)
+            or field.target_column >= len(rows[0])
+        ):
+            continue
+        compact = lambda value: "".join(str(value or "").casefold().split())
+        labels = [compact(cell) for cell in rows[0]]
+        if (
+            not all(labels)
+            or any(_is_blank_slot(cell) for cell in rows[0])
+            or any(not _is_blank_slot(cell) for cell in rows[1])
+            or len(set(labels)) != len(labels)
+            or labels[field.target_column] != compact(field.label)
+            or any([1, column] not in block.get("writable_cells", []) for column in range(len(labels)))
+        ):
+            continue
+        return field.model_copy(update={"target_row": 1})
+    return field
+
+
 def _is_attachment_heading(field: ParsedFormField, blocks: dict[int, FormBlock]) -> bool:
     if (
         _form_field_target(field) is not None
@@ -1516,6 +1559,17 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
         column_fragment = next(
             (block for block in chunk if "column_start" in block), None
         )
+        corrected_fields = [
+            _recover_header_cell_target(field, chunk_blocks_by_index.get(field.target_block_index, []))
+            for field in parsed.fields
+        ]
+        corrected_count = sum(before is not after for before, after in zip(parsed.fields, corrected_fields))
+        if corrected_count:
+            log.info(
+                "draft_form_structure_header_targets_corrected request_id=%s chunk=%s field_count=%d",
+                state["context"].request_id, chunk_label, corrected_count,
+            )
+        parsed.fields = corrected_fields
         invalid_targets: list[ParsedFormField] = []
         for field in parsed.fields:
             if blocked_indexes.intersection(field.source_block_indexes):
