@@ -2312,17 +2312,80 @@ _WON_FACTORS = {"원": 1, "천원": 10**3, "만원": 10**4, "백만원": 10**6, 
 _MONEY = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*(억|천만|백만|만|천)?\s*원")
 
 
-def _money_grounded(texts: list[str], value: str, unit: str) -> bool:
-    """칸 단위로 바꾼 금액이 근거의 금액과 같은지 봅니다("70백만원" = 천원 단위 70000)."""
+def _money_grounded(
+    texts: list[str], value: str, unit: str, stems: set[str] | None = None
+) -> bool:
+    """칸 단위로 바꾼 금액이 근거의 금액과 같은지 봅니다("70백만원" = 천원 단위 70000).
+
+    stems가 있으면 그 금액 앞뒤 토막에 자리 이름의 낱말이 있어야 합니다
+    ("선정금액" 칸에 "민간현금 20백만원"의 20,000이 들어가는 것을 막음).
+    """
     try:
         target = float(value.replace(",", "")) * _WON_FACTORS[unit]
     except (KeyError, ValueError):
         return False
-    for text in texts:
-        for number, prefix in _MONEY.findall(text.replace("\n", " ")):
+    for raw in texts:
+        text = raw.replace("\n", " ")
+        for found in _MONEY.finditer(text):
+            number, prefix = found.group(1), found.group(2)
             amount = float(number.replace(",", "")) * _WON_FACTORS[(prefix or "") + "원"]
-            if abs(amount - target) < 0.5:
+            if abs(amount - target) >= 0.5:
+                continue
+            if not stems:
                 return True
+            before = _SEGMENT_BREAK.split(text[:found.start()])[-1]
+            after = _SEGMENT_BREAK.split(text[found.end():])[0]
+            if any(stem in before or stem in after for stem in stems):
+                return True
+    return False
+
+
+_SEGMENT_BREAK = re.compile(r"[,，.。;；|/\n]")
+_COMPANY_MARK = re.compile(r"주식회사|㈜|\(주\)|유한회사|재단법인|사단법인|협동조합")
+_DATE_VALUE = re.compile(r"^(\d{4})\s*[.\-/년]\s*(\d{1,2})(?:\s*[.\-/월]\s*(\d{1,2}))?\s*[.일]?\s*$")
+
+
+def _label_stems(field: FormFieldState) -> set[str]:
+    """자리 이름의 끝 두 단계에서 낱말 앞부분들("대표자 성명" → 대표, 대표자, 성명)."""
+    path = field.get("label_path") or [field["field_label"]]
+    stems = set()
+    for part in path[-2:]:
+        for token in re.findall(r"[가-힣a-z]{2,}", _normalize_text(part)):
+            for length in range(max(2, len(token) - 3), len(token) + 1):
+                stems.add(token[:length])
+    return stems
+
+
+def _value_variants(value: str) -> list[str]:
+    """날짜는 근거에 다른 모양으로 적힐 수 있습니다("2020. 03." ↔ "2020년 3월")."""
+    found = _DATE_VALUE.match(value)
+    if not found:
+        return [value]
+    year, month, day = found.group(1), int(found.group(2)), found.group(3)
+    variants = [value, f"{year}년 {month}월", f"{year}.{month:02d}", f"{year}. {month}.", f"{year}-{month:02d}"]
+    if day and int(day):
+        variants = [f"{year}년 {month}월 {int(day)}일", f"{year}.{month:02d}.{int(day):02d}", *variants]
+    return variants
+
+
+def _slot_value_grounded(field: FormFieldState, value: str, texts: list[str]) -> bool:
+    """표 자리 값이 근거 문장 속에서 그 자리 이름 가까이에 있는지 봅니다.
+
+    회사 자료는 "기관명: …"처럼 항목을 붙여 쓰지 않고 "대표는 김하린, 과제책임자는 정규직
+    개발팀장 이도현"처럼 문장으로 씁니다. 값이 들어 있는 토막(쉼표·마침표·줄바꿈 사이)에
+    자리 이름의 낱말(대표, 과제책임자, 상시근로자 등)이 있으면 그 자리의 값으로 인정합니다.
+    회사 이름은 '주식회사' 같은 표시와 함께 근거에 그대로 있으면 인정합니다.
+    """
+    stems = _label_stems(field)
+    for text in (t for raw in texts for t in (raw, *_joined_variants(raw))):
+        for variant in _value_variants(value):
+            for found in _value_matches(text, variant):
+                if _COMPANY_MARK.search(variant):
+                    return True
+                before = _SEGMENT_BREAK.split(text[:found.start()])[-1]
+                after = _SEGMENT_BREAK.split(text[found.end():])[0]
+                if any(stem in before or stem in after for stem in stems):
+                    return True
     return False
 
 
@@ -2346,7 +2409,11 @@ def _grounded_content(
     unit = money_unit(field["field_label"])
     if unit and re.fullmatch(r"[\d,]+(?:\.\d+)?", value):
         # 환산 없이 근거 숫자를 그대로 옮긴 값("70")은 단위가 달라 틀린 값입니다.
-        return _money_grounded(texts, value, unit)
+        return _money_grounded(texts, value, unit, _label_stems(field))
+    target = field.get("fill_target") or {}
+    if (target.get("slot_kind") not in (None, "choice") and "\n" not in value
+            and _slot_value_grounded(field, value, texts)):
+        return True
     names = _field_names(field)
     names.discard("")
     if not names:
@@ -2368,7 +2435,20 @@ def _grounded_content(
             supported = chosen_options(marked, options)
             if supported and set(chosen) == set(supported):
                 return True
-        return False
+        # 회사 자료가 고른 선택지를 문장 속에 그대로 쓴 경우("… / 시작품 연구개발 지원 / …").
+        # 선택지 목록을 늘어놓은 글(다른 선택지도 함께 있거나 상자 바로 뒤)은 인정하지 않습니다.
+        others = [option for option in options if option not in chosen]
+        return all(
+            any(
+                any(
+                    not re.search(r"[□☐◻]\s*$", text[:found.start()])
+                    for found in _value_matches(text, _comparable(option))
+                )
+                and not any(_comparable(other) in text for other in others)
+                for text in texts
+            )
+            for option in chosen
+        )
     if _is_short_value(field, value):
         compact = re.sub(r"\s+", "", value)
         return any(re.sub(r"\s+", "", match) == compact for match in matches) or any(
