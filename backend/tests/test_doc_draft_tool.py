@@ -117,6 +117,22 @@ class FormFieldExtractionTests(unittest.TestCase):
         self.assertEqual(field["value_status"], "filled")
         self.assertEqual(field["sources"][0].block_id, self.block_id)
 
+    def test_field_diagnostic_logs_existing_value_and_blank_target(self):
+        self.state["form_blocks"][0]["content"] = "회사명: 가나다 주식회사\n대표자: ____"
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="INFO") as logs:
+            self.run_extraction([
+                {"label": "회사명", "value_status": "filled", "existing_value": "가나다 주식회사",
+                 "source_block_indexes": [0]},
+                {"label": "대표자", "value_status": "blank", "source_block_indexes": [0],
+                 "target_block_index": 0, "target_marker": "____"},
+            ])
+        records = [record.getMessage() for record in logs.records if "draft_diagnostic_field" in record.getMessage()]
+        self.assertEqual(len(records), 2)
+        first, second = [json.loads(entry.split(" data=", 1)[1]) for entry in records]
+        self.assertEqual((first["field_label"], first["existing_value"]), ("회사명", "가나다 주식회사"))
+        self.assertEqual(second["value_status"], "blank")
+        self.assertEqual(second["fill_target"]["marker"], "____")
+
     def test_attachment_heading_is_not_extracted_as_an_unlocated_field(self):
         self.state["form_blocks"][0]["content"] = "붙임 4\n회사명: ____"
         result = self.run_extraction([
@@ -1959,10 +1975,11 @@ class DraftGenerationBatchTests(unittest.TestCase):
         state["selected_form"] = {"version_id": uuid4()}
         state["company_summary_ready_for_draft"] = True
         paragraph_id, document_id, version_id, block_id = (uuid4() for _ in range(4))
+        original_text = "주소: 원본주소\n" + "x" * 550
         db = MagicMock()
         db.execute.side_effect = [
             SimpleNamespace(all=lambda: []),
-            SimpleNamespace(first=lambda: (document_id, version_id, block_id, 1, "주소: 원본주소")),
+            SimpleNamespace(first=lambda: (document_id, version_id, block_id, 1, original_text)),
         ]
         session = MagicMock()
         session.__enter__.return_value = db
@@ -1978,15 +1995,58 @@ class DraftGenerationBatchTests(unittest.TestCase):
         }):
             sources = retrieve_evidence_node(state)["field_evidence"][0]
         self.assertEqual(len(sources), 1)
-        self.assertEqual(sources[0].excerpt, "주소: 원본주소")
+        self.assertEqual(sources[0].excerpt, original_text[:500])
         self.assertEqual(sources[0].block_id, block_id)
-        entry = "\n".join(logs.output)
+        entry = next(record.getMessage() for record in logs.records
+                     if "draft_evidence_retrieved" in record.getMessage())
         self.assertIn("field_position=0", entry)
         self.assertIn("company_search=ok", entry)
         self.assertIn("company_result_count=1", entry)
         self.assertIn("company_count=1", entry)
         self.assertNotIn("원본주소", entry)
-        self.assertNotIn("요약주소", entry)
+        source_entry = next(record.getMessage() for record in logs.records
+                            if "draft_diagnostic_source" in record.getMessage())
+        diagnostic = json.loads(source_entry.split(" data=", 1)[1])
+        self.assertEqual(diagnostic["original_text"], original_text)
+        self.assertEqual(diagnostic["paragraph_id"], str(paragraph_id))
+        self.assertEqual(diagnostic["source"]["excerpt"], original_text[:500])
+        self.assertNotIn("요약주소", source_entry)
+
+    def test_applicant_retrieval_logs_full_original_paragraph(self):
+        from unittest.mock import MagicMock
+        from app.services.llm.ljh.doc_draft_workflow import retrieve_evidence_node
+
+        state = self.fields_state(1)
+        state["form_fields"][0]["sources"] = []
+        state["selected_form"] = {"version_id": uuid4()}
+        document_id, version_id, paragraph_id, block_id = (uuid4() for _ in range(4))
+        original_text = "업체명: 예시\n" + "x" * 550
+        row = (
+            SimpleNamespace(id=document_id, source_type="user_upload"),
+            SimpleNamespace(id=version_id),
+            SimpleNamespace(id=paragraph_id, content=original_text),
+            SimpleNamespace(),
+            SimpleNamespace(id=block_id, page_number=1),
+        )
+        db = MagicMock()
+        db.execute.return_value.all.return_value = [row]
+        session = MagicMock()
+        session.__enter__.return_value = db
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="INFO") as logs, patch(
+            "app.database.get_session_factory", return_value=lambda: session
+        ), patch("app.services.llm.ljh.doc_draft_workflow._require_current_scope",
+            return_value=SimpleNamespace(id=uuid4())
+        ), patch("app.services.summary_embedding.embed_summary",
+            return_value={"embedding": [0.1], "dimensions": 1}
+        ):
+            sources = retrieve_evidence_node(state)["field_evidence"][0]
+        entry = next(record.getMessage() for record in logs.records
+                     if "draft_diagnostic_source" in record.getMessage())
+        diagnostic = json.loads(entry.split(" data=", 1)[1])
+        self.assertEqual(diagnostic["original_text"], original_text)
+        self.assertEqual(diagnostic["paragraph_id"], str(paragraph_id))
+        self.assertEqual(diagnostic["source"]["source_type"], "applicant")
+        self.assertEqual(diagnostic["source"]["excerpt"], sources[0].excerpt)
 
     def test_company_retrieval_rejects_selected_form_and_accepts_all_other_refs(self):
         from unittest.mock import MagicMock
@@ -2049,28 +2109,40 @@ class DraftGenerationBatchTests(unittest.TestCase):
             "version_id": uuid4(), "source_type": "applicant", "excerpt": "Field 000: applicant",
         })
         company = self.source.model_copy(update={
-            "version_id": uuid4(), "source_type": "company", "excerpt": "Field 000: company",
+            "version_id": uuid4(), "source_type": "company",
+            "excerpt": "Field 000: company\n" + "x" * 320,
         })
-        state["field_evidence"] = [[applicant, company]]
+        state["field_evidence"] = [[applicant, self.source, company]]
         real_client = httpx.Client
 
         def respond(request):
             payload = json.loads(request.content)
             field = json.loads(payload["messages"][1]["content"])["fields"][0]
-            self.assertEqual(field["evidence"], [company.excerpt, applicant.excerpt])
+            self.assertEqual(field["evidence"], [company.excerpt[:300], applicant.excerpt])
             return httpx.Response(200, json={"done": True, "message": {
                 "content": json.dumps({"sections": [{
                     "content": "company", "evidence_indexes": [0],
                 }]}),
             }})
 
-        with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm), patch(
+        with self.assertLogs("app.services.llm.ljh.doc_draft_workflow", level="INFO") as logs, patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm
+        ), patch(
             "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
             side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
         ):
             section = generate_grounded_sections_node(state)["sections"][0]
         self.assertEqual(section["content"], "company")
         self.assertEqual(section["sources"], [company])
+        entry = next(record.getMessage() for record in logs.records
+                     if "draft_diagnostic_evidence" in record.getMessage())
+        self.assertIn("field_position=0", entry)
+        candidates = json.loads(entry.split(" data=", 1)[1])["candidates"]
+        self.assertEqual([candidate["index"] for candidate in candidates], [0, 1])
+        self.assertEqual([candidate["source_type"] for candidate in candidates], ["company", "applicant"])
+        self.assertEqual([candidate["excerpt"] for candidate in candidates], [company.excerpt, applicant.excerpt])
+        self.assertEqual(candidates[0]["version_id"], str(company.version_id))
+        self.assertEqual(candidates[0]["block_id"], str(company.block_id))
 
     def test_company_search_error_is_distinguishable_from_no_results(self):
         from fastapi import HTTPException
@@ -2131,7 +2203,21 @@ class DraftGenerationBatchTests(unittest.TestCase):
         self.assertIn("content_present=False", first)
         self.assertIn("verification=failed", second)
         self.assertIn("content_accepted=False", second)
-        self.assertNotIn("private", "\n".join(entries))
+        self.assertNotIn("private", first)
+        self.assertNotIn("private", second)
+        proposals = [entry for entry in entries if "draft_diagnostic_proposal" in entry]
+        self.assertEqual(len(proposals), 2)
+        diagnostic = json.loads(proposals[1].split(" data=", 1)[1])
+        self.assertEqual(diagnostic["proposed_value"], "private value")
+        self.assertEqual(diagnostic["evidence_indexes"], [0])
+        self.assertEqual(diagnostic["evidence_source_types"], ["applicant"])
+        self.assertNotIn("private source", "\n".join(proposals))
+        evidence = [entry for entry in entries if "draft_diagnostic_evidence" in entry]
+        self.assertEqual(len(evidence), 2)
+        self.assertEqual(
+            json.loads(evidence[1].split(" data=", 1)[1])["candidates"][0]["excerpt"],
+            "private source",
+        )
 
     def test_file_render_log_reports_positions_values_and_applied_count(self):
         from tempfile import TemporaryDirectory

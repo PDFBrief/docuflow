@@ -1982,6 +1982,16 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
                 "sources": sources,
             }
         )
+        log.info(
+            "draft_diagnostic_field request_id=%s field_position=%d data=%s",
+            state["context"].request_id, position,
+            json.dumps({
+                "field_label": form_fields[-1]["field_label"],
+                "value_status": value_status,
+                "existing_value": existing_value,
+                "fill_target": fill_target,
+            }, ensure_ascii=False),
+        )
 
     return {
         "form_field_extraction_status": "ready",
@@ -2103,6 +2113,18 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
     model = os.getenv("SUMMARY_EMBEDDING_MODEL", "bge-m3:latest")
     _, _, _, chunking_signature = paragraph_settings()
     per_field: list[list[ToolSource]] = []
+
+    def log_original_source(index: int, source: ToolSource, paragraph_id: UUID, content: str) -> None:
+        log.info(
+            "draft_diagnostic_source request_id=%s field_position=%d data=%s",
+            ctx.request_id, index,
+            json.dumps({
+                "source": source.model_dump(mode="json"),
+                "paragraph_id": str(paragraph_id),
+                "original_text": content,
+            }, ensure_ascii=False),
+        )
+
     with get_session_factory()() as db:
         prep = _require_current_scope(db, ctx)
         for index, field in enumerate(state.get("form_fields", [])):
@@ -2201,6 +2223,7 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                 )
                 if source not in sources:
                     sources.append(source)
+                    log_original_source(index, source, paragraph.id, paragraph.content)
             if state.get("company_summary_ready_for_draft"):
                 try:
                     company = search_units(
@@ -2275,6 +2298,7 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                             )
                             if source not in sources:
                                 sources.append(source)
+                                log_original_source(index, source, paragraph_id, locator[4])
                         else:
                             missing_paragraphs += 1
             counts = Counter(source.source_type for source in sources)
@@ -2313,6 +2337,18 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
             "sections": [],
             "missing_information": list(state.get("form_extraction_warnings", [])),
         }
+
+    for index, sources in enumerate(evidence):
+        log.info(
+            "draft_diagnostic_evidence request_id=%s field_position=%d data=%s",
+            state["context"].request_id, index,
+            json.dumps({
+                "candidates": [
+                    {"index": source_index, **source.model_dump(mode="json")}
+                    for source_index, source in enumerate(sources)
+                ],
+            }, ensure_ascii=False),
+        )
 
     empty_queries = {
         index for index, field in enumerate(fields) if not _evidence_query(field)
@@ -2540,6 +2576,19 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                     value for value in item.evidence_indexes
                     if value < 0 or value >= len(evidence[index])
                 ]
+                log.info(
+                    "draft_diagnostic_proposal request_id=%s field_position=%d data=%s",
+                    state["context"].request_id, index,
+                    json.dumps({
+                        "proposed_value": item.content,
+                        "evidence_label": item.evidence_label,
+                        "evidence_indexes": item.evidence_indexes,
+                        "evidence_source_types": [
+                            source.source_type for source in evidence[index]
+                        ],
+                        "invalid_reference_count": len(invalid_indexes),
+                    }, ensure_ascii=False),
+                )
                 log.info(
                     "draft_section_model_result request_id=%s batch=%d field_position=%d "
                     "evidence_count=%d selected_count=%d invalid_reference_count=%d "
