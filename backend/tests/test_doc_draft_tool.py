@@ -4404,3 +4404,22 @@ class FormSlotDraftTests(unittest.TestCase):
         ):
             result = extract_form_fields_node(helper.state)
         self.assertEqual([field["field_label"] for field in result["form_fields"]], ["기업명"])
+
+    def test_slot_values_reject_template_echo_evidence_dumps_and_unconverted_money(self):
+        from app.services.llm.ljh.doc_draft_slots import slot_content_problem
+        from app.services.llm.ljh.doc_draft_workflow import _grounded_content
+
+        source = ToolSource(
+            document_id=uuid4(), version_id=uuid4(), source_type="applicant",
+            excerpt=("시지원금 50백만원, 민간현금 20백만원, 총사업비 70백만원으로 계획한다.\n"
+                     "기술개발 로드맵과 위험관리\n수행기간: 협약 후 ~ 2027.5 / 상세 일정은 협약에 맞춰 조정"),
+        )
+        address = {"fill_target": {"slot_kind": "placeholder", "cells": [{"text": "(00000)"}]}}
+        self.assertIn("견본 글자", slot_content_problem(address, "(00000)", [source]))
+        self.assertIsNone(slot_content_problem(address, "창원시 성산구", [source]))
+        title = {"fill_target": {"slot_kind": "placeholder", "cells": [{"text": "※ 간결히 표현"}]}}
+        dump = "기술개발 로드맵과 위험관리\n수행기간: 협약 후 ~ 2027.5 / 상세 일정은 협약에 맞춰 조정"
+        self.assertIn("그대로 옮겼", slot_content_problem(title, dump, [source]))
+        money = {"field_label": "사업비 (단위 : 천원) > 현금(라)", "label_path": [], "writing_rules": []}
+        self.assertTrue(_grounded_content(money, "20,000", [source], ""))
+        self.assertFalse(_grounded_content(money, "20", [source], ""))
