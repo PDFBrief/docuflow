@@ -232,7 +232,11 @@ def persist_draft_node(context: AgentContext, result: DraftWorkflowState) -> dic
                 content=section["content"],
                 status=section["status"],
                 revision=1,
-                writing_rules=section["writing_rules"],
+                writing_rules={**section["writing_rules"], 'draft_validation': {
+                    'verification_status': section.get('verification_status'),
+                    'original_fill_target': section.get('original_fill_target'),
+                    'conflicting_evidence': section.get('conflicting_evidence', []),
+                }},
                 missing_information=section["missing_information"],
             )
             db.add(model)
@@ -247,7 +251,7 @@ def persist_draft_node(context: AgentContext, result: DraftWorkflowState) -> dic
                     block_id=source.block_id,
                     native_block_id=source.native_block_id,
                     source_type=source_type,
-                    excerpt=source.excerpt,
+                    excerpt=source.excerpt[:500],
                 )
             )
         for version_id, (document_id, role) in run_sources.items():
@@ -333,6 +337,10 @@ def create_draft_file_node(
         sum(bool(section.get("fill_target")) and bool((section.get("content") or "").strip()) for section in sections),
         applied,
     )
+    from collections import Counter
+    log.info('draft_validation_summary request_id=%s located_count=%d states=%s applied_count=%d',
+             context.request_id, sum(bool(section.get('original_fill_target') or section.get('fill_target')) for section in sections),
+             dict(Counter(section.get('verification_status', 'legacy') for section in sections)), applied)
     if applied == 0:
         return {"output_document_id": None, "download_url": None, "file_name": None}
     checksum = hashlib.sha256(content).hexdigest()

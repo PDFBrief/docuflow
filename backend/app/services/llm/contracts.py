@@ -57,6 +57,8 @@ class ToolSource(BaseModel):
     native_block_id: UUID | None = None
     page_number: int | None = Field(default=None, ge=1)
     excerpt: str = ""
+    # 작성과 검증에만 사용하는 원문입니다. API 응답과 DB 발췌에는 포함하지 않습니다.
+    original_text: str = Field(default="", exclude=True)
     source_type: Literal["applicant", "company", "announcement", "template"] | None = None
 
 

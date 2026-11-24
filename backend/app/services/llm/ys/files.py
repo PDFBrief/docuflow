@@ -68,6 +68,13 @@ def refresh_draft_file(context: AgentContext, draft_id: UUID, revision: int, *, 
         for section in db.scalars(select(DraftSection).where(DraftSection.draft_id == draft_id)
                                    .order_by(DraftSection.position, DraftSection.id)):
             metadata = original.get(section.field_key, {})
+            validation = (section.writing_rules or {}).get('draft_validation') or {}
+            if validation:
+                metadata = {**metadata, **validation}
+            if section.status == 'user_edited' and metadata.get('original_fill_target'):
+                # 자동 검증에 실패했어도 사용자가 수정한 값은 보존된 원래 위치를 사용합니다.
+                metadata = {**metadata, 'fill_target': metadata['original_fill_target'],
+                            'verification_status': 'user_edited'}
             if section.status == "user_edited" and (
                 not metadata.get("fill_target") or metadata.get("value_status") == "filled"
             ):
