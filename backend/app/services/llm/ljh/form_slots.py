@@ -96,6 +96,8 @@ def classify_cell(text: str) -> CellKind:
         return "placeholder"  # "ㅇ단기목표 ⏎⏎ ㅇ중기목표" 같은 작성 틀
     if _INNER_GUIDE.search(value) and raw.count("\n") - len(lines) + 1 >= 2:
         return "placeholder"  # 안내 문구 + 빈 줄로 자리를 잡아 둔 칸(사진 칸 등)
+    if re.fullmatch(r"[가-힣](\s+[가-힣])+", value):
+        return "label"  # "성    명"처럼 글자 사이를 띄운 항목명(빈칸이 아님)
     if _INLINE_BLANK.search(raw):
         return "inline"
     if len(value) <= _MAX_LABEL_CHARS and not _SENTENCE_END.search(value):
@@ -305,6 +307,9 @@ def _left_labels(cell: Cell, grid, kinds, header_row: int | None = None) -> list
                       and (header_row is None or header_row in rows)):
                     groups.append(text)
                     widest = len(rows)
+                elif other["column"] == 0 and _right_is_label(other, grid, kinds):
+                    # 줄 맨 앞의 줄 제목("기술표준분류 | 대분류 | … | 중분류 | …")
+                    groups.append(text)
             elif kind == "option" and kinds[_key(cell)] == "option":
                 pass  # 같은 줄의 이웃 선택지("□개발중 □개발완료"가 칸마다 나뉜 경우)
             elif kind != "note":
@@ -313,10 +318,21 @@ def _left_labels(cell: Cell, grid, kinds, header_row: int | None = None) -> list
     return list(reversed(groups)) + list(reversed(near))
 
 
-def _header_above(cell: Cell, grid, kinds) -> tuple[str, int] | None:
-    """같은 열 위쪽의 가장 가까운 머리글과 그 행.
+def _right_is_label(cell: Cell, grid, kinds) -> bool:
+    right = grid.get((cell["row"], cell["column"] + cell["column_span"]))
+    return right is not None and kinds[_key(right)] == "label"
+
+
+def _covers(upper: Cell, cell: Cell) -> bool:
+    return (upper["column"] <= cell["column"]
+            and upper["column"] + upper["column_span"] >= cell["column"] + cell["column_span"])
+
+
+def _header_above(cell: Cell, grid, kinds) -> tuple[list[str], int] | None:
+    """같은 열 위쪽의 머리글들(두 줄까지, 위쪽부터)과 가장 위 머리글의 행.
 
     사이에는 안내문이나 같은 종류의 자리만 있어야 합니다(머리글 아래 줄줄이 놓인 칸들).
+    머리글이 두 줄로 쌓인 표("민간 부담금액 / 총액(다) · 현금(라)")는 두 줄을 다 씁니다.
     """
     own = kinds[_key(cell)]
     row = cell["row"] - 1
@@ -327,11 +343,20 @@ def _header_above(cell: Cell, grid, kinds) -> tuple[str, int] | None:
         kind = kinds[_key(other)]
         if kind == "label":
             # 열 머리글은 이 칸의 폭을 다 덮어야 합니다(좁은 머리글 아래 표 폭 전체의 빈 줄은 제외).
-            if (other["column"] > cell["column"]
-                    or other["column"] + other["column_span"] < cell["column"] + cell["column_span"]):
+            if not _covers(other, cell):
                 return None
             text = _label_text(other, kind)
-            return None if _UNIT_ONLY.match(text) else (text, other["row"])
+            if _UNIT_ONLY.match(text):
+                return None
+            headers, top = [text], other["row"]
+            upper = grid.get((other["row"] - 1, other["column"]))
+            upper_row = [c for c in grid.values() if upper is not None and c["row"] == upper["row"]]
+            if (upper is not None and kinds[_key(upper)] == "label" and _covers(upper, other)
+                    and upper["row"] + upper["row_span"] == other["row"]
+                    and all(kinds[_key(c)] in ("label", "note") for c in upper_row)):
+                headers.insert(0, _label_text(upper, "label"))
+                top = upper["row"]
+            return headers, top
         if kind != "note" and kind != own:
             return None
         row = other["row"] - 1
@@ -342,10 +367,22 @@ def _cell_path(cell: Cell, grid, kinds) -> list[str]:
     """칸 하나의 이름 경로(표 제목 제외): 왼쪽 머리글들 + 위쪽 열 머리글."""
     left = grid.get((cell["row"], cell["column"] - 1))
     left_kind = kinds[_key(left)] if left is not None else None
-    header = None if left_kind == "label" else _header_above(cell, grid, kinds)
+    # 바로 왼쪽이 항목명이면 열 머리글은 보지 않습니다. 단, 왼쪽이 여러 줄을 묶는 머리글
+    # ("사업비" 아래 "총사업비(가) / (나)+(다)" 줄)이면 열 머리글도 씁니다.
+    left_is_group = (
+        left_kind == "label" and left["row"] < cell["row"]
+        and left["row_span"] > cell["row_span"]
+    )
+    header = None if left_kind == "label" and not left_is_group else _header_above(cell, grid, kinds)
+    if header and left_kind == "label":
+        # 묶음 머리글 옆에서는 머리글만 있는 줄의 열 머리글만 씁니다.
+        header_cells = [c for c in grid.values() if c["row"] == header[1]]
+        if not all(kinds[_key(c)] in ("label", "note") for c in header_cells):
+            header = None
     path = _left_labels(cell, grid, kinds, header[1] if header else None)
-    if header and header[0] not in path:
-        path.append(header[0])
+    for text in header[0] if header else []:
+        if text not in path:
+            path.append(text)
     return path
 
 
@@ -356,11 +393,81 @@ def _heading_path(title: str | list[str] | None) -> list[str]:
     return [heading] if heading else []
 
 
+_SLOT_KINDS = ("blank", "placeholder", "inline")
+
+
+def _mark_hint_cells(cells: list[Cell], grid, kinds) -> None:
+    """항목명처럼 짧지만 실제로는 입력 칸에 적힌 작성 안내("대표자 직통 메일")를 찾아
+    자리표시(placeholder)로 바꿉니다. kinds를 고칩니다.
+
+    1) 항목명 바로 오른쪽 칸인데, 바로 위 줄의 같은 자리가 "항목명 | 입력 칸" 짝이면
+       그 칸도 입력 칸입니다. 오른쪽은 비었거나 다른 항목명 열이어야 합니다.
+       ("대표자 e-mail | 대표자 직통 메일", 바로 위 줄은 "대표자 성명 | (빈칸)")
+    2) 입력 칸이 대부분인 줄에서 바로 위가 열 머리글이면 입력 칸입니다.
+       (머리글 "휴대전화" 아래의 "책임자명의 번호")
+    두 경우 모두 오른쪽이 입력 칸이면 항목명으로 둡니다("이메일 | (빈칸)").
+    """
+    original = dict(kinds)
+
+    def same_start(row: int, cell: Cell) -> Cell | None:
+        other = grid.get((row, cell["column"]))
+        if other is None or other["column"] != cell["column"] or other["row"] != row:
+            return None
+        return other
+
+    def key_column(cell: Cell | None) -> bool:
+        """위아래 줄의 같은 자리도 항목명인 칸(항목명 열)."""
+        if cell is None:
+            return False
+        neighbours = [n for n in (same_start(cell["row"] - 1, cell),
+                                  same_start(cell["row"] + cell["row_span"], cell)) if n]
+        return bool(neighbours) and all(original[_key(n)] == "label" for n in neighbours)
+
+    rows: dict[int, list[Cell]] = {}
+    for cell in cells:
+        rows.setdefault(cell["row"], []).append(cell)
+    def header_row(row: int) -> bool:
+        """머리글만 있는 줄(입력 칸이 없음)."""
+        return bool(rows.get(row)) and all(original[_key(c)] in ("label", "note") for c in rows[row])
+
+    for cell in cells:
+        if original[_key(cell)] != "label":
+            continue
+        right = grid.get((cell["row"], cell["column"] + cell["column_span"]))
+        above = same_start(cell["row"] - 1, cell)
+        if right is not None and original[_key(right)] in _SLOT_KINDS:
+            # 오른쪽이 입력 칸이면 대개 "항목명 | 입력 칸"입니다. 다만 바로 위가 머리글만 있는
+            # 줄이고 이 칸이 그 머리글 아래 있으면 입력 칸입니다("총액(다)" 아래 "시작품: (라)100%").
+            row_cells = rows[cell["row"]]
+            if (above is not None and original[_key(above)] == "label" and _covers(above, cell)
+                    and header_row(above["row"])
+                    and sum(original[_key(c)] in _SLOT_KINDS for c in row_cells) * 2 > len(row_cells)):
+                kinds[_key(cell)] = "placeholder"
+            continue
+        left = grid.get((cell["row"], cell["column"] - 1))
+        if (left is not None and original[_key(left)] == "label" and left["row"] == cell["row"]
+                and (right is None or (original[_key(right)] == "label" and key_column(right)))):
+            for row in (cell["row"] - 1,):  # 바로 위 줄만 봅니다(아래만 보면 머리글 줄과 헷갈림)
+                key, value = same_start(row, left), same_start(row, cell)
+                if (key is not None and value is not None
+                        and original[_key(key)] == "label" and original[_key(value)] in _SLOT_KINDS):
+                    kinds[_key(cell)] = "placeholder"
+                    break
+            if kinds[_key(cell)] == "placeholder":
+                continue
+        row_cells = rows[cell["row"]]
+        slot_count = sum(original[_key(c)] in _SLOT_KINDS for c in row_cells)
+        if (slot_count * 2 > len(row_cells) and above is not None
+                and original[_key(above)] == "label" and _covers(above, cell)):
+            kinds[_key(cell)] = "placeholder"
+
+
 def cell_context(cells: list[Cell], row: int, column: int,
                  title: str | list[str] | None = None) -> list[str]:
     """표 안의 한 칸이 놓인 자리의 이름 경로. 칸 속 표(중첩 표)의 상위 경로로 씁니다."""
     grid = _grid(cells)
     kinds = {_key(c): classify_cell(c["text"]) for c in cells}
+    _mark_hint_cells(cells, grid, kinds)
     cell = grid.get((row, column))
     if cell is None:
         return _heading_path(title)
@@ -376,6 +483,7 @@ def find_slots(cells: list[Cell], title: str | list[str] | None = None,
     """
     grid = _grid(cells)
     kinds = {_key(c): classify_cell(c["text"]) for c in cells}
+    _mark_hint_cells(cells, grid, kinds)
     # "□ | 동의함 | □ | 동의하지 않음"처럼 상자만 있는 칸은 오른쪽 칸 글자가 선택지 이름입니다.
     # 그 이름 칸은 다른 자리의 머리글로 쓰지 않습니다.
     # "동의함 | □ | 동의하지 않음 | □"처럼 이름이 왼쪽에 있는 줄도 있습니다. 줄마다 모든 빈 상자에
