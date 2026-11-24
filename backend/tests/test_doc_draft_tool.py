@@ -3878,3 +3878,31 @@ class FormSlotDraftTests(unittest.TestCase):
             ):
                 extract_form_fields_node(helper.state)
             self.assertTrue(calls)
+
+    def test_hancom_paragraphs_are_not_sent_to_the_model_when_tables_have_slots(self):
+        # 한글은 표 칸에만 값을 넣을 수 있어 표 밖 문단은 모델로 분석하지 않습니다.
+        from hwpx import HwpxDocument
+        from app.services.llm.ljh.doc_draft_hancom import native_form_tables
+
+        doc = HwpxDocument.new()
+        table = doc.add_table(1, 2)
+        table.cell(0, 0).set_text("기업명")
+        output = BytesIO()
+        doc.save_to_stream(output)
+        tables, _ = native_form_tables(output.getvalue(), ".hwpx")
+        helper = FormFieldExtractionTests()
+        helper.setUp()
+        helper.state["selected_form"]["name"] = "application.hwp"
+        block_id = uuid4()
+        helper.state["form_blocks"].append({
+            "block_id": block_id, "native_block_id": block_id, "block_index": 1,
+            "page_number": None, "block_type": "table", "content": tables[0]["content"],
+            "table_data": tables[0]["table_data"], "native_structure": tables[0]["structure"],
+            "source_locator": {"section_index": 0, "table_index_in_section": 0},
+        })
+        with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=helper.llm), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=AssertionError("한글 문단은 모델로 보내지 않습니다"),
+        ):
+            result = extract_form_fields_node(helper.state)
+        self.assertEqual([field["field_label"] for field in result["form_fields"]], ["기업명"])

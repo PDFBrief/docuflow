@@ -239,6 +239,24 @@ def clean_title(text: str | None) -> str | None:
     return value or None
 
 
+# 표 위 문단 중 제목이 아니라 작성 안내인 것("※ …", "○ 모집공고문 필독사항 … 제출시 해당 페이지 삭제")
+_GUIDE_TITLE = re.compile(r"^[※*<(（]|필독|삭제|작성\s*요령|유의\s*사항|작성\s*시|기재\s*요령|제출\s*시|단위\s*[:：]|이내로\s*작성|(있음|없음|바람|할\s*것|합니다|됩니다)\.?$")
+_MAX_TITLE_CHARS = 40
+
+
+def pick_title(previous: list[str]) -> str | None:
+    """표 바로 위 문단들(가까운 것이 마지막) 중 제목으로 쓸 것을 고릅니다.
+
+    안내 문구와 긴 문장은 건너뛰고 가까운 3개 문단까지만 봅니다. 못 고르면 None.
+    제목에 안내 문구가 붙으면 자리 이름이 길어지고 근거 검색어가 흐려집니다.
+    """
+    for text in list(reversed([item for item in previous if item and item.strip()]))[:3]:
+        value = clean_title(text)
+        if value and len(value) <= _MAX_TITLE_CHARS and not _GUIDE_TITLE.search(value):
+            return value
+    return None
+
+
 def _grid(cells: list[Cell]) -> dict[tuple[int, int], Cell]:
     grid = {}
     for cell in cells:
@@ -435,6 +453,8 @@ def find_slots(cells: list[Cell], title: str | list[str] | None = None,
             continue
         if len(path) <= len(heading):
             continue  # 이름을 붙일 수 없는 자리(장식용 빈 칸 등)
+        if any(re.search(r"작성\s*요령|삭제할\s*것", part) for part in path[len(heading):]):
+            continue  # "작성요령(제출시 삭제할 것)" 같은 안내 칸
         add(cell, kind, path)
     # 선택지가 하나도 없는 선택 자리는 뺍니다.
     slots = [slot for slot in slots if slot["kind"] != "choice" or slot["options"]]
