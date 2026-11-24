@@ -16,6 +16,7 @@ from app.services.llm.contracts import AgentContext, ToolFailure, ToolSource
 from .doc_draft_slots import (
     docx_slot_structures,
     form_slots_enabled,
+    money_unit,
     slot_content_problem,
     slot_form_fields,
 )
@@ -2141,6 +2142,24 @@ def _echoes_label(field: FormFieldState, value: str) -> bool:
     return any(compact == re.sub(r"\s+", "", _normalize_text(name)) for name in names if name)
 
 
+_WON_FACTORS = {"원": 1, "천원": 10**3, "만원": 10**4, "백만원": 10**6, "천만원": 10**7, "억원": 10**8}
+_MONEY = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*(억|천만|백만|만|천)?\s*원")
+
+
+def _money_grounded(texts: list[str], value: str, unit: str) -> bool:
+    """칸 단위로 바꾼 금액이 근거의 금액과 같은지 봅니다("70백만원" = 천원 단위 70000)."""
+    try:
+        target = float(value.replace(",", "")) * _WON_FACTORS[unit]
+    except (KeyError, ValueError):
+        return False
+    for text in texts:
+        for number, prefix in _MONEY.findall(text.replace("\n", " ")):
+            amount = float(number.replace(",", "")) * _WON_FACTORS[(prefix or "") + "원"]
+            if abs(amount - target) < 0.5:
+                return True
+    return False
+
+
 def _grounded_content(
     field: FormFieldState, content: str, sources: list[ToolSource], evidence_label: str
 ) -> bool:
@@ -2165,6 +2184,11 @@ def _grounded_content(
     ]
     if not value or not texts or _echoes_label(field, value):
         return False
+    # 칸 단위가 근거와 다른 금액("단위 : 천원" 칸에 근거 "70백만원" → 70,000)은 환산해서 봅니다.
+    unit = money_unit(field["field_label"])
+    if unit and re.fullmatch(r"[\d,]+(?:\.\d+)?", value):
+        # 환산 없이 근거 숫자를 그대로 옮긴 값("70")은 단위가 달라 틀린 값입니다.
+        return _money_grounded(texts, value, unit)
     if _is_short_value(field, value):
         labels = {
             re.sub(r"\s+", "", _normalize_text(name))
@@ -2212,6 +2236,7 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
     from app.services.document_paragraph_embedding import settings as paragraph_settings
     from app.services.company_information_service import search_units
     from app.services.summary_embedding import embed_summary
+    from app.services.document_origin import agent_version_ids
 
     ctx = state["context"]
     model = os.getenv("SUMMARY_EMBEDDING_MODEL", "bge-m3:latest")
@@ -2219,6 +2244,9 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
     per_field: list[list[ToolSource]] = []
     with get_session_factory()() as db:
         prep = _require_current_scope(db, ctx)
+        # 에이전트 채팅에 올린 파일·에이전트가 고친 파일(신청서 양식 등)은 근거에서 뺍니다.
+        # 회사 자료는 준비 건 화면에서 올린 문서만 씁니다(app/services/document_origin.py).
+        agent_versions = agent_version_ids()
         for index, field in enumerate(state.get("form_fields", [])):
             query = _evidence_query(field)
             if not query:
@@ -2277,6 +2305,7 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                     Document.deleted_at.is_(None),
                     DocumentVersion.is_current.is_(True),
                     DocumentVersion.id != state["selected_form"]["version_id"],
+                    DocumentVersion.id.not_in(agent_versions),
                     DocumentVersion.artifacts["paragraph_embedding"]["status"].astext
                     == "completed",
                     DocumentVersion.artifacts["paragraph_embedding"]["model"].astext
@@ -2374,6 +2403,7 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
                                 Document.owner_id == ctx.user_id,
                                 Document.preparation_id == prep.id,
                                 Document.deleted_at.is_(None),
+                                DocumentVersion.id.not_in(agent_versions),
                             )
                             .order_by(DocumentParagraphBlock.source_order)
                             .limit(1)
@@ -2780,7 +2810,7 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
             )
             # 선택 자리는 선택지 중에서 골랐는지 먼저 봅니다.
             problem = (
-                slot_content_problem(field, item.content)
+                slot_content_problem(field, item.content, used)
                 if field["value_status"] != "filled" else None
             )
             if (

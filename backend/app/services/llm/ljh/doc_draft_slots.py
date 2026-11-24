@@ -61,21 +61,34 @@ def docx_slot_structures(path: Path) -> dict[int, dict]:
     return structures
 
 
+_MONEY_UNIT = re.compile(r"단위\s*[:：]?\s*(백만\s*원|천\s*원|만\s*원|억\s*원|원)")
+
+
+def money_unit(label: str) -> str | None:
+    """자리 이름에 적힌 금액 단위("사업비 (단위 : 천원)" → "천원")."""
+    found = _MONEY_UNIT.search(label or "")
+    return re.sub(r"\s+", "", found.group(1)) if found else None
+
+
 def _rules(slot: dict) -> list[str]:
+    rules: list[str] = []
     if slot["kind"] == "choice":
-        return [
-            "선택지 중 해당하는 것을 선택지 글자 그대로 쓰세요. 여러 개면 쉼표로 구분하세요: "
-            + " / ".join(slot["options"])
-        ]
-    if slot["kind"] == "inline":
-        return ["칸 속 빈칸에 들어갈 값만 쓰세요. 양식에 이미 있는 단위와 글자는 빼세요."]
-    if slot["kind"] == "placeholder" and re.search(r"[가-힣A-Za-z]{2,}", slot["text"]):
+        rules.append(
+            "항목명이 아니라 아래 선택지 중 해당하는 것을 선택지 글자 그대로 쓰세요. "
+            "여러 개면 쉼표로 구분하세요: " + " / ".join(slot["options"])
+        )
+    elif slot["kind"] == "inline":
+        rules.append("칸 속 빈칸에 들어갈 값만 쓰세요. 양식에 이미 있는 단위와 글자는 빼세요.")
+    elif slot["kind"] == "placeholder" and re.search(r"[가-힣A-Za-z]{2,}", slot["text"]):
         # 칸에 적힌 작성 안내("※ 한글 기재", "대표자 직통 메일")를 모델에게 전합니다.
-        return [f"작성 안내: {slot['text'][:200]}"]
-    if slot["kind"] == "placeholder" and re.search(r"0{2,}", slot["text"]):
+        rules.append(f"작성 안내: {slot['text'][:200]}")
+    elif slot["kind"] == "placeholder" and re.search(r"0{2,}", slot["text"]):
         # "0000. 00. 00.", "000-00-00000" 같은 형식 견본
-        return [f"칸에 적힌 형식에 맞춰 쓰세요: {slot['text'].strip()}"]
-    return []
+        rules.append(f"칸에 적힌 형식에 맞춰 쓰세요: {slot['text'].strip()}")
+    unit = money_unit(slot["label"])
+    if unit:
+        rules.append(f"금액은 {unit} 단위 숫자만 쓰세요(예: 근거가 70백만원이고 단위가 천원이면 70,000).")
+    return rules
 
 
 def slot_form_fields(blocks: list[dict], selected: dict) -> tuple[list[dict], set[int]]:
@@ -196,13 +209,35 @@ def slot_form_fields(blocks: list[dict], selected: dict) -> tuple[list[dict], se
     return fields, handled
 
 
-def slot_content_problem(field: dict, content: str) -> str | None:
-    """선택 자리에 선택지에 없는 값을 쓴 경우의 안내 문구입니다."""
+def _squash(text: str) -> str:
+    return re.sub(r"\s+", "", text or "")
+
+
+def slot_content_problem(field: dict, content: str, sources: list | None = None) -> str | None:
+    """표 자리에 쓴 값이 자리에 맞지 않을 때의 안내 문구입니다(없으면 None).
+
+    - 선택 자리: 선택지에 없는 값
+    - 양식의 견본 글자("(00000)", "0000. 00. 00.")를 그대로 다시 쓴 값
+    - 근거 문단을 줄바꿈까지 통째로 옮긴 값(과제명 칸에 PDF 문단 전체 등)
+    """
     target = field.get("fill_target") or {}
-    if target.get("slot_kind") != "choice" or not content.strip():
+    kind = target.get("slot_kind")
+    value = content.strip()
+    if not kind or not value:
         return None
-    if chosen_options(content, target.get("options") or []) is None:
-        return "선택지에 없는 값을 썼습니다. 선택지 중에서 직접 골라 주세요"
+    if kind == "choice":
+        if chosen_options(value, target.get("options") or []) is None:
+            return "선택지에 없는 값을 썼습니다. 선택지 중에서 직접 골라 주세요"
+        return None
+    originals = {_squash(cell["text"]) for cell in target.get("cells") or []}
+    if _squash(value) in originals or re.fullmatch(r"[\s0○◯()\-.,/:]+", value):
+        return "양식의 견본 글자를 그대로 썼습니다. 직접 작성해 주세요"
+    if "\n" in value and len(value) >= 40 and any(
+        _squash(value) in _squash(source.excerpt)
+        for source in sources or []
+        if source.source_type in ("applicant", "company")
+    ):
+        return "근거 문단을 그대로 옮겼습니다. 이 칸에 맞는 내용으로 직접 작성해 주세요"
     return None
 
 

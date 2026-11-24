@@ -40,9 +40,13 @@ def owned_preparation(db,owner,announcement,*,lock=False):
 
 def snapshot(db,prep,*,verify_vectors=False):
     from app.services.document_readiness import completed_embedding_version_ids
+    from app.services.document_origin import agent_version_ids
+    # 회사 자료는 준비 건 화면에서 올린 문서만 씁니다. 에이전트 채팅에 올린 파일(신청서 양식 등)과
+    # 에이전트가 고친 파일은 회사정보 A에 넣지 않습니다(app/services/document_origin.py).
     rows=db.execute(select(Document,DocumentVersion).join(DocumentVersion,DocumentVersion.document_id==Document.id).where(
         Document.deleted_at.is_(None),DocumentVersion.is_current,
-        ((Document.source_type=='user_upload')&(Document.owner_id==prep.owner_id)&(Document.preparation_id==prep.id))|
+        ((Document.source_type=='user_upload')&(Document.owner_id==prep.owner_id)&(Document.preparation_id==prep.id)
+         &DocumentVersion.id.not_in(agent_version_ids()))|
         ((Document.source_type=='announcement')&(Document.announcement_id==prep.announcement_id))
     ).order_by(Document.id)).all()
     ready=completed_embedding_version_ids(db) if verify_vectors else None
