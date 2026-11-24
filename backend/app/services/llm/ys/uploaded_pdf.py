@@ -10,6 +10,7 @@ from app.services.llm.contracts import ToolFailure
 
 
 FIELD_MATCH_VERSION = 3
+NAME_FIELD_ALIASES = {"이름": "성명", "성명": "이름"}
 
 
 def fail(message):
@@ -305,11 +306,13 @@ def table_field_values(page, lines, labels):
 
 def resolve_field_values(document, arguments, *, field_label=None, allow_missing=False):
     """Resolve inline label:value or a single value to the right on the same row."""
-    hint = reformat_hint(field_label if field_label is not None else arguments.field_hint)
+    requested = reformat_hint(arguments.field_hint)
+    hint = reformat_hint(field_label) if field_label is not None else requested
     if not hint:
         fail("현재 값을 읽을 항목명을 지정해 주세요.")
+    name_alias = NAME_FIELD_ALIASES.get(requested)
     labels = (hint,)
-    label = re.compile(r"^\s*" + field_label_pattern(labels) + r"(?=$|\s|[:：|])\s*[:：|]?\s*")
+    label = re.compile(r"^\s*" + field_label_pattern(labels) + r"(?=$|\s|[:：|])\s*(?P<separator>[:：|])?\s*")
     fields = []
     for page in document:
         if arguments.page_number and page.number + 1 != arguments.page_number:
@@ -323,6 +326,7 @@ def resolve_field_values(document, arguments, *, field_label=None, allow_missing
                 continue
             if abs(direction[0] - 1) > .001 or abs(direction[1]) > .001:
                 fail("회전된 항목은 현재 값을 확인하지 못했습니다.")
+            allow_inline = field_label is None or (hint == name_alias and match["separator"] is not None)
             start, end = match.end(), len(source.rstrip())
             selected = chars[start:end]
             if not selected:
@@ -330,7 +334,7 @@ def resolve_field_values(document, arguments, *, field_label=None, allow_missing
                 if tuple(label_rect) in table_fields:
                     fields.extend(table_fields[tuple(label_rect)])
                     continue
-                if field_label is not None:
+                if not allow_inline:
                     continue
                 baseline = chars[0]["origin"][1]
                 neighbors = [other for _, other in lines if other and
@@ -339,7 +343,7 @@ def resolve_field_values(document, arguments, *, field_label=None, allow_missing
                 if len(neighbors) != 1:
                     fail("항목 오른쪽의 값을 하나로 확인하지 못했습니다. 기존 값이나 페이지를 함께 지정해 주세요.")
                 selected = neighbors[0]
-            elif field_label is not None:
+            elif not allow_inline:
                 continue
             value = "".join(c["c"] for c in selected).strip()
             if not value or len(value) > 200 or ":" in value or "：" in value or "|" in value:
@@ -354,6 +358,9 @@ def resolve_field_values(document, arguments, *, field_label=None, allow_missing
         fields = [{**field, "field_label": field_label, "field_match_version": FIELD_MATCH_VERSION}
                   for field in fields
                   if not re.search(r"[/／|｜]|\s·\s", field["original_text"])]
+    elif not fields and name_alias:
+        # Resolve the known equivalent with the same candidate checks used at publication.
+        return resolve_field_values(document, arguments, field_label=name_alias, allow_missing=allow_missing)
     if not fields and not allow_missing:
         fail("지정한 항목과 현재 값을 PDF에서 찾지 못했습니다.")
     return fields
