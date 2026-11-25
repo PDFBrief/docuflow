@@ -388,9 +388,14 @@ export function AgentChatPanel({ notice, onDocumentsChanged }: { notice: Notice;
                 <div className="chat-pending-body">
                   <strong>{progress?.stage || '답변 생성 중'}</strong>
                   <div className="chat-skeleton" aria-hidden="true"><i /><i /><i /></div>
-                  <progress aria-label={progress?.stage || '작업 진행 상태'}
-                    {...(progress?.total && progress.completed != null ? { value: progress.completed, max: progress.total } : {})} />
-                  {progress?.total && progress.completed != null ? <small>{progress.completed} / {progress.total}개 완료 · {Math.round(progress.completed / progress.total * 100)}%</small> : null}
+                  <div className={'chat-progress-track' + (progress?.total && progress.completed != null ? '' : ' is-indeterminate')}
+                    role="progressbar" aria-label={progress?.stage || '작업 진행 상태'} aria-valuemin={0} aria-valuemax={100}
+                    aria-valuenow={progress?.total && progress.completed != null ? Math.round(progress.completed / progress.total * 100) : undefined}>
+                    <span style={progress?.total && progress.completed != null ? { width: `${Math.min(100, Math.max(0, progress.completed / progress.total * 100))}%` } : undefined} />
+                  </div>
+                  <small>{progress?.total && progress.completed != null
+                    ? `${progress.completed} / ${progress.total}개 처리 · ${Math.round(progress.completed / progress.total * 100)}% (현재 단계)`
+                    : '처리 중 · 이 단계는 전체 작업량을 계산하고 있습니다.'}</small>
                 </div>
               </article>
             </>}

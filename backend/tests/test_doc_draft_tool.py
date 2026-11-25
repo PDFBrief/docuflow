@@ -69,6 +69,20 @@ class FormFieldExtractionTests(unittest.TestCase):
             max_output_tokens=512,
         )
 
+    def test_extraction_reports_real_chunk_progress(self):
+        from app.services.chat_progress import progress_reporter
+        updates = []
+        token = progress_reporter.set(lambda stage, **counts: updates.append((stage, counts)))
+        try:
+            self.run_extraction([])
+        finally:
+            progress_reporter.reset(token)
+        analysis = [counts for stage, counts in updates if stage == "작성 항목 분석 중"]
+        self.assertTrue(analysis)
+        self.assertEqual(analysis[0]["completed"], 0)
+        self.assertGreater(analysis[0]["total"], 0)
+        self.assertEqual(analysis[-1]["completed"], analysis[-1]["total"])
+
     def run_extraction(self, fields, *, done_reason=None):
         real_client = httpx.Client
 

@@ -127,6 +127,7 @@ def extract_locations(state, llm, call):
     pending = [locations[i:i + 12] for i in range(0, len(locations), 12)]
     completed = 0
     while pending:
+        report_progress('작성 항목 분석 중', completed=completed, total=len(locations))
         batch = pending.pop(0)
         allowed = {loc['target']['target_id']: loc for loc in batch}
         try:
@@ -177,6 +178,7 @@ def extract_locations(state, llm, call):
             log.warning('draft_location_extraction_failed request_id=%s target_id=%s error=%s',
                         state['context'].request_id, identity, type(exc).__name__)
         completed += len(batch)
+        report_progress('작성 항목 분석 중', completed=completed, total=len(locations))
         log.info('draft_location_extraction_progress request_id=%s completed=%d total=%d selected=%d',
                  state['context'].request_id, completed, len(locations), len(fields))
     return {'form_field_extraction_status': 'ready' if fields else 'no_fields',
