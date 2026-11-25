@@ -93,6 +93,7 @@ def refresh_draft_file(context: AgentContext, draft_id: UUID, revision: int, *, 
         template_path = storage_path(form.storage_key)
         title = draft.title
         source_checksum = form.sha256
+        original_name = source.name
     content, full_text, suffix, mime_type = _render(template_path, title, payload)
     created_path = None
     try:
@@ -107,7 +108,13 @@ def refresh_draft_file(context: AgentContext, draft_id: UUID, revision: int, *, 
             if generated and (generated.owner_id != context.user_id or generated.deleted_at is not None
                               or generated.preparation_id != draft.preparation_id or generated.source_type != "generated"):
                 raise ToolFailure("permission_denied", "출력 파일의 접근 범위를 확인할 수 없습니다.")
-            name = f"application-draft-{draft_id}{suffix}"
+            from app.services.llm.draft_filenames import reserve_name
+            prior = db.scalar(select(DocumentVersion).where(DocumentVersion.document_id == generated.id,
+                              DocumentVersion.is_current.is_(True))) if generated else None
+            renamed = bool(prior and (prior.artifacts or {}).get('generated', {}).get('edited_name'))
+            name = generated.name if generated and renamed and generated.name.lower().endswith(suffix) else reserve_name(
+                db, context.user_id, draft.preparation_id, original_name, suffix, edited=True,
+                exclude_id=generated.id if generated else None)
             if generated is None:
                 preparation = db.get(Preparation, draft.preparation_id)
                 generated = Document(id=uuid4(), owner_id=context.user_id, folder_id=preparation.folder_id,
@@ -137,7 +144,7 @@ def refresh_draft_file(context: AgentContext, draft_id: UUID, revision: int, *, 
                 version_number=max((v.version_number for v in versions), default=0) + 1,
                 sha256=hashlib.sha256(content).hexdigest(), storage_key=key, mime_type=mime_type,
                 byte_size=len(content), is_current=True, extraction_status="completed", full_text=full_text,
-                artifacts={"generated": {"kind": "document_draft", "draft_id": str(draft_id), "revision": revision}}))
+                artifacts={"generated": {"kind": "document_draft", "draft_id": str(draft_id), "revision": revision, "edited_name": True}}))
             output = _output(draft, generated)
     except BaseException:
         if created_path is not None:

@@ -33,8 +33,10 @@ export function AgentChatPanel({ notice, onDocumentsChanged }: { notice: Notice;
   const uploadController = useRef<AbortController | null>(null)
   const [loading, setLoading] = useState(true)
   const [sending, setSending] = useState(false)
+  const [restoredRequest, setRestoredRequest] = useState<string | null>(null)
   const [progress, setProgress] = useState<ChatProgress | null>(null)
   const [submitted, setSubmitted] = useState('')
+  const [submittedRequestId, setSubmittedRequestId] = useState<string | null>(null)
   const [failedRequest, setFailedRequest] = useState(false)
   const [selectedChoice, setSelectedChoice] = useState({ id: '', answer: '' })
   const atBottom = useRef(true)
@@ -61,6 +63,20 @@ export function AgentChatPanel({ notice, onDocumentsChanged }: { notice: Notice;
         setActiveQuestionId(history.activeQuestionId ?? null)
         setActiveQuestion(history.activeQuestion ?? null)
         setHasMore(history.hasMore)
+        if (history.pendingRequest) {
+          const request = history.pendingRequest
+          pending.current = { id: request.clientMessageId, content: request.content, questionId: request.replyToQuestionId ?? undefined }
+          if (request.progress.status !== 'failed') {
+            setSubmitted(request.content)
+            setSubmittedRequestId(request.clientMessageId)
+            setProgress(request.progress)
+            setSending(true)
+            setRestoredRequest(request.clientMessageId)
+          } else {
+            setFailedRequest(true)
+            setError(request.progress.stage)
+          }
+        }
       })
       .catch((reason) => {
         if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : '대화를 불러오지 못했습니다.')
@@ -68,6 +84,46 @@ export function AgentChatPanel({ notice, onDocumentsChanged }: { notice: Notice;
       .finally(() => { if (!controller.signal.aborted) setLoading(false) })
     return () => controller.abort()
   }, [notice.id, revision])
+  useEffect(() => {
+    if (!restoredRequest) return
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const poll = async () => {
+      try {
+        const value = await fetchChatProgress(notice.id, restoredRequest, controller.signal)
+        if (controller.signal.aborted) return
+        setProgress(value)
+        if (value.status !== 'running') {
+          const history = await fetchChat(notice.id, controller.signal)
+          if (controller.signal.aborted) return
+          // The persisted assistant reply is authoritative, not the progress label.
+          const turnId = history.messages.find(m => m.role === 'user' && m.clientMessageId === restoredRequest)?.turnId
+          const answered = !!turnId && history.messages.some(m => m.role === 'assistant' && m.turnId === turnId)
+          if (answered) {
+            setMessages(history.messages)
+            setActiveQuestionId(history.activeQuestionId ?? null)
+            setActiveQuestion(history.activeQuestion ?? null)
+            setHasMore(history.hasMore)
+            pending.current = null
+            setRestoredRequest(null); setSending(false); setProgress(null); setSubmitted('')
+            setFailedRequest(false); setError('')
+            onDocumentsChanged?.()
+            return
+          }
+          if (value.status === 'failed') {
+            setRestoredRequest(null); setSending(false); setProgress(null); setSubmitted('')
+            setFailedRequest(true); setError(value.stage || '요청 처리에 실패했습니다. 다시 시도해 주세요.')
+            return
+          }
+        }
+      } catch {
+        // A temporary polling failure must not remove the waiting bubble.
+      }
+      if (!controller.signal.aborted) timer = setTimeout(() => { void poll() }, 1500)
+    }
+    void poll()
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [notice.id, restoredRequest, onDocumentsChanged])
   useEffect(() => () => {
     uploadController.current?.abort()
     sendController.current?.abort()
@@ -161,6 +217,7 @@ export function AgentChatPanel({ notice, onDocumentsChanged }: { notice: Notice;
     sendController.current = controller
     setFailedRequest(false)
     setSubmitted(content)
+    setSubmittedRequestId(pending.current.id)
     setProgress({ stage: '요청 접수 중', status: 'running' })
     setSending(true)
     setError('')
@@ -174,6 +231,7 @@ export function AgentChatPanel({ notice, onDocumentsChanged }: { notice: Notice;
       if (!pollController.signal.aborted) pollTimer = setTimeout(() => { void poll() }, 1500)
     }
     pollTimer = setTimeout(() => { void poll() }, 500)
+    let recovering = false
     try {
       const message = await sendChat(notice.id, content, pending.current.id, controller.signal, pending.current.questionId)
       if (controller.signal.aborted) return
@@ -196,11 +254,23 @@ export function AgentChatPanel({ notice, onDocumentsChanged }: { notice: Notice;
       setAttachments((previous) => previous.map((item) => sendable.some((sent) => sent.key === item.key) ? { ...item, sent: true } : item))
       pending.current = null
     } catch (reason) {
-      if (!controller.signal.aborted) { setFailedRequest(true); setError(reason instanceof Error ? reason.message : '메시지를 저장하지 못했습니다.') }
+      if (!controller.signal.aborted) {
+        try {
+          const history = await fetchChat(notice.id, controller.signal)
+          if (!controller.signal.aborted && history.pendingRequest?.clientMessageId === pending.current?.id
+            && history.pendingRequest?.progress.status === 'running') {
+            recovering = true
+            setMessages(history.messages)
+            setProgress(history.pendingRequest.progress)
+            setRestoredRequest(history.pendingRequest.clientMessageId)
+          }
+        } catch { /* Preserve the original request error if recovery is unavailable. */ }
+        if (!controller.signal.aborted && !recovering) { setFailedRequest(true); setError(reason instanceof Error ? reason.message : '메시지를 저장하지 못했습니다.') }
+      }
     } finally {
       pollController.abort()
       clearTimeout(pollTimer)
-      if (!controller.signal.aborted) { setSending(false); setProgress(null); setSubmitted('') }
+      if (!controller.signal.aborted && !recovering) { setSending(false); setProgress(null); setSubmitted('') }
     }
   }
   const loadOlder = async () => {
@@ -301,7 +371,7 @@ export function AgentChatPanel({ notice, onDocumentsChanged }: { notice: Notice;
             </article>)}
             </div>)}
             {sending && <>
-              <article className="chat-message user"><span className="chat-message-author">나</span><p>{submitted}</p></article>
+              {!messages.some(m => m.role === 'user' && m.clientMessageId === submittedRequestId) && <article className="chat-message user"><span className="chat-message-author">나</span><p>{submitted}</p></article>}
               <article className="chat-message assistant chat-pending" role="status" aria-label="답변 생성 중">
                 <span className="chat-message-author">공고 에이전트</span>
                 <div className="chat-pending-body">
