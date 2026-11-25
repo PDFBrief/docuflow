@@ -321,6 +321,7 @@ def create_draft_file_node(
         revision = draft.revision
         form_version_id = form_version.id
         form_checksum = form_version.sha256
+        original_name = form_document.name
 
     if template_path.suffix.lower() in {".docx", ".hwp", ".hwpx"} and (
         hashlib.sha256(template_path.read_bytes()).hexdigest() != form_checksum
@@ -345,8 +346,6 @@ def create_draft_file_node(
     if applied == 0:
         return {"output_document_id": None, "download_url": None, "file_name": None}
     checksum = hashlib.sha256(content).hexdigest()
-    file_name = f"application-draft-{draft_id}{suffix}"
-    relative_path = f"generated/drafts/{draft_id}/{file_name}"
     created_path: Path | None = None
     temporary_path: Path | None = None
     repair_existing = False
@@ -399,6 +398,8 @@ def create_draft_file_node(
                     raise ToolFailure(
                         "unavailable", "??? ?? ?? ??? ???? ?????.", retryable=True
                     )
+                file_name = str(Path(generated.name).with_suffix(suffix))
+                relative_path = f"generated/drafts/{draft_id}/{file_name}"
                 current_path = storage_path(existing_version.storage_key)
                 generated_artifact = (existing_version.artifacts or {}).get(
                     "generated", {}
@@ -463,6 +464,9 @@ def create_draft_file_node(
                         )
                     )
             else:
+                from app.services.llm.draft_filenames import reserve_name
+                file_name = reserve_name(db, context.user_id, preparation.id, original_name, suffix)
+                relative_path = f"generated/drafts/{draft_id}/{file_name}"
                 output_id = uuid4()
                 version_id = uuid4()
                 storage_key = (
