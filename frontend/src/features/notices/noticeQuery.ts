@@ -42,8 +42,6 @@ export const DEFAULT_FILTERS: NoticeFilters = {
   category: [],
   status: [],
   target: [],
-  fileType: [],
-  ocrDone: false,
   sort: 'deadline',
   page: 1,
 }
@@ -66,8 +64,6 @@ export function readFilters(): NoticeFilters {
       STATUSES.map((s) => s.value),
     ),
     target: list('target', TARGETS),
-    fileType: list('fileType', ['pdf', 'hwp']),
-    ocrDone: p.get('ocrDone') === 'true',
     sort: sort === 'latest' || sort === 'views' ? sort : 'deadline',
     page: Math.max(
       1,
@@ -80,9 +76,8 @@ export function serializeFilters(filters: NoticeFilters) {
   const p = new URLSearchParams()
   for (const key of ['q', 'region'] as const)
     if (filters[key]) p.set(key, filters[key])
-  for (const key of ['category', 'status', 'target', 'fileType'] as const)
+  for (const key of ['category', 'status', 'target'] as const)
     if (filters[key].length) p.set(key, filters[key].join(','))
-  if (filters.ocrDone) p.set('ocrDone', 'true')
   if (filters.sort !== 'deadline') p.set('sort', filters.sort)
   if (filters.page !== 1) p.set('page', String(filters.page))
   return p
@@ -124,18 +119,7 @@ export function filterSaved(notices: Notice[], f: NoticeFilters) {
           ? n.status !== 'closed'
           : f.status.includes(n.status) ||
             (n.status === 'closing' && f.status.includes('open'))) &&
-        (!f.target.length || f.target.some((t) => n.target.includes(t))) &&
-        (!(f.fileType.length || f.ocrDone) ||
-          n.files.some(
-            (file) =>
-              (!f.fileType.length ||
-                f.fileType.some((t) =>
-                  t === 'hwp'
-                    ? ['hwp', 'hwpx'].includes(file.ext)
-                    : file.ext === t,
-                )) &&
-              (!f.ocrDone || file.ocrStatus === 'done'),
-          )),
+        (!f.target.length || f.target.some((t) => n.target.includes(t))),
     )
     .sort((a, b) => {
       if (f.sort === 'views') return b.views - a.views
@@ -146,4 +130,11 @@ export function filterSaved(notices: Notice[], f: NoticeFilters) {
         Math.abs(a.dDay ?? 1e9) - Math.abs(b.dDay ?? 1e9)
       )
     })
+}
+
+export function noticePageNumbers(page: number, pages: number) {
+  const result = new Set<number>()
+  for (let n = page; n <= Math.min(page + 2, pages); n++) result.add(n)
+  for (let n = Math.max(page, pages - 2); n <= pages; n++) result.add(n)
+  return [...result].sort((a, b) => a - b)
 }

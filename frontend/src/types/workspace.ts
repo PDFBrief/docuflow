@@ -71,8 +71,6 @@ export type NoticeFilters = {
   category: string[]
   status: string[]
   target: string[]
-  fileType: string[]
-  ocrDone: boolean
   sort: 'deadline' | 'latest' | 'views'
   page: number
 }

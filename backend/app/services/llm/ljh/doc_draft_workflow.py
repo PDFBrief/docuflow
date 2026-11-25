@@ -1,5 +1,6 @@
 """신청서 선택·분석과 근거 검색을 담당하는 LangGraph 노드입니다."""
 
+from app.services.chat_progress import report_progress
 import json
 import logging
 import os
@@ -3582,6 +3583,11 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
     skipped_fields: dict[int, str] = {}
     batch_number = 0
     while pending_batches:
+        report_progress(
+            "초안 항목 생성 중",
+            completed=sum(item is not None for item in generated_by_position.values()),
+            total=len(fields),
+        )
         assert llm is not None
         indexes = pending_batches.pop(0)
         batch_number += 1
@@ -3841,15 +3847,21 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
     for index, (field, item, sources) in enumerate(
         zip(fields, generated_sections, evidence)
     ):
+        report_progress("생성 내용 검토 중", completed=index, total=len(fields))
         review_items: list[DraftReviewItem] = []
         verification = "not_checked"
         # 검증 결과와 실험적 파일 입력 여부는 별도로 기록합니다.
         unverified = False
         conflicts = []
-        if not allow_unverified and (field.get("fill_target") or {}).get("slot_kind") not in (
-            None,
-            "choice",
-        ) and field["value_status"] != "filled":
+        if (
+            not allow_unverified
+            and (field.get("fill_target") or {}).get("slot_kind")
+            not in (
+                None,
+                "choice",
+            )
+            and field["value_status"] != "filled"
+        ):
             from .doc_draft_validation import conflicting_values
 
             candidates = []
@@ -4049,7 +4061,11 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                         state["context"].request_id,
                         index,
                     )
-            if allow_unverified and field["value_status"] != "filled" and item.content.strip():
+            if (
+                allow_unverified
+                and field["value_status"] != "filled"
+                and item.content.strip()
+            ):
                 unverified = True
                 if problem:
                     message = f"{field['field_label']}: {problem} ({_field_location_text(field)})"
@@ -4155,17 +4171,19 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                 "verification_status": (
                     "not_checked"
                     if allow_unverified and unverified
-                    else "conflict"
-                    if conflicts
                     else (
-                        "failed"
-                        if unverified
+                        "conflict"
+                        if conflicts
                         else (
-                            "passed"
-                            if item is not None
-                            and item.content.strip()
-                            and (used or field["existing_value"])
-                            else "no_evidence"
+                            "failed"
+                            if unverified
+                            else (
+                                "passed"
+                                if item is not None
+                                and item.content.strip()
+                                and (used or field["existing_value"])
+                                else "no_evidence"
+                            )
                         )
                     )
                 ),
@@ -4177,7 +4195,11 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                     and (used or field["existing_value"] or experimental_fill)
                     else ""
                 ),
-                "sources": [] if allow_unverified and field["value_status"] != "filled" else used,
+                "sources": (
+                    []
+                    if allow_unverified and field["value_status"] != "filled"
+                    else used
+                ),
                 "missing_information": absent,
                 "review_items": review_items,
                 "status": "needs_input" if absent else "generated",

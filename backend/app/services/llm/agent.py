@@ -477,6 +477,9 @@ class AgentLLM:
         ) as client:
 
             async def request_model(payload: dict, stage: str, state: AgentState):
+                from app.services.chat_progress import progress_reporter, report_progress
+                if progress_reporter.get() is not None:
+                    await asyncio.to_thread(report_progress, "수정 요청 분석 중" if "edit" in stage else "답변 생성 중")
                 nonlocal model_requests
                 model_requests += 1
                 started_at = time.perf_counter()
@@ -861,7 +864,7 @@ class AgentLLM:
                     )
                     if re.search(r"(?:첨부|파일|자료|문서).{0,30}참고", content):
                         selected = []
-                    form_id = selected[0].document_id if len(selected) == 1 else None
+                    form_id = tool.context.selected_draft_form_id or (selected[0].document_id if len(selected) == 1 else None)
                     arguments = CreateDraftInput(
                         instruction=content, form_document_id=form_id
                     )
@@ -914,12 +917,19 @@ class AgentLLM:
                                 lines.extend(result.missing_information)
                         candidates = result.data.get("form_candidates", [])
                         if candidates and not result.data.get("draft_id"):
-                            lines.extend(
-                                f"- {candidate['name']}" for candidate in candidates
-                            )
-                            lines.append(
-                                "사용할 신청서 파일을 첨부해 다시 요청해 주세요."
-                            )
+                            lines.extend(f"- {candidate['name']}" for candidate in candidates)
+                        if candidates and all(candidate.get("document_id") for candidate in candidates) and not result.data.get("draft_id"):
+                            from uuid import uuid5, UUID
+                            interaction = {
+                                "type": "draft_question", "inputMode": "choice",
+                                "questionId": str(uuid5(UUID(str(tool.context.request_id)), "draft-form")),
+                                "prompt": "초안을 작성할 신청서 양식을 선택해 주세요.",
+                                "instruction": content,
+                                "choices": [{"label": candidate["name"], "answer": str(index + 1),
+                                             "documentId": str(candidate["document_id"])}
+                                            for index, candidate in enumerate(candidates)],
+                            }
+                            lines.append(interaction["prompt"])
                         answer = (
                             "\n\n".join(lines) or "초안 생성 결과를 확인하지 못했습니다."
                         )

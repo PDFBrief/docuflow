@@ -1,4 +1,5 @@
 """위치 ID 기반 양식 해석·근거 작성·독립 의미 검증을 담당합니다."""
+from app.services.chat_progress import report_progress
 import json
 import logging
 from collections import Counter
@@ -271,6 +272,7 @@ def generate_locations(state, llm, call, *, allow_unverified=False):
         raise ToolFailure('internal_error', '작성 항목과 근거 목록의 개수가 일치하지 않습니다.')
     sections, missing = [], list(state.get('form_extraction_warnings', []))
     for index, (field, sources) in enumerate(zip(state['form_fields'], state['field_evidence'])):
+        report_progress('초안 항목 생성 중', completed=index, total=len(state['form_fields']))
         target = field['fill_target']
         if allow_unverified:
             section = _generate_unverified_location(state, field, sources, llm, call, index)

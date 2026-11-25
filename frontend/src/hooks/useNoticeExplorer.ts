@@ -95,7 +95,7 @@ export function useNoticeExplorer() {
     setFilters((previous) => ({ ...previous, ...patch, page: patch.page ?? 1 }))
   }
   const toggle = (
-    key: 'category' | 'status' | 'target' | 'fileType',
+    key: 'category' | 'status' | 'target',
     value: string,
   ) => {
     setLoading(true)
