@@ -20,7 +20,8 @@ def edit_hwp(content, arguments):
     base_url = os.getenv("HWP_CONVERSION_SERVICE_URL", "").strip().rstrip("/")
     if not base_url:
         raise ToolFailure("unavailable", "HWP 변환 서버 주소가 설정되지 않았습니다.")
-    request = arguments.model_dump(exclude={"filename"})
+    excluded = {"filename"} if arguments.field_direction else {"filename", "field_direction"}
+    request = arguments.model_dump(exclude=excluded)
     try:
         response = httpx.post(base_url + "/edit/hwp",
             files={"file": ("source.hwp", content, "application/x-hwp")},

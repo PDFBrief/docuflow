@@ -26,9 +26,11 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
   const [activeQuestionId, setActiveQuestionId] = useState<string | null>(null)
   const [questionDraft, setQuestionDraft] = useState({ id: '', text: '' })
   const [draft, setDraft] = useState('')
+  const [selectedDraft, setSelectedDraft] = useState<ChatMessage | null>(null)
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [uploading, setUploading] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
+  const chatInput = useRef<HTMLTextAreaElement>(null)
   const uploadController = useRef<AbortController | null>(null)
   const [loading, setLoading] = useState(true)
   const [sending, setSending] = useState(false)
@@ -40,7 +42,7 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
   const [revision, setRevision] = useState(0)
   const list = useRef<HTMLDivElement>(null)
   const preserveHeight = useRef<number | null>(null)
-  const pending = useRef<{ content: string; id: string; questionId?: string } | null>(null)
+  const pending = useRef<{ content: string; id: string; questionId?: string; draftMessageId?: string } | null>(null)
   const sendController = useRef<AbortController | null>(null)
   const olderController = useRef<AbortController | null>(null)
   const questionMessage = [...messages].reverse().find((message) => message.role === 'assistant' &&
@@ -134,7 +136,8 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
     }
   }
   const submit = async (choiceAnswer?: string, questionId?: string) => {
-    const acceptsAttachments = !questionId || ['reattach', 'filename'].includes(questionMessage?.interaction?.kind ?? '')
+    const draftMessageId = questionId ? undefined : selectedDraft?.clientMessageId
+    const acceptsAttachments = !draftMessageId && (!questionId || ['reattach', 'filename'].includes(questionMessage?.interaction?.kind ?? ''))
     const sendable = acceptsAttachments ? attachments.filter((item) => item.document && !item.sent && item.status !== 'failed') : []
     const attachmentText = sendable.map((item) => {
       const file = item.document!
@@ -146,19 +149,20 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
       setError('첨부파일 정보를 포함한 메시지가 너무 깁니다. 내용을 줄이거나 파일을 나누어 전송해 주세요.')
       return
     }
-    if (!pending.current || pending.current.content !== content || pending.current.questionId !== questionId)
-      pending.current = { content, id: crypto.randomUUID(), questionId }
+    if (!pending.current || pending.current.content !== content || pending.current.questionId !== questionId || pending.current.draftMessageId !== draftMessageId)
+      pending.current = { content, id: crypto.randomUUID(), questionId, draftMessageId }
     const controller = new AbortController()
     sendController.current = controller
     setSending(true)
     setError('')
     try {
-      const message = await sendChat(notice.id, content, pending.current.id, controller.signal, pending.current.questionId)
+      const message = await sendChat(notice.id, content, pending.current.id, controller.signal, { replyToQuestionId: questionId, draftMessageId })
       if (controller.signal.aborted) return
       setMessages((previous) => [...previous, ...[message, message.assistantMessage]
         .filter((item) => !previous.some((m) => m.id === item.id))])
       const interaction = message.assistantMessage.interaction
       if (interaction?.type === 'edit_question') setActiveQuestionId(interaction.questionId ?? null)
+      if (questionId && interaction?.type === 'draft_edit') setActiveQuestionId(null)
       if (interaction?.type === 'edit_result') {
         setActiveQuestionId(null)
         if (interaction.status === 'stale') {
@@ -168,6 +172,9 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
       }
       if (questionId) setQuestionDraft({ id: '', text: '' })
       else setDraft('')
+      if ((draftMessageId || questionId) && interaction?.type === 'draft_edit' && interaction.canEditDraft) {
+        setSelectedDraft(message.assistantMessage)
+      }
       setAttachments((previous) => previous.map((item) => sendable.some((sent) => sent.key === item.key) ? { ...item, sent: true } : item))
       pending.current = null
     } catch (reason) {
@@ -205,6 +212,7 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
       if (controller.signal.aborted) return
       if (list.current) preserveHeight.current = list.current.scrollHeight - list.current.scrollTop
       setMessages((previous) => previous.filter((message) => message.turnId !== turnId))
+      if (selectedDraft?.turnId === turnId) setSelectedDraft(null)
       const history = await fetchChat(notice.id, controller.signal)
       if (!controller.signal.aborted) setActiveQuestionId(history.activeQuestionId ?? null)
     } catch (reason) {
@@ -245,12 +253,16 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
                     components={{ a: ({ children, href }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> }}
                   >{message.content}</Markdown></div>
                 : <p>{message.content}</p>}
-              {message.role === 'assistant' && message.interaction?.type === 'draft_review' &&
-                message.interaction.downloadUrl &&
-                <a className="chat-draft-download" href={message.interaction.downloadUrl}>
-                  <Icon name="download" size={16} />
-                  <span>초안 파일 다운로드</span>
-                </a>}
+              {message.role === 'assistant' && (message.interaction?.type === 'draft_review' || message.interaction?.type === 'draft_edit') &&
+                (message.interaction.downloadUrl || message.interaction.canEditDraft) && <div className="chat-draft-actions">
+                  {message.interaction.downloadUrl && <a className="chat-draft-download" href={message.interaction.downloadUrl}>
+                    <Icon name="download" size={16} />
+                    <span>{message.interaction.type === 'draft_edit' ? '수정된 초안 다운로드' : '초안 파일 다운로드'}</span>
+                  </a>}
+                  {message.interaction.canEditDraft && <Button className="chat-draft-download"
+                    disabled={loading || sending || deleting !== null} aria-pressed={selectedDraft?.id === message.id}
+                    onClick={() => { setSelectedDraft(message); chatInput.current?.focus() }}>이 초안 수정</Button>}
+                </div>}
               {message.interaction?.type === 'draft_review' && !!message.interaction.groups?.length &&
                 <details className="chat-draft-review">
                   <summary>확인 필요 사항 ({message.interaction.groups.reduce((count, group) => count + group.items.length, 0)}건)</summary>
@@ -265,7 +277,7 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
                   </div>
                 </details>}
               {message.interaction?.type === 'edit_question' && message.id === questionMessage?.id &&
-                <div className="chat-question-reply" aria-label="업로드 문서 수정 질문에 답변">
+                <div className="chat-question-reply" aria-label="문서 수정 질문에 답변">
                   <label htmlFor={'question-reply-' + message.id}>이 질문에 답변</label>
                   <textarea id={'question-reply-' + message.id} rows={2} maxLength={2000}
                     placeholder="질문에 필요한 답변을 입력해 주세요"
@@ -298,9 +310,13 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
       {error && <div className="agent-chat-error" role="alert"><span>{error}</span><Button onClick={() => { setLoading(true); setError(''); setRevision((value) => value + 1) }}>기록 다시 불러오기</Button></div>}
       <form className="agent-chat-compose" onSubmit={(event) => { event.preventDefault(); void submit() }}>
         <input ref={fileInput} type="file" hidden multiple accept={DOCUMENT_UPLOAD_ACCEPT}
-          disabled={loading || uploading} aria-label="신청서 파일 선택"
+          disabled={loading || uploading || selectedDraft !== null} aria-label="신청서 파일 선택"
           onChange={(event) => { void attachFiles(event.target.files); event.target.value = '' }} />
-        {attachments.length > 0 && <ul className="chat-attachments" aria-label="첨부파일 처리 상태" aria-live="polite">
+        {selectedDraft && <div className="chat-draft-selection">
+          <span role="status">수정 대상 · {selectedDraft.interaction?.draftTitle || '선택한 초안'}</span>
+          <Button disabled={sending} onClick={() => setSelectedDraft(null)}>선택 취소</Button>
+        </div>}
+        {!selectedDraft && attachments.length > 0 && <ul className="chat-attachments" aria-label="첨부파일 처리 상태" aria-live="polite">
           {attachments.map((item) => <li className={'chat-attachment-card ' + item.status} key={item.key}>
             <span className="chat-attachment-icon"><Icon name="file" size={21} /></span>
             <div className="chat-attachment-details">
@@ -315,8 +331,8 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
           </li>)}
         </ul>}
         <label className="sr-only" htmlFor="agent-chat-input">이 공고의 에이전트에게 메시지</label>
-        <textarea id="agent-chat-input" value={draft} maxLength={20000} rows={3} disabled={loading || sending}
-          placeholder="이 공고에 대한 질문이나 요청을 적어주세요"
+        <textarea ref={chatInput} id="agent-chat-input" value={draft} maxLength={20000} rows={3} disabled={loading || sending}
+          placeholder={selectedDraft ? '초안에서 바꿀 항목과 내용을 적어주세요' : '이 공고에 대한 질문이나 요청을 적어주세요'}
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -324,8 +340,8 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
               void submit()
             }
           }} />
-        <div className="chat-compose-toolbar"><Button className="chat-attach-button" disabled={loading || uploading} onClick={() => fileInput.current?.click()} title="상세 페이지와 동일한 파일 형식을 지원합니다">
-          <Icon name="paperclip" size={16} />{uploading ? '업로드 중…' : '파일 첨부'}</Button><span>Enter 전송 · Shift+Enter 줄바꿈</span><Button type="submit" className="chat-send" disabled={loading || sending || deleting !== null || (!draft.trim() && !attachments.some((item) => item.document && !item.sent && item.status !== 'failed'))} aria-label="메시지 전송"><Icon name="arrow" size={16} />{sending ? '답변 기다리는 중' : '전송'}</Button></div>
+        <div className="chat-compose-toolbar"><Button className="chat-attach-button" disabled={loading || uploading || selectedDraft !== null} onClick={() => fileInput.current?.click()} title="상세 페이지와 동일한 파일 형식을 지원합니다">
+          <Icon name="paperclip" size={16} />{uploading ? '업로드 중…' : '파일 첨부'}</Button><span>Enter 전송 · Shift+Enter 줄바꿈</span><Button type="submit" className="chat-send" disabled={loading || sending || deleting !== null || (!draft.trim() && (selectedDraft !== null || !attachments.some((item) => item.document && !item.sent && item.status !== 'failed')))} aria-label="메시지 전송"><Icon name="arrow" size={16} />{sending ? '답변 기다리는 중' : '전송'}</Button></div>
       </form>
       <p className="agent-chat-note">파일은 백그라운드에서 처리됩니다. 처리 중에도 대화할 수 있어요. 저장된 파일은 내 자료에서 확인할 수 있습니다.</p>
     </section>

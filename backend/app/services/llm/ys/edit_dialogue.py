@@ -16,7 +16,8 @@ from .uploaded_pdf import FIELD_MATCH_VERSION
 
 
 def public_question(value):
-    return {"type": "edit_question", "workflow": "uploaded_document_edit", "questionId": value["id"], "kind": value["kind"],
+    workflow = "draft_edit" if value["kind"] == "draft_section" else "uploaded_document_edit"
+    return {"type": "edit_question", "workflow": workflow, "questionId": value["id"], "kind": value["kind"],
         "choices": [{"label": item["label"], "answer": str(index + 1)} for index, item in enumerate(value["choices"])]}
 
 
@@ -90,6 +91,8 @@ def apply_answer(state, answer):
         fields["original_text"] = None
     if not fields:
         return {"phase": "ask", "question": {**pending, "id": str(uuid4()), "text": "답변을 확인하지 못했습니다.\n" + pending["text"]}}
+    if fields.get("original_text") or ("field_hint" in fields and fields["field_hint"] != plan.get("field_hint")):
+        fields["field_direction"] = None
     updated = PartialEditPlan.model_validate({**plan, **fields}).model_dump()
     for key, value in fields.items():
         provenance[key] = {"message_id": answer["message_id"], "value": value}
@@ -261,6 +264,9 @@ async def handle_followup(dialogue, content, ask_json):
     except ToolFailure as error:
         return DialogueReply(error.result.error.message, {"type": "edit_result", "status": "stale"})
     pending = state["question"]
+    if state.get("workflow") == "draft_edit":
+        from .draft_choices import answer_draft_choice
+        return await asyncio.to_thread(answer_draft_choice, dialogue, state, content)
     if cancellation(content):
         return await asyncio.to_thread(dialogue.answer, state, {}, action="cancel")
     if different_edit_target(content, state["plan"].get("filename")) and pending["kind"] != "filename":

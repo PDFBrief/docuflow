@@ -190,7 +190,7 @@ def char_bounds(chars):
     return rect
 
 
-def table_cell_pairs(page):
+def table_cell_pairs(page, field_direction=None, text_bounds=()):
     fills = [(item[1], drawing["fill"]) for drawing in page.get_drawings() if drawing.get("fill") is not None
              for item in drawing["items"] if item[0] == "re"]
 
@@ -201,16 +201,28 @@ def table_cell_pairs(page):
     def columns(cells):
         return tuple((cell[0], cell[2]) for cell in cells)
 
+    def has_text(cell):
+        return any(pdf.Rect(cell).contains(bounds) for bounds in text_bounds)
+
+    def below(labels, values):
+        for label, value in zip(labels, values):
+            if abs(label[3] - value[1]) <= 1:
+                yield pdf.Rect(label), pdf.Rect(value), True
+
     for table in page.find_tables().tables:
         rows = [sorted({tuple(cell) for cell in row.cells if cell}, key=lambda cell: cell[0]) for row in table.rows]
         for _, group in groupby(rows, key=columns):
             section = list(group)
             headers = section[0]
+            if field_direction == "below":
+                for current, following in zip(section, section[1:]):
+                    yield from below(current, following)
+                continue
             header_style = set.intersection(*(background(cell) for cell in headers)) if len(headers) > 1 else set()
             has_header = len(section) > 1 and bool(header_style) and not any(
                 header_style & background(cell) for cell in section[1]
             )
-            if has_header or (len(section) > 1 and len(headers) > 2):
+            if field_direction is None and (has_header or (len(section) > 1 and len(headers) > 2)):
                 # Record grids can occur inside an otherwise horizontal form.
                 # Block same-row fallback on every cell in a record section.
                 for cells in section:
@@ -222,7 +234,13 @@ def table_cell_pairs(page):
                             break
                         for heading, cell in zip(headers, cells):
                             yield pdf.Rect(heading), pdf.Rect(cell), True
+                elif sum(has_text(cell) for cell in headers) >= 3 and not any(has_text(cell) for cell in section[1]):
+                    yield from below(headers, section[1])
                 continue
+            if field_direction is None and len(section) > 1 and len(headers) == 1:
+                for current, following in zip(section, section[1:]):
+                    if has_text(current[0]) and not has_text(following[0]):
+                        yield from below(current, following)
             for cells in section:
                 for left, right in zip(cells, cells[1:]):
                     label, value = pdf.Rect(left), pdf.Rect(right)
@@ -247,14 +265,15 @@ def discover_field_labels(document, page_number):
     return list(labels.values())
 
 
-def table_field_values(page, lines, labels):
+def table_field_values(page, lines, labels, field_direction=None):
     label_set = set(labels)
     label_lines = [chars for direction, chars in lines if chars and direction == (1.0, 0.0)
                    and reformat_hint("".join(c["c"] for c in chars)) in label_set]
     if not label_lines:
         return {}
     fields = {}
-    for label_cell, value_cell, vertical in table_cell_pairs(page):
+    text_bounds = [char_bounds(chars) for _, chars in lines if any(not char["c"].isspace() for char in chars)]
+    for label_cell, value_cell, vertical in table_cell_pairs(page, field_direction, text_bounds):
         for label in label_lines:
             if not label_cell.contains(char_bounds(label)):
                 continue
@@ -305,7 +324,7 @@ def table_field_values(page, lines, labels):
 
 
 def resolve_field_values(document, arguments, *, field_label=None, allow_missing=False):
-    """Resolve inline label:value or a single value to the right on the same row."""
+    """Resolve inline values or table cells to the right of or below a label."""
     requested = reformat_hint(arguments.field_hint)
     hint = reformat_hint(field_label) if field_label is not None else requested
     if not hint:
@@ -318,7 +337,7 @@ def resolve_field_values(document, arguments, *, field_label=None, allow_missing
         if arguments.page_number and page.number + 1 != arguments.page_number:
             continue
         lines = lines_on(page)
-        table_fields = table_field_values(page, lines, labels)
+        table_fields = table_field_values(page, lines, labels, arguments.field_direction)
         for direction, chars in lines:
             source = "".join(c["c"] for c in chars)
             match = label.match(source)
@@ -326,7 +345,9 @@ def resolve_field_values(document, arguments, *, field_label=None, allow_missing
                 continue
             if abs(direction[0] - 1) > .001 or abs(direction[1]) > .001:
                 fail("회전된 항목은 현재 값을 확인하지 못했습니다.")
-            allow_inline = field_label is None or (hint == name_alias and match["separator"] is not None)
+            allow_inline = arguments.field_direction is None and (
+                field_label is None or (hint == name_alias and match["separator"] is not None)
+            )
             start, end = match.end(), len(source.rstrip())
             selected = chars[start:end]
             if not selected:

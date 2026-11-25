@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -27,6 +28,7 @@ class HwpEditInput(BaseModel):
     replacement_text: str = Field(min_length=1, max_length=500)
     field_hint: str = Field(default="", max_length=100)
     page_number: int | None = Field(default=None, ge=1)
+    field_direction: Literal["right", "below"] | None = None
 
     @model_validator(mode="after")
     def bounded_text(self):
@@ -38,6 +40,8 @@ class HwpEditInput(BaseModel):
             raise ValueError("Before text or a field name is required")
         if self.original_text is not None and not self.original_text.strip():
             raise ValueError("Before text must not be blank")
+        if self.field_direction and not self.field_hint.strip():
+            raise ValueError("An input direction requires a field name")
         return self
 
 
@@ -154,6 +158,29 @@ def value_window(text, start):
     return left, right, "", " " if signature and right == end else ""
 
 
+def input_cell(table, cell, request):
+    cells = table["cells"]
+    right = [item for item in cells if item["row"] == cell["row"] and item["col"] == cell["col"] + cell["col_span"]]
+    direction = request.field_direction
+    if direction == "right" or direction is None and request.original_text is not None:
+        return right[0] if len(right) == 1 else None
+    row = cell["row"] + cell.get("row_span", 1)
+    following = [item for item in cells if item["row"] == row]
+    below = [item for item in following if (item["col"], item["col_span"]) == (cell["col"], cell["col_span"])]
+    if direction == "below":
+        return below[0] if len(below) == 1 else None
+    blank = lambda item: len(item["paragraphs"]) == 1 and not text_of(item["paragraphs"][0]).strip()
+    if len(below) == 1 and blank(below[0]):
+        blank_columns = {(item["col"], item["col_span"]) for item in following if blank(item)}
+        headers = sum(
+            item["row"] == cell["row"] and item.get("row_span", 1) == cell.get("row_span", 1)
+            and (item["col"], item["col_span"]) in blank_columns and not blank(item) for item in cells
+        )
+        if not right or len(right) == 1 and headers >= 3 and not blank(right[0]):
+            return below[0]
+    return right[0] if len(right) == 1 else None
+
+
 def plan_edits(view, request):
     expected = view.texts.copy()
     ops, before, count, planned = [], [], 0, set()
@@ -174,15 +201,16 @@ def plan_edits(view, request):
                 table_index, cell_index = paragraph.cell
                 table = view.tables[table_index]
                 cell = table["cells"][cell_index]
-                right = [item for item in table["cells"] if item["row"] == cell["row"] and item["col"] == cell["col"] + cell["col_span"]]
-                if len(right) != 1 or len(right[0]["paragraphs"]) != 1:
-                    raise HwpEditFailure("항목 오른쪽의 단일 입력 칸을 확인하지 못했습니다.")
-                target = right[0]
+                target = input_cell(table, cell, request)
+                if target is None or len(target["paragraphs"]) != 1:
+                    raise HwpEditFailure("HWP 항목에 쓸 단일 입력 칸을 확인하지 못했습니다. 항목명과 방향을 확인해 주세요.")
                 paragraph = next(p for p in view.paragraphs.values() if p.data is target["paragraphs"][0])
                 source = paragraph.text
                 a, b, old, suffix = value_window(source, 0)
                 cell_op = dict(op="set_cell", table=table_index, row=target["row"], col=target["col"])
             else:
+                if request.field_direction:
+                    raise HwpEditFailure("방향을 지정한 HWP 항목의 표 입력 칸을 확인하지 못했습니다.")
                 a, b, old, suffix = value_window(source, match.end() + (delimiter.end() if delimiter else 0))
             if len(old) > 200:
                 raise HwpEditFailure("항목 값이 너무 깁니다. 변경 전 문자열을 함께 지정해 주세요.")

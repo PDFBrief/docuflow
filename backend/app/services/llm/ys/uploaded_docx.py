@@ -4,6 +4,7 @@ import re
 from lxml import etree as XML
 
 from .uploaded_ooxml import Package, TextRun, apply_text, fail, field_label, require_changes, validate_text, value_range
+from .uploaded_table_cells import choose_input_cell
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 MAIN_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
@@ -50,18 +51,59 @@ def single_group(paragraph):
     return TextRun([XML.SubElement(run, f"{{{W}}}t")])
 
 
-def field_target(paragraph, group, match):
+def grid_cells(row):
+    """Return the occupied column interval of each cell in a Word table row."""
+    try:
+        before = row.find(f"{{{W}}}trPr/{{{W}}}gridBefore")
+        col = int(before.get(f"{{{W}}}val")) if before is not None else 0
+        cells = {}
+        for cell in row.findall(f"{{{W}}}tc"):
+            span = cell.find(f"{{{W}}}tcPr/{{{W}}}gridSpan")
+            width = int(span.get(f"{{{W}}}val")) if span is not None else 1
+            if width < 1 or col < 0:
+                return {}
+            cells[col, width] = cell
+            col += width
+        return cells
+    except (ValueError, TypeError):
+        return {}
+
+
+def input_cell(cell, direction, allow_below):
+    row = cell.getparent()
+    cells = row.findall(f"{{{W}}}tc")
+    index = cells.index(cell)
+    right = cells[index + 1] if index + 1 < len(cells) else None
+    below = None
+    column_headers = False
+    cell_text = lambda item: "".join(item.itertext(f"{{{W}}}t")).strip()
+    lower = row.getnext()
+    if (direction == "below" or direction is None and allow_below) and lower is not None and lower.tag == f"{{{W}}}tr":
+        current, following = grid_cells(row), grid_cells(lower)
+        position = next((key for key, item in current.items() if item is cell), None)
+        below = following.get(position)
+        if below is not None:
+            header = row.find(f"{{{W}}}trPr/{{{W}}}tblHeader")
+            marked = header is not None and header.get(f"{{{W}}}val") not in {"0", "false", "off"}
+            paired_headers = sum(
+                bool(cell_text(item)) and key in following and not cell_text(following[key])
+                for key, item in current.items()
+            )
+            column_headers = (marked or paired_headers >= 3) and (right is None or bool(cell_text(right)))
+    return choose_input_cell(right, below, direction,
+                             below_blank=below is not None and not cell_text(below),
+                             column_headers=column_headers)
+
+
+def field_target(paragraph, group, match, arguments):
     source = group.text
     rest = source[match.end():]
     delimiter = re.match(r"\s*[:：]", rest)
     cell = paragraph.getparent()
     if not delimiter and not rest.strip() and cell.tag == f"{{{W}}}tc":
-        row = cell.getparent()
-        cells = row.findall(f"{{{W}}}tc")
-        index = cells.index(cell)
-        if len(cell.findall(f"{{{W}}}p")) != 1 or index + 1 == len(cells):
-            fail("DOCX 항목 오른쪽의 단일 입력 칸을 찾지 못했습니다.")
-        target = cells[index + 1]
+        target = input_cell(cell, arguments.field_direction, arguments.original_text is None)
+        if len(cell.findall(f"{{{W}}}p")) != 1 or target is None:
+            fail("DOCX 항목에 쓸 단일 입력 칸을 찾지 못했습니다. 항목명과 방향을 확인해 주세요.")
         if any(n.tag == f"{{{W}}}vMerge" for n in [*cell.iter(), *target.iter()]):
             fail("세로로 병합된 DOCX 입력 칸은 수정하지 않습니다.")
         paragraphs = target.findall(f"{{{W}}}p")
@@ -70,6 +112,8 @@ def field_target(paragraph, group, match):
         paragraph, group = paragraphs[0], single_group(paragraphs[0])
         start = 0
     else:
+        if arguments.field_direction:
+            fail("방향을 지정한 DOCX 항목의 표 입력 칸을 확인하지 못했습니다.")
         if not delimiter and not rest:
             fail("DOCX 항목 옆의 값이나 빈 입력 칸을 확인하지 못했습니다.")
         start = match.end() + (delimiter.end() if delimiter else 0)
@@ -107,7 +151,7 @@ def edit_docx(content, arguments):
                         continue
                     if len(groups(paragraph)) != 1:
                         fail("DOCX 항목 값의 범위를 하나로 확정하지 못했습니다.")
-                    target, group, a, b, old = field_target(paragraph, group, match)
+                    target, group, a, b, old = field_target(paragraph, group, match, arguments)
                     bounds = (a, b)
                     before.append(dict(field=arguments.field_hint, original_text=old))
                 key = (name, target, tuple(group.nodes))

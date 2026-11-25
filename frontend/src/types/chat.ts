@@ -1,9 +1,11 @@
 export type ChatInteraction = {
-  type: 'edit_question' | 'edit_result' | 'draft_review'
+  type: 'edit_question' | 'edit_result' | 'draft_review' | 'draft_edit'
   questionId?: string
   kind?: string
   status?: string
   downloadUrl?: string | null
+  canEditDraft?: boolean
+  draftTitle?: string | null
   choices?: { label: string; answer: string }[]
   groups?: {
     category: 'analysis' | 'location' | 'evidence' | 'information'
