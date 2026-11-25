@@ -11,6 +11,9 @@ from app.services.notice_store import storage_path
 from .uploaded_hwpx import HP, Package, cell_geometry, cell_groups, groups, nearest, value_window
 
 
+EMPTY_DATE = r"년\s+월\s+일"
+
+
 def preceding_row_heading(paragraph):
     cell = nearest(paragraph, "tc")
     row = nearest(paragraph, "tr")
@@ -41,7 +44,7 @@ def inline_slots(package):
             group = runs[0]
             # Only a standalone empty date format qualifies. Preserve the
             # paragraph's alignment padding and leave dates in prose alone.
-            date = re.fullmatch(r"\s*(년\s+월\s+일)\s*", group.text)
+            date = re.fullmatch(rf"\s*({EMPTY_DATE})\s*", group.text)
             if date:
                 heading = preceding_row_heading(paragraph)
                 label = f"{heading} > 년 월 일" if heading else "년 월 일"
@@ -54,7 +57,7 @@ def inline_slots(package):
                 start, end, old, suffix = value_window(group.text, match.start(2))
             except ToolFailure:
                 continue
-            if not old and end > start:
+            if end > start and (not old or re.fullmatch(EMPTY_DATE, old)):
                 label = match[1].strip()
                 if label:
                     yield (path, tree.getelementpath(paragraph), label), (group, start, end, suffix)

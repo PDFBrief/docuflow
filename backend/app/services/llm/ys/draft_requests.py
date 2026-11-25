@@ -34,6 +34,7 @@ DRAFT_EDIT_PROMPT = (
     "항목 값 전체를 채우거나 바꾸면 set_value, 특정 원문 교체는 replace, 삭제는 delete, "
     "지시에 따른 재작성은 rewrite, 특정 원문 뒤 추가는 insert_after입니다. "
     "항목명과 새 값만 있는 지시는 set_value이며 original_text는 null입니다. 항목명을 기존 값에 복사하지 마세요. "
+    "'작성일 2026년 11월 25일로 바꿔줘'에서 field_label은 '작성일', replacement는 '2026년 11월 25일'입니다. "
     "같은 이름의 여러 항목에 동일한 값을 넣으라는 요청도 하나의 set_value입니다. 범위 표현은 항목명에서 제외하세요. "
     "방금 작성한 초안을 가리키면 target=recent, 별도 제목으로 지정하면 named, 나머지는 unspecified로 반환하세요. "
     "선택한 파일 안에서 가리키는 표나 별지 제목은 section_heading에 원문 그대로 넣고 draft_title은 null로 두세요. "
@@ -107,6 +108,12 @@ async def edit_requested_draft(get_tool: AgentTool, edit_tool: AgentTool, conten
     replacement = plan.replacement if action in {"set_value", "replace", "insert_after"} else None
     if action in {"set_value", "replace", "insert_after"} and (not replacement or replacement not in content):
         return "초안에 넣을 새 값을 메시지에 정확히 적어 주세요.", None
+    if action == "set_value" and replacement.startswith(plan.field_label + " "):
+        # Some planners return the whole field/value phrase as the new value.
+        # Strip the label only when the user's full command assigns the shorter value.
+        value = replacement[len(plan.field_label):].lstrip()
+        if direct_assignment(content, [plan.field_label], value):
+            replacement = value
     if action in {"replace", "insert_after"} and not plan.original_text:
         return "초안에서 바꾸거나 뒤에 내용을 추가할 기존 문구를 적어 주세요.", None
     if action == "rewrite" and len(content) > 2000:
