@@ -6,7 +6,7 @@ export type ClassificationView = {
   enabled: boolean
   categories: ClassificationCategory[]
   items: { documentId: string; documentName: string; status: string; tags: string[]; error: string | null;
-    paragraphs: { id: string; page: number | null; labels: string[]; quote: string; reviewed?: boolean }[] }[]
+    paragraphs: { id: string; page: number | null; labels: string[]; quote: string; reviewed?: boolean; needs_review?: boolean }[] }[]
 }
 export function fetchClassification(noticeId: string, signal?: AbortSignal) {
   return request<ClassificationView>(`/api/preparations/${encodeURIComponent(noticeId)}/classification`, { signal })

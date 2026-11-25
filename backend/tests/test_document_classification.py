@@ -150,17 +150,87 @@ def test_completed_batch_checkpoint_survives_failure(scope):
     assert len(calls) == 1
 
 
-def test_model_requires_grounded_quote_and_handles_mixed_content():
-    p = {'id': 'p', 'text': '제품 기능과 매출액', 'page': 1}
-    response = {'done': True, 'response': json.dumps({'items': [{'id': 'p', 'labels': ['제품·기술', '재무·실적'], 'quote': '제품 기능'}]})}
-    # Real Ollama dataclass preserves replace() behavior; only transport is stubbed.
+def test_model_selects_short_ids_and_code_restores_original_quote():
+    p = {'id': str(uuid4()), 'text': '제품 기능과 매출액', 'page': 1}
+    response = {'done': True, 'response': json.dumps({'items': [{'id': 'P1', 'labels': ['C2', 'C3'], 'quote_ids': ['Q1']}]})}
     from app.services.llm.loader import Ollama
     llm = Ollama('test', 'http://unused', 8192, 99, '0', 90)
-    with patch('app.services.llm.loader.get_llm', return_value=llm), patch.object(Ollama, '_post', return_value=response):
-        assert len(svc.classify([p], svc.DEFAULT_CATEGORIES)[0]['labels']) == 2
-        response['response'] = json.dumps({'items': [{'id': 'p', 'labels': ['제품·기술'], 'quote': '없는 원문'}]})
-        with pytest.raises(ValueError, match='근거'):
-            svc.classify([p], svc.DEFAULT_CATEGORIES)
+    with patch('app.services.llm.loader.get_llm', return_value=llm), patch.object(Ollama, '_post', return_value=response) as post:
+        result = svc.classify_request([p], svc.DEFAULT_CATEGORIES)[0]
+        assert result['labels'] == ['제품·기술', '재무·실적']
+        assert result['id'] == p['id'] and result['quote'] == p['text']
+        assert p['id'] not in post.call_args.args[0]['prompt']
+        response['response'] = json.dumps({'items': [{'id': 'P1', 'labels': ['C2'], 'quote_ids': []}]})
+        with pytest.raises(ValueError, match='missing_quote'):
+            svc.classify_request([p], svc.DEFAULT_CATEGORIES)
+
+
+def test_wrong_paragraph_citation_rejected():
+    from app.services.llm.loader import Ollama
+    rows = [{'id': 'a', 'text': '제품', 'page': 1}, {'id': 'b', 'text': '매출', 'page': 2}]
+    response = {'done': True, 'response': json.dumps({'items': [
+        {'id': 'P1', 'labels': ['C2'], 'quote_ids': ['Q2']}, {'id': 'P2', 'labels': [], 'quote_ids': []}]})}
+    with patch('app.services.llm.loader.get_llm', return_value=Ollama('test', '', 8192, 0, '0', 90)), patch.object(Ollama, '_post', return_value=response):
+        with pytest.raises(ValueError, match='quote_source_mismatch'):
+            svc.classify_request(rows, svc.DEFAULT_CATEGORIES)
+
+
+def test_bad_batch_splits_and_preserves_good_paragraphs():
+    rows = [{'id': str(i), 'text': '자료', 'page': 1} for i in range(4)]
+    calls = []
+    def request(batch, categories):
+        calls.append(batch)
+        if len(batch) > 1 or batch[0]['id'] == '2':
+            raise ValueError('bad response')
+        return answer(batch, categories)
+    with patch.object(svc, 'classify_request', side_effect=request):
+        result = svc.classify(rows, svc.DEFAULT_CATEGORIES)
+    assert len(calls) == 7
+    assert len(result) == 4
+    assert [r['id'] for r in result if r.get('needs_review')] == ['2']
+    assert len([r for r in result if r['labels']]) == 3
+
+
+def test_off_between_subdivision_calls_stops_retries():
+    rows = [{'id': str(i), 'text': '자료', 'page': 1} for i in range(2)]
+    with patch.object(svc, 'classify_request', side_effect=ValueError('bad')) as request:
+        checks = iter([True, False])
+        with pytest.raises(svc.ClassificationPaused):
+            svc.classify(rows, svc.DEFAULT_CATEGORIES, should_continue=lambda: next(checks))
+        assert request.call_count == 1
+
+
+def test_truncated_response_becomes_review_needed_without_crashing():
+    with patch.object(svc, 'classify_request', side_effect=ValueError('incomplete_response')):
+        result = svc.classify([{'id': 'p', 'text': '자료', 'page': 1}], svc.DEFAULT_CATEGORIES)
+    assert result[0]['needs_review'] and not result[0]['labels']
+
+
+def test_worker_review_retry_preserves_successful_paragraphs(scope):
+    factory, _, prep_id, _, version_id = scope
+    with factory() as db:
+        db.add(DocumentParagraph(id=uuid4(), version_id=version_id, paragraph_index=1, page_number=2,
+                                content='다른 자료', embedding_text='다른 원문', input_hash='c', chunking_signature='b'))
+        db.commit()
+    enable(factory, prep_id)
+    def partial(batch, categories):
+        result = answer(batch, categories)
+        result[-1].update(labels=[], needs_review=True)
+        return result
+    work_once(factory, partial)
+    with factory() as db:
+        assert db.get(DocumentClassificationRun, version_id).status == 'needs_review'
+        db.get(DocumentClassificationRun, version_id).status = 'queued'
+        db.commit()
+    seen = []
+    def repair(batch, categories):
+        seen.extend(batch)
+        return answer(batch, categories)
+    work_once(factory, repair)
+    assert len(seen) == 1
+    with factory() as db:
+        assert db.get(DocumentClassificationRun, version_id).status == 'completed'
+        assert len(db.get(DocumentClassificationRun, version_id).result) == 2
 
 
 def test_api_toggle_validation_manual_edit_and_scope(scope):

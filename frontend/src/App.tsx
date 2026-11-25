@@ -113,6 +113,7 @@ function WorkspaceApp({ auth, initialNotice, onNoticeChange }: {
               withLogin(() => workspace.receiveFiles(files))
             }
             onRemoveDocument={workspace.removeDocument}
+            onDocumentsChanged={workspace.refreshDocuments}
           />
         ) : (
           <NoticeListPage

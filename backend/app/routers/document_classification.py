@@ -42,7 +42,7 @@ def retry_classification(announcement_id: str, response: Response, user: User = 
     prep = owned(db, user.id, announcement_id)
     for _, version in versions(db, prep):
         run = db.get(DocumentClassificationRun, version.id)
-        if run and run.signature == signature(prep) and run.status == 'failed':
+        if run and run.signature == signature(prep) and run.status in ('failed', 'needs_review'):
             run.status, run.error = 'queued', None
     db.commit()
     return view(db, prep)
@@ -58,13 +58,15 @@ def edit_classification(announcement_id: str, document_id: UUID, body: Paragraph
     run = db.get(DocumentClassificationRun, version.id) if version else None
     if not run or run.signature != signature(prep):
         raise HTTPException(404, '현재 문서의 분류 결과가 없습니다.')
-    if run.status != 'completed':
+    if run.status not in ('completed', 'needs_review'):
         raise HTTPException(409, '분류 완료 후 수정할 수 있습니다.')
     if not set(body.labels) <= {c['name'] for c in settings(prep)['categories']}:
         raise HTTPException(422, '설정된 카테고리만 선택할 수 있습니다.')
     if not any(r['id'] == body.paragraph_id for r in run.result):
         raise HTTPException(404, '해당 단락의 분류 결과가 없습니다.')
-    run.result = [{**r, 'labels': list(dict.fromkeys(body.labels)), 'reviewed': True} if r['id'] == body.paragraph_id else r for r in run.result]
+    run.result = [{**r, 'labels': list(dict.fromkeys(body.labels)), 'reviewed': True, 'needs_review': False, 'error': None}
+                  if r['id'] == body.paragraph_id else r for r in run.result]
+    run.status = 'needs_review' if any(r.get('needs_review') for r in run.result) else 'completed'
     db.commit()
     return view(db, prep)
 
