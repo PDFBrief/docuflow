@@ -3801,7 +3801,7 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
         from sqlalchemy.orm import sessionmaker
         from app.database import get_engine
         from app.models import (
-            Announcement, Document, DocumentBlock, DocumentVersion, DraftSectionSource,
+            Announcement, Document, DocumentBlock, DocumentVersion, DraftSection, DraftSectionSource,
             Folder, NativeFormBlock, Preparation, User,
         )
         from app.services.llm.ljh.doc_draft_persistence import (
@@ -3873,18 +3873,29 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
                         block_id,
                     )
                     helper.state.update(loaded)
-                    extracted = helper.run_extraction([{
-                        "label": "회사명", "value_status": "blank",
-                        "source_block_indexes": [native["block_index"]],
-                        "target_block_index": native["block_index"],
-                        "target_row": 0, "target_column": 1,
-                    }])
+                    def location_response(_client, payload, **_kwargs):
+                        locations = json.loads(payload["messages"][1]["content"])["locations"]
+                        decisions = [{
+                            "target_id": item["target"]["target_id"],
+                            "write": item["target"].get("location_kind") == "table_cell"
+                                     and item["target"].get("row") == 0
+                                     and item["target"].get("column") == 1,
+                            "field_meaning": "회사명", "writing_rules": [],
+                        } for item in locations]
+                        return {"done": True, "message": {"content": json.dumps({"locations": decisions})}}
+
+                    with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=helper.llm), patch(
+                        "app.services.llm.ljh.doc_draft_workflow._draft_model_call", side_effect=location_response
+                    ):
+                        extracted = extract_form_fields_node(helper.state)
                     field = extracted["form_fields"][0]
                     sections = [{
                         "field_key": field["field_key"], "field_label": field["field_label"],
                         "position": 0, "writing_rules": {}, "value_status": "blank",
                         "fill_target": field["fill_target"], "content": "가나다",
-                        "sources": field["sources"], "missing_information": [], "status": "generated",
+                        "original_fill_target": field["fill_target"], "verification_status": "failed",
+                        "allow_unverified": True, "sources": field["sources"],
+                        "missing_information": ["미검증 값 확인"], "status": "needs_input",
                     }]
                     saved = persist_draft_node(helper.state["context"], {
                         "preparation_id": prep, "selected_form": loaded["selected_form"],
@@ -3904,6 +3915,12 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
                         select(DraftSectionSource).where(DraftSectionSource.version_id == version_id)
                     ).first()
                     self.assertEqual(stored_source.native_block_id, native["native_block_id"])
+                    stored_rules = connection.scalar(
+                        select(DraftSection.writing_rules).where(DraftSection.draft_id == UUID(saved["draft_id"]))
+                    )
+                    self.assertTrue(stored_rules["draft_validation"]["allow_unverified"])
+                    self.assertEqual(stored_rules["draft_validation"]["verification_status"], "failed")
+                    self.assertTrue(saved["sections"][0]["allow_unverified"])
                     output = create_draft_file_node(helper.state["context"], UUID(saved["draft_id"]), saved["sections"])
                     generated = connection.execute(
                         select(DocumentVersion.storage_key).where(

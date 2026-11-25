@@ -3452,16 +3452,17 @@ def _generation_error_summary(exc: Exception) -> str:
 
 
 def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
-    """확인된 근거로만 항목 내용을 만들고 검증된 출처를 보존합니다."""
+    """항목 내용을 생성하고 근거 검증 결과와 출처를 보존합니다."""
+    allow_unverified = os.getenv("DRAFT_ALLOW_UNVERIFIED_VALUES", "1") == "1"
     if state.get("form_fields") and all(
         (f.get("fill_target") or {}).get("kind") == "hancom_location"
         for f in state["form_fields"]
     ):
         from .doc_draft_semantic import generate_locations
 
-        return generate_locations(state, get_agent_llm(), _draft_model_call)
-    """항목 내용을 생성하고 근거 검증 결과와 출처를 보존합니다."""
-    allow_unverified = os.getenv("DRAFT_ALLOW_UNVERIFIED_VALUES", "1") == "1"
+        return generate_locations(
+            state, get_agent_llm(), _draft_model_call, allow_unverified=allow_unverified
+        )
     fields, evidence = state.get("form_fields", []), state.get("field_evidence", [])
     if len(fields) != len(evidence):
         raise ToolFailure("internal_error", "초안 항목과 근거 수가 일치하지 않습니다.")

@@ -46,13 +46,20 @@ class SemanticCheck(BaseModel):
     reason: str
 
 
+class StructureCheck(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    target_id: str
+    passed: bool
+    reason: str
+
+
 class RelevantEvidence(BaseModel):
     model_config = ConfigDict(extra='forbid')
     evidence: list[EvidenceQuote] = Field(default_factory=list, max_length=12)
 
 
 class _NoContent(Exception):
-    """근거 부족으로 빈 내용을 반환한 정상적인 작성 보류입니다."""
+    """내용이 없거나 확인된 인용이 없어 검증을 보류합니다."""
 
 
 def _compact(text):
@@ -196,8 +203,8 @@ def valid_quotes(draft, windows, sources):
     return sorted(used) if used else None
 
 
-def generate_locations(state, llm, call):
-    """모델의 의미 판단에 원문 인용 검사와 독립적인 의미 검증을 함께 적용합니다."""
+def generate_locations(state, llm, call, *, allow_unverified=False):
+    """원문·의미를 검증하고 실험 모드에서는 미검증 제안의 구조도 별도로 검사합니다."""
     if len(state['form_fields']) != len(state['field_evidence']):
         raise ToolFailure('internal_error', '작성 항목과 근거 목록의 개수가 일치하지 않습니다.')
     sections, missing = [], list(state.get('form_extraction_warnings', []))
@@ -225,8 +232,12 @@ def generate_locations(state, llm, call):
         # 서로 다른 자료/문단의 관련 인용을 모은 뒤 셀 전체를 한 번에 완성합니다.
         unique = {(q.evidence_id, q.source_quote): q for q in selected_quotes}
         selected_quotes = list(unique.values())
-        if selected_quotes and not errors:
+        if (selected_quotes and not errors) or allow_unverified:
             try:
+                generation_quotes = selected_quotes
+                if allow_unverified and (not selected_quotes or errors):
+                    generation_quotes = [EvidenceQuote(evidence_id=window['evidence_id'], source_quote=window['text'])
+                                         for window in windows]
                 draft = _call(llm, call, state['context'], LocationDraft,
                     '제공한 원문만 사용해 지정 위치에 들어갈 한국어 내용을 작성하세요.'
                     'target_id는 그대로 반환하고 근거가 없으면 content를 비우세요.'
@@ -236,14 +247,17 @@ def generate_locations(state, llm, call):
                     'evidence에는 제공한 evidence_id와 정확한 원문 인용을 반환하세요.'
                     '셀의 입력 항목 전체를 근거로 완성할 수 없으면 content를 비우세요.',
                     {'target': target, 'field_meaning': field['field_label'], 'rules': field['writing_rules'],
-                     'evidence': [q.model_dump() for q in selected_quotes]}, 'location_generation', str(index))
+                     'evidence': [q.model_dump() for q in generation_quotes]}, 'location_generation', str(index))
                 if draft.target_id != target['target_id']:
+                    draft = None
                     raise ValueError('작성 결과의 위치 ID가 다릅니다.')
                 if not draft.content.strip():
                     raise _NoContent()
                 used = valid_quotes(draft, windows, sources) or []
-                if not used:
+                if not used and (draft.evidence or not allow_unverified):
                     raise ValueError('근거 ID 또는 인용문이 원문과 일치하지 않습니다.')
+                if not used:
+                    raise _NoContent()
                 check = _call(llm, call, state['context'], SemanticCheck,
                     '독립적인 신청서 검증자로서 항목·주변 구조·근거 인용과 완성 내용을 비교하세요.'
                     '같은 주체·역할·시점·번호의 값인지, 추가한 모든 정보가 인용으로 뒷받침되는지,'
@@ -268,18 +282,42 @@ def generate_locations(state, llm, call):
                   else 'passed' if check and check.passed and draft and draft.content.strip()
                   else 'failed' if check else 'no_evidence')
         content = draft.content.strip() if draft else ''
+        experimental_fill = False
+        structure_check = None
+        if allow_unverified and content and status != 'passed':
+            try:
+                structure_check = _call(llm, call, state['context'], StructureCheck,
+                    '신청서 편집 구조만 검사하세요. 근거의 진위, 주체 일치나 정보 충돌은 판단하지 마세요.'
+                    'target_id를 그대로 반환하세요. 기존 항목명·안내문·단위·서명란을 보존하고'
+                    '선택지가 있으면 원본에 있는 선택지만 올바르게 표시해야 합니다.'
+                    '견본 값이나 입력 대상이 아닌 내용을 바꾸거나 형식이 불확실하면 passed=false입니다.',
+                    {'target': target, 'field_meaning': field['field_label'],
+                     'rules': field['writing_rules'], 'content': content},
+                    'location_structure_verification', str(index))
+                if structure_check.target_id != target['target_id']:
+                    raise ValueError('구조 검증 결과의 위치 ID가 다릅니다.')
+                experimental_fill = structure_check.passed
+            except (ValueError, KeyError, httpx.HTTPError) as exc:
+                errors.append(str(exc))
+                status = 'failed'
         used_indexes = used
         if status == 'conflict':
             by_id = {window['evidence_id']: window for window in windows}
             used_indexes = sorted({by_id[quote.evidence_id]['source_index'] for quote in selected_quotes})
         absent = [] if status == 'passed' else [f"{field['field_label']}: {status} — 근거·주체 또는 위치를 확인해 주세요."]
+        if experimental_fill:
+            absent.append(f"{field['field_label']}: 미검증 값이 파일 입력 대상에 포함되었습니다. 제출 전 반드시 확인해 주세요.")
+        elif allow_unverified and content and status != 'passed':
+            absent.append(f"{field['field_label']}: 입력 형식 또는 원본 구조를 확인하지 못해 파일에 채우지 못했습니다.")
         section = {
             'field_key': field['field_key'], 'field_label': field['field_label'], 'position': field['position'],
             'writing_rules': {'rules': field['writing_rules'], 'required': field['required'],
                               'value_status': 'blank', 'semantic_evidence': trace,
                               'semantic_verification': check.model_dump() if check else None,
+                              'structure_verification': structure_check.model_dump() if structure_check else None,
                               'semantic_errors': errors},
             'original_fill_target': target, 'fill_target': target, 'verification_status': status,
+            'allow_unverified': experimental_fill,
             'conflicting_evidence': [q.model_dump() for q in selected_quotes] if status == 'conflict' else [],
             'value_status': 'blank', 'content': content, 'sources': [sources[i] for i in used_indexes],
             'missing_information': absent,
