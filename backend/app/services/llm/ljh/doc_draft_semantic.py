@@ -39,11 +39,25 @@ class LocationDraft(BaseModel):
     missing_information: list[str] = Field(default_factory=list)
 
 
+class UnverifiedLocationDraft(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    target_id: str
+    content: str = Field(max_length=12000)
+    missing_information: list[str] = Field(default_factory=list)
+
+
 class SemanticCheck(BaseModel):
     model_config = ConfigDict(extra='forbid')
     target_id: str
     passed: bool
     conflict: bool = False
+    reason: str
+
+
+class StructureCheck(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    target_id: str
+    passed: bool
     reason: str
 
 
@@ -53,7 +67,7 @@ class RelevantEvidence(BaseModel):
 
 
 class _NoContent(Exception):
-    """근거 부족으로 빈 내용을 반환한 정상적인 작성 보류입니다."""
+    """내용이 없거나 확인된 인용이 없어 검증을 보류합니다."""
 
 
 def _compact(text):
@@ -197,14 +211,77 @@ def valid_quotes(draft, windows, sources):
     return sorted(used) if used else None
 
 
-def generate_locations(state, llm, call):
-    """모델의 의미 판단에 원문 인용 검사와 독립적인 의미 검증을 함께 적용합니다."""
+def _generate_unverified_location(state, field, sources, llm, call, index):
+    target = field['fill_target']
+    errors, content, structure_check = [], '', None
+    try:
+        draft = _call(llm, call, state['context'], UnverifiedLocationDraft,
+            '제공된 자료를 참고해 지정 위치의 한국어 초안을 작성하세요.'
+            'target_id는 그대로 반환하세요. 확인할 수 없는 사실을 만들지 말고 값이 없으면 content를 비우세요.'
+            '셀의 안내문·단위는 보존하고 빈칸·선택 기호만 완성한 셀 전체를 반환하세요.'
+            '본문용 빈 문단에는 본문만 쓰세요.',
+            {'target': target, 'field_meaning': field['field_label'], 'rules': field['writing_rules'],
+             'evidence': list(evidence_windows(sources))}, 'location_generation', str(index))
+        if draft.target_id != target['target_id']:
+            raise ValueError('작성 결과의 위치 ID가 다릅니다.')
+        content = draft.content.strip()
+        missing = list(draft.missing_information)
+    except (ValueError, KeyError, httpx.HTTPError) as exc:
+        errors.append(str(exc))
+        missing = [f"{field['field_label']}: 초안 생성에 실패했습니다. 직접 확인해 주세요."]
+
+    if content:
+        try:
+            structure_check = _call(llm, call, state['context'], StructureCheck,
+                '신청서 편집 구조만 검사하세요. 근거의 진위, 주체 일치나 정보 충돌은 판단하지 마세요.'
+                'target_id를 그대로 반환하세요. 기존 항목명·안내문·단위·서명란을 보존하고'
+                '선택지가 있으면 원본에 있는 선택지만 올바르게 표시해야 합니다.'
+                '견본 값이나 입력 대상이 아닌 내용을 바꾸거나 형식이 불확실하면 passed=false입니다.',
+                {'target': target, 'field_meaning': field['field_label'],
+                 'rules': field['writing_rules'], 'content': content},
+                'location_structure_verification', str(index))
+            if structure_check.target_id != target['target_id']:
+                raise ValueError('구조 검증 결과의 위치 ID가 다릅니다.')
+        except (ValueError, KeyError, httpx.HTTPError) as exc:
+            errors.append(str(exc))
+            structure_check = None
+    allowed = bool(content and structure_check and structure_check.passed)
+    if allowed:
+        missing.append(f"{field['field_label']}: 근거를 검증하지 않은 값입니다. 제출 전 반드시 확인해 주세요.")
+    elif content:
+        missing.append(f"{field['field_label']}: 입력 형식 또는 원본 구조를 확인하지 못해 파일에 채우지 못했습니다.")
+    elif not missing:
+        missing.append(f"{field['field_label']}: 작성할 값을 확인하지 못했습니다.")
+    return {
+        'field_key': field['field_key'], 'field_label': field['field_label'], 'position': field['position'],
+        'writing_rules': {'rules': field['writing_rules'], 'required': field['required'],
+                          'value_status': 'blank', 'semantic_evidence': [], 'semantic_verification': None,
+                          'structure_verification': structure_check.model_dump() if structure_check else None,
+                          'semantic_errors': errors},
+        'original_fill_target': target, 'fill_target': target, 'verification_status': 'not_checked',
+        'allow_unverified': allowed, 'conflicting_evidence': [], 'value_status': 'blank',
+        'content': content, 'sources': [], 'missing_information': missing,
+        'review_items': [{'category': 'evidence', 'message': msg} for msg in missing],
+        'status': 'needs_input',
+    }
+
+
+def generate_locations(state, llm, call, *, allow_unverified=False):
+    """원문·의미를 검증하고 실험 모드에서는 미검증 제안의 구조도 별도로 검사합니다."""
     if len(state['form_fields']) != len(state['field_evidence']):
         raise ToolFailure('internal_error', '작성 항목과 근거 목록의 개수가 일치하지 않습니다.')
     sections, missing = [], list(state.get('form_extraction_warnings', []))
     for index, (field, sources) in enumerate(zip(state['form_fields'], state['field_evidence'])):
         report_progress('초안 항목 생성 중', completed=index, total=len(state['form_fields']))
         target = field['fill_target']
+        if allow_unverified:
+            section = _generate_unverified_location(state, field, sources, llm, call, index)
+            sections.append(section)
+            missing.extend(section['missing_information'])
+            log.info('draft_location_generation_progress request_id=%s completed=%d total=%d target_id=%s status=%s',
+                     state['context'].request_id, index + 1, len(state['form_fields']),
+                     target['target_id'], section['verification_status'])
+            continue
         errors, trace = [], []
         windows = list(evidence_windows(sources))
         selected_quotes = []
@@ -240,6 +317,7 @@ def generate_locations(state, llm, call):
                     {'target': target, 'field_meaning': field['field_label'], 'rules': field['writing_rules'],
                      'evidence': [q.model_dump() for q in selected_quotes]}, 'location_generation', str(index))
                 if draft.target_id != target['target_id']:
+                    draft = None
                     raise ValueError('작성 결과의 위치 ID가 다릅니다.')
                 if not draft.content.strip():
                     raise _NoContent()
@@ -280,8 +358,10 @@ def generate_locations(state, llm, call):
             'writing_rules': {'rules': field['writing_rules'], 'required': field['required'],
                               'value_status': 'blank', 'semantic_evidence': trace,
                               'semantic_verification': check.model_dump() if check else None,
+                              'structure_verification': None,
                               'semantic_errors': errors},
             'original_fill_target': target, 'fill_target': target, 'verification_status': status,
+            'allow_unverified': False,
             'conflicting_evidence': [q.model_dump() for q in selected_quotes] if status == 'conflict' else [],
             'value_status': 'blank', 'content': content, 'sources': [sources[i] for i in used_indexes],
             'missing_information': absent,
