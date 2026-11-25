@@ -81,9 +81,11 @@ class ModelStub:
                 result['evidence'][0]['source_quote'] = '원문에 없는 인용'
         elif stage == 'location_generation':
             result = {'target_id': 'wrong' if self.wrong_target else data['target']['target_id'], 'content': self.content,
-                      'evidence': [] if self.no_citations else data['evidence'], 'missing_information': []}
-            if self.forged:
-                result['evidence'][0]['source_quote'] = '원문에 없는 인용'
+                      'missing_information': []}
+            if 'evidence' in payload['format']['properties']:
+                result['evidence'] = [] if self.no_citations else data['evidence']
+                if self.forged:
+                    result['evidence'][0]['source_quote'] = '원문에 없는 인용'
         elif stage == 'location_structure_verification':
             result = {'target_id': 'wrong' if self.bad_safety_target else data['target']['target_id'],
                       'passed': not self.unsafe,
@@ -102,6 +104,7 @@ def test_label_variants_use_model_decision_and_exact_location(label, monkeypatch
     stub = ModelStub()
     monkeypatch.setattr(workflow, 'get_agent_llm', llm)
     monkeypatch.setattr(workflow, '_draft_model_call', stub)
+    monkeypatch.setenv('DRAFT_ALLOW_UNVERIFIED_VALUES', '0')
     monkeypatch.setattr(workflow, 'slot_form_fields', lambda *a: pytest.fail('이전 라벨 규칙 경로 호출'))
     monkeypatch.setattr(workflow, '_slot_labeled_candidates', lambda *a: pytest.fail('이전 값 추출 경로 호출'))
     state['form_blocks'] = [{'block_index': 0}]
@@ -170,52 +173,76 @@ def test_invalid_evidence_or_meaning_is_never_rendered(tmp_path, options, status
     assert applied == 0 and rendered == data
 
 
-@pytest.mark.parametrize('suffix,options,status', [
-    ('.hwpx', {'reject': True}, 'failed'),
-    ('.hwp', {'forged': True}, 'failed'),
-    ('.hwpx', {'conflict': True}, 'conflict'),
-    ('.hwpx', {'no_selection': True}, 'no_evidence'),
-    ('.hwpx', {'no_selection': True, 'no_citations': True}, 'no_evidence'),
-    ('.hwpx', {'bad_selection': True}, 'failed'),
-])
-def test_experimental_unverified_location_is_rendered_and_warned(
-        tmp_path, monkeypatch, suffix, options, status):
+@pytest.mark.parametrize('suffix', ['.hwpx', '.hwp'])
+def test_default_unverified_mode_skips_evidence_and_semantic_checks(tmp_path, monkeypatch, suffix):
     from app.services.llm.ljh import doc_draft_workflow as workflow
     data, state = fixture_state(suffix=suffix)
-    stub = ModelStub(**options)
+    stub = ModelStub()
     state.update(extract_locations(state, llm(), stub))
-    state['field_evidence'] = ([[]] if options.get('no_selection') and not options.get('no_citations')
-                               else [[source('직원 phone: 010-0000-2602')]])
+    state['field_evidence'] = [[source('대표자 Tel: 010-0000-2601'), source('다른 자료')]]
+    stub.calls.clear()
     monkeypatch.delenv('DRAFT_ALLOW_UNVERIFIED_VALUES', raising=False)
     monkeypatch.setattr(workflow, 'get_agent_llm', llm)
     monkeypatch.setattr(workflow, '_draft_model_call', stub)
     section = workflow.generate_grounded_sections_node(state)['sections'][0]
-    assert section['verification_status'] == status
+    assert [stage for stage, _ in stub.calls] == ['location_generation', 'location_structure_verification']
+    assert section['verification_status'] == 'not_checked'
     assert section['allow_unverified'] is True
+    assert not section['sources']
     assert section['missing_information'] and section['review_items']
-    if options.get('forged') or options.get('no_selection'):
-        assert not section['sources']
-    if options.get('bad_selection'):
-        assert section['writing_rules']['semantic_errors']
-    if options.get('no_citations'):
-        generation = next(data for stage, data in stub.calls if stage == 'location_generation')
-        assert generation['evidence'][0]['source_quote'] == '직원 phone: 010-0000-2602'
     path = tmp_path / ('form' + suffix)
     path.write_bytes(data)
-    serial = {**section, 'sources': [s.model_dump(mode='json') for s in section['sources']]}
-    rendered, _, _, _, applied = render_draft_file(path, '초안', [serial])
+    rendered, _, _, _, applied = render_draft_file(path, '초안', [section])
     assert applied == 1
     saved = {loc['target']['target_id']: loc['target']['original_text']
              for loc in location_inventory(rendered, suffix, state['selected_form']['version_id'])}
     assert saved[section['fill_target']['target_id']] == stub.content
 
 
+def test_unverified_generation_without_sources_is_not_claimed_as_verified(tmp_path, monkeypatch):
+    from app.services.llm.ljh import doc_draft_workflow as workflow
+    data, state = fixture_state()
+    stub = ModelStub()
+    state.update(extract_locations(state, llm(), stub))
+    state['field_evidence'] = [[]]
+    monkeypatch.delenv('DRAFT_ALLOW_UNVERIFIED_VALUES', raising=False)
+    monkeypatch.setattr(workflow, 'get_agent_llm', llm)
+    monkeypatch.setattr(workflow, '_draft_model_call', stub)
+    section = workflow.generate_grounded_sections_node(state)['sections'][0]
+    assert section['verification_status'] == 'not_checked'
+    assert section['allow_unverified'] is True
+    assert section['missing_information'] and section['review_items']
+    assert not section['sources']
+    path = tmp_path / 'form.hwpx'
+    path.write_bytes(data)
+    serial = {**section, 'sources': [s.model_dump(mode='json') for s in section['sources']]}
+    rendered, _, _, _, applied = render_draft_file(path, '초안', [serial])
+    assert applied == 1
+    saved = {loc['target']['target_id']: loc['target']['original_text']
+             for loc in location_inventory(rendered, '.hwpx', state['selected_form']['version_id'])}
+    assert saved[section['fill_target']['target_id']] == stub.content
+
+
+def test_unverified_overlong_input_reports_failure_without_silent_truncation():
+    _, state = fixture_state()
+    stub = ModelStub()
+    state.update(extract_locations(state, llm(), stub))
+    state['field_evidence'] = [[source('x' * 40000)]]
+    stub.calls.clear()
+    result = generate_locations(state, llm(), stub, allow_unverified=True)
+    section = result['sections'][0]
+    assert not stub.calls
+    assert not section['allow_unverified'] and not section['content']
+    assert section['missing_information']
+    assert section['writing_rules']['semantic_errors']
+
+
 @pytest.mark.parametrize('setting,options', [
     ('0', {'reject': True}),
     ('0', {'no_citations': True}),
     ('1', {'wrong_target': True}),
-    ('1', {'reject': True, 'unsafe': True}),
-    ('1', {'reject': True, 'bad_safety_target': True}),
+    ('1', {'unsafe': True}),
+    ('1', {'bad_safety_target': True}),
     ('1', {'content': ''}),
 ])
 def test_unverified_location_respects_strict_mode_and_safety(

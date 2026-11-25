@@ -1735,7 +1735,9 @@ class DraftGenerationBatchTests(unittest.TestCase):
         }
 
     @patch.dict(os.environ, {"DRAFT_ALLOW_UNVERIFIED_VALUES": "1"})
-    def test_experimental_fill_keeps_unverified_values_and_review_warnings(self):
+    @patch("app.services.llm.ljh.doc_draft_workflow._grounded_content", side_effect=AssertionError("unexpected evidence verification"))
+    @patch("app.services.llm.ljh.doc_draft_workflow._recover_labeled_value", side_effect=AssertionError("unexpected evidence recovery"))
+    def test_experimental_fill_keeps_unverified_values_and_review_warnings(self, _recover, _grounded):
         from docx import Document as DocxDocument
         from tempfile import TemporaryDirectory
 
@@ -1781,7 +1783,8 @@ class DraftGenerationBatchTests(unittest.TestCase):
             self.assertNotEqual(sections[index]["verification_status"], "passed")
         self.assertEqual(sections[1]["sources"], [])
         self.assertIn("근거 번호", sections[1]["missing_information"][0])
-        self.assertEqual(sections[3]["verification_status"], "conflict")
+        self.assertEqual(sections[3]["verification_status"], "not_checked")
+        self.assertTrue(all(not section["sources"] for section in sections))
         self.assertFalse(sections[4]["allow_unverified"])
         self.assertIsNone(sections[4]["fill_target"])
 
@@ -1877,6 +1880,7 @@ class DraftGenerationBatchTests(unittest.TestCase):
         self.assertEqual(result["sections"][0]["status"], "needs_input")
         self.assertIn("항목명과 작성 규칙이 비어", result["missing_information"][0])
 
+    @patch.dict(os.environ, {"DRAFT_ALLOW_UNVERIFIED_VALUES": "0"})
     def test_more_than_100_fields_are_generated_in_ordered_batches(self):
         real_client = httpx.Client
         batch_sizes = []
@@ -2373,6 +2377,7 @@ class DraftGenerationBatchTests(unittest.TestCase):
         self.assertEqual(section["content"], "")
         self.assertEqual(section["sources"], [])
 
+    @patch.dict(os.environ, {"DRAFT_ALLOW_UNVERIFIED_VALUES": "0"})
     def test_company_candidates_are_presented_before_other_applicant_candidates(self):
         state = self.fields_state(1)
         applicant = self.source.model_copy(update={

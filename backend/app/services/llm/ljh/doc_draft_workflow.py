@@ -3846,7 +3846,7 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
         # 검증 결과와 실험적 파일 입력 여부는 별도로 기록합니다.
         unverified = False
         conflicts = []
-        if (field.get("fill_target") or {}).get("slot_kind") not in (
+        if not allow_unverified and (field.get("fill_target") or {}).get("slot_kind") not in (
             None,
             "choice",
         ) and field["value_status"] != "filled":
@@ -3906,7 +3906,8 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                 absent.append(message)
                 review_items.append({"category": "evidence", "message": message})
             if (
-                field["value_status"] != "filled"
+                not allow_unverified
+                and field["value_status"] != "filled"
                 and (
                     not item.missing_information
                     or (field.get("fill_target") or {}).get("slot_kind")
@@ -3958,7 +3959,8 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
             )
             # 서술형은 원문이 확보된 경우에만 한 번 재작성합니다. 전체 작업은 세 번으로 제한합니다.
             if (
-                llm is not None
+                not allow_unverified
+                and llm is not None
                 and not conflicts
                 and narrative_repairs < 3
                 and field["value_status"] != "filled"
@@ -4047,7 +4049,13 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                         state["context"].request_id,
                         index,
                     )
-            if (
+            if allow_unverified and field["value_status"] != "filled" and item.content.strip():
+                unverified = True
+                if problem:
+                    message = f"{field['field_label']}: {problem} ({_field_location_text(field)})"
+                    absent.append(message)
+                    review_items.append({"category": "evidence", "message": message})
+            elif (
                 field["value_status"] != "filled"
                 and item.content.strip()
                 and (
@@ -4073,7 +4081,7 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                 message = f"{field['field_label']}: 작성할 값을 확인하지 못했습니다."
                 absent.append(message)
                 review_items.append({"category": "information", "message": message})
-            if not used and not field["existing_value"]:
+            if not allow_unverified and not used and not field["existing_value"]:
                 if item is not None:
                     message = f"{field['field_label']}: 확인된 근거 없음"
                     absent.append(message)
@@ -4145,7 +4153,9 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                 ),
                 "allow_unverified": experimental_fill,
                 "verification_status": (
-                    "conflict"
+                    "not_checked"
+                    if allow_unverified and unverified
+                    else "conflict"
                     if conflicts
                     else (
                         "failed"
@@ -4167,7 +4177,7 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                     and (used or field["existing_value"] or experimental_fill)
                     else ""
                 ),
-                "sources": used,
+                "sources": [] if allow_unverified and field["value_status"] != "filled" else used,
                 "missing_information": absent,
                 "review_items": review_items,
                 "status": "needs_input" if absent else "generated",
