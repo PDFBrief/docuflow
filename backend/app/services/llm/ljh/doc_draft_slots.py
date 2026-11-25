@@ -1,7 +1,8 @@
 """표 입력 자리(form_slots)를 초안 항목과 파일 입력으로 연결합니다.
 
-새로 로드한 HWP/HWPX는 doc_draft_locations와 doc_draft_semantic을 사용합니다.
-이 모듈의 라벨·빈칸 규칙은 DOCX와 이전 초안의 호환 경로에만 적용합니다.
+HWP/HWPX/DOCX 표의 입력 위치는 이 모듈(form_slots 규칙)이 정합니다. 위치 ID 경로
+(doc_draft_locations, doc_draft_semantic)는 한글 누름틀에만 씁니다. 편집 가능한 모든 셀을
+모델에게 고르게 하면 항목명·제목·안내문 셀이 덮어쓰였기 때문입니다.
 
 예전에는 표도 모델이 읽고 항목명과 칸 좌표를 직접 맞혔습니다. 모델이 칸 좌표를 틀리거나
 "(영문)"처럼 어느 칸인지 모를 이름을 붙여 다른 칸 값이 들어가는 문제가 많았습니다.
@@ -35,6 +36,8 @@ from .form_slots import (
 log = logging.getLogger(__name__)
 
 SLOT_KINDS_WITH_TEXT = ("placeholder", "inline", "choice")
+# 칸 안의 작성 안내 줄: 괄호로 감싼 안내, ※ 주석, "~ 기재/작성/입력" 문구
+_GUIDE_LINE = re.compile(r"^\s*[(（].*[)）]\s*$|^\s*[※*]|(기재|작성|입력|기입)\s*(하|해)?\s*(주십시오|주세요|바랍니다)?\s*[)）]?\s*$")
 
 
 def form_slots_enabled() -> bool:
@@ -219,6 +222,36 @@ def _squash(text: str) -> str:
     return re.sub(r"\s+", "", text or "")
 
 
+# 칸 이름으로 값의 형식이 분명한 경우만 검사합니다. (이름 패턴, 값 패턴, 안내)
+_FORMAT_RULES = (
+    (re.compile(r"사업자\s*등록\s*번호|사업자\s*번호"), re.compile(r"\d{3}-?\d{2}-?\d{5}"),
+     "사업자등록번호 형식(000-00-00000)이 아닌 값입니다"),
+    (re.compile(r"법인\s*등록\s*번호"), re.compile(r"\d{6}-?\d{7}"),
+     "법인등록번호 형식(000000-0000000)이 아닌 값입니다"),
+    (re.compile(r"연락처|전화|휴대|핸드폰|팩스|fax", re.I),
+     re.compile(r"\(?\d{2,4}\)?[-\s.]?\d{3,4}[-\s.]?\d{4}"), "전화번호 형식이 아닌 값입니다"),
+    (re.compile(r"e-?mail|이메일|전자\s*우편", re.I), re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+"),
+     "이메일 형식이 아닌 값입니다"),
+    (re.compile(r"계좌\s*번호"), re.compile(r"\d[\d\s-]{5,}\d"), "계좌번호 형식이 아닌 값입니다"),
+)
+_MONEY_VALUE = re.compile(r"\d[\d,.]*\s*(원|만\s*원|천\s*원|백만\s*원|억\s*원)")
+
+
+def format_problem(label: str, value: str) -> str | None:
+    """칸 이름이 요구하는 형식과 값이 맞지 않으면 안내 문구를 돌려줍니다."""
+    name = re.sub(r"\s+", " ", label or "")
+    for pattern, expected, message in _FORMAT_RULES:
+        if pattern.search(name):
+            return None if expected.search(value) else message
+    if re.search(r"등록\s*번호|인증\s*번호|번호$", name) and _MONEY_VALUE.search(value):
+        return "번호 칸에 금액이 들어갔습니다"
+    if re.search(r"주\s*소|소재지", name) and (
+        _MONEY_VALUE.fullmatch(value.strip()) or re.fullmatch(r"[\d\s()-]{9,}", value.strip())
+    ):
+        return "주소 칸에 주소가 아닌 값이 들어갔습니다"
+    return None
+
+
 def slot_content_problem(field: dict, content: str, sources: list | None = None) -> str | None:
     """표 자리에 쓴 값이 자리에 맞지 않을 때의 안내 문구입니다(없으면 None).
 
@@ -235,6 +268,10 @@ def slot_content_problem(field: dict, content: str, sources: list | None = None)
         if chosen_options(value, target.get("options") or []) is None:
             return "선택지에 없는 값을 썼습니다. 선택지 중에서 직접 골라 주세요"
         return None
+    path = field.get("label_path") or [field.get("field_label", "")]
+    problem = format_problem(path[-1], value)
+    if problem:
+        return problem
     originals = {_squash(cell["text"]) for cell in target.get("cells") or []}
     if _squash(value) in originals or re.fullmatch(r"[\s0○◯()\-.,/:]+", value):
         return "양식의 견본 글자를 그대로 썼습니다. 직접 작성해 주세요"
@@ -274,7 +311,18 @@ def plan_slot_edits(
         kind = target.get("slot_kind")
         if kind == "placeholder":
             cell = cells[0]
-            edits[key(target, cell["row"], cell["column"])] = (content, True)
+            lines = cell["text"].split("\n")
+            empty = [i for i, line in enumerate(lines) if not line.strip()]
+            guides = [line for line in lines if line.strip()]
+            if (
+                empty and guides and "\n" not in content.strip()
+                and all(_GUIDE_LINE.search(line) for line in guides)
+            ):
+                # 빈 줄 + "(적격통보 수신 가능한 번호로 기재)" 같은 안내: 빈 줄에 값을 쓰고 안내는 남깁니다.
+                lines[empty[0]] = content.strip()
+                edits[key(target, cell["row"], cell["column"])] = ("\n".join(lines), False)
+            else:
+                edits[key(target, cell["row"], cell["column"])] = (content, True)
             section_cells.append({key(target, cell["row"], cell["column"])})
         elif kind == "inline" and isinstance(target.get("blank_index"), int):
             cell = cells[0]

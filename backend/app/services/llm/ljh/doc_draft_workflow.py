@@ -549,6 +549,10 @@ def load_selected_form_node(state: DraftWorkflowState) -> dict:
                     )
                 suffix = ".hwpx" if document.name.lower().endswith(".hwpx") else ".hwp"
                 native_tables, skipped = native_form_tables(original, suffix)
+                from .doc_draft_body import body_regions
+
+                # 표 밖 본문은 번호 제목 바로 아래 빈 문단만 입력 위치로 씁니다.
+                selected_form["body_regions"] = body_regions(original, suffix)
             except (
                 OSError,
                 BadZipFile,
@@ -644,7 +648,14 @@ def load_selected_form_node(state: DraftWorkflowState) -> dict:
                 )
             from .doc_draft_locations import location_inventory
 
-            locations = location_inventory(original, suffix, str(version.id))
+            # 표 셀과 본문 문단의 입력 위치는 코드(form_slots, body_regions)가 정합니다.
+            # 모델이 위치를 고르는 경로는 한글 누름틀(필드)에만 씁니다.
+            # 항목명·제목·안내문 셀이 쓰기 후보가 되어 덮어쓰이는 문제를 막습니다.
+            locations = [
+                location
+                for location in location_inventory(original, suffix, str(version.id))
+                if location["target"]["location_kind"] == "native_field"
+            ]
             table_sources = {
                 (
                     b["source_locator"]["section_index"],
@@ -696,7 +707,8 @@ def load_selected_form_node(state: DraftWorkflowState) -> dict:
                         excerpt=target["original_text"][:500],
                         source_type="template",
                     ).model_dump(mode="json")
-            selected_form["location_targets"] = locations
+            if locations:
+                selected_form["location_targets"] = locations
             if not form_blocks:
                 return {
                     "form_load_status": "failed",
@@ -1325,6 +1337,43 @@ def _deduplicate_form_fields(
 
 
 def extract_form_fields_node(state: DraftWorkflowState) -> dict:
+    """표·본문은 코드가 정한 입력 위치로, 한글 누름틀만 위치 ID 경로로 항목을 만듭니다."""
+    selected = state.get("selected_form") or {}
+    if "location_targets" not in selected:
+        return _extract_form_fields(state)
+    from .doc_draft_semantic import extract_locations
+
+    # 표 셀과 본문은 form_slots·body_regions 경로가 처리합니다. 누름틀만 따로 해석합니다.
+    base = _extract_form_fields({
+        **state,
+        "selected_form": {k: v for k, v in selected.items() if k != "location_targets"},
+    })
+    native_targets = [
+        location for location in selected["location_targets"]
+        if location["target"]["location_kind"] == "native_field"
+    ]
+    native = (
+        extract_locations(
+            {**state, "selected_form": {**selected, "location_targets": native_targets}},
+            get_agent_llm(), _draft_model_call,
+        )
+        if native_targets else {}
+    )
+    fields = list(base.get("form_fields", []))
+    for field in native.get("form_fields", []):
+        position = len(fields)
+        fields.append({**field, "field_key": f"field_{position + 1:03d}", "position": position})
+    return {
+        "form_field_extraction_status": "ready" if fields else "no_fields",
+        "form_fields": fields,
+        "form_extraction_warnings": list(dict.fromkeys([
+            *base.get("form_extraction_warnings", []),
+            *native.get("form_extraction_warnings", []),
+        ])),
+    }
+
+
+def _extract_form_fields(state: DraftWorkflowState) -> dict:
     """Qwen의 JSON 스키마 출력으로 항목을 추출하고 출처 블록을 보존합니다."""
     selected = state.get("selected_form")
     blocks = state.get("form_blocks", [])
@@ -1332,10 +1381,6 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
         raise ToolFailure("invalid_arguments", "신청서가 먼저 확인되어야 합니다.")
 
     llm = get_agent_llm()
-    if "location_targets" in selected:
-        from .doc_draft_semantic import extract_locations
-
-        return extract_locations(state, llm, _draft_model_call)
     # 칸 구조를 아는 표는 코드가 입력 자리를 정합니다(doc_draft_slots). 모델은 나머지만 읽습니다.
     slot_fields, slot_blocks = (
         slot_form_fields(blocks, selected) if form_slots_enabled() else ([], set())
@@ -3461,15 +3506,38 @@ def _generation_error_summary(exc: Exception) -> str:
 def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
     """항목 내용을 생성하고 근거 검증 결과와 출처를 보존합니다."""
     allow_unverified = os.getenv("DRAFT_ALLOW_UNVERIFIED_VALUES", "1") == "1"
-    if state.get("form_fields") and all(
-        (f.get("fill_target") or {}).get("kind") == "hancom_location"
-        for f in state["form_fields"]
-    ):
+    all_fields = state.get("form_fields", [])
+    located = [
+        index for index, f in enumerate(all_fields)
+        if (f.get("fill_target") or {}).get("kind") == "hancom_location"
+    ]
+    if located:
         from .doc_draft_semantic import generate_locations
 
-        return generate_locations(
-            state, get_agent_llm(), _draft_model_call, allow_unverified=allow_unverified
+        if len(all_fields) != len(state.get("field_evidence", [])):
+            raise ToolFailure("internal_error", "초안 항목과 근거 수가 일치하지 않습니다.")
+
+        def part(indexes):
+            return {**state, "form_fields": [all_fields[i] for i in indexes],
+                    "field_evidence": [state["field_evidence"][i] for i in indexes]}
+
+        located_result = generate_locations(
+            part(located), get_agent_llm(), _draft_model_call, allow_unverified=allow_unverified
         )
+        if len(located) == len(all_fields):
+            return located_result
+        # 표·본문 항목(코드가 정한 위치)과 누름틀 항목(위치 ID)을 각각 작성한 뒤 원래 순서로 합칩니다.
+        others = [i for i in range(len(all_fields)) if i not in set(located)]
+        other_result = generate_grounded_sections_node(part(others))
+        return {
+            "sections": sorted(
+                [*other_result["sections"], *located_result["sections"]],
+                key=lambda section: section["position"],
+            ),
+            "missing_information": list(dict.fromkeys([
+                *other_result["missing_information"], *located_result["missing_information"],
+            ])),
+        }
     fields, evidence = state.get("form_fields", []), state.get("field_evidence", [])
     if len(fields) != len(evidence):
         raise ToolFailure("internal_error", "초안 항목과 근거 수가 일치하지 않습니다.")
@@ -4212,9 +4280,10 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
             }
         )
         missing.extend(absent)
-    from .doc_draft_validation import validate_budget_sections
+    from .doc_draft_validation import block_repeated_sibling_values, validate_budget_sections
 
     validate_budget_sections(sections)
+    block_repeated_sibling_values(sections)
     missing.extend(
         message for section in sections for message in section["missing_information"]
     )

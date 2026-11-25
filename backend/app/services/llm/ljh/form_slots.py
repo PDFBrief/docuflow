@@ -53,7 +53,10 @@ _FILL_MARKS = re.compile(r"^[\s○◯OoＯ0ㅇ·\-_()（）.:/~]*$")
 _PHONE_PREFIX = re.compile(r"^\s*\d{2,4}\s*-\s*$")
 _GUIDE = re.compile(r"(기입|기재|작성|삽입|입력|첨부)(하|해|할)?\s*(주십시오|주세요|바랍니다)?\s*\)?\s*$")
 # 글자 안의 빈칸: "(    )", ": )", "____", 공백 여러 개 뒤의 % ) 건 등
-_INLINE_BLANK = re.compile(r"\(\s+\)|（\s+）|_{2,}|[:：]\s*\)|\s{3,}(?=[%)건원명개])")
+# 빈칸 모양: "(   )", "____", "(주요고객 :   )", "   %", "예금주 :      계좌번호 :"(콜론 뒤 공백·줄 끝)
+_INLINE_BLANK = re.compile(
+    r"\(\s+\)|（\s+）|_{2,}|[:：]\s*\)|\s{3,}(?=[%)건원명개])|[:：][ \t\u00a0]{3,}|[:：][ \t\u00a0]*(?=\n|$)"
+)
 _SENTENCE_END = re.compile(r"(다|요|니다|시오|바랍니다)[.!]?\s*$")
 _OUTLINE_LINE = re.compile(r"^\s*[ㅇ○◯•\-·]\s*\S")
 # 숫자 칸 옆의 단위만 있는 칸은 자리 이름이 아닙니다.
@@ -65,7 +68,10 @@ _INNER_GUIDE = re.compile(r"\([^()]*(삽입|기입|기재|작성)[^()]*\)")
 _LABEL_MARKS = re.compile(r"[*＊⁑※]+$")
 # 빈칸 바로 뒤의 단위("(   )건", "    %")
 _UNIT_AFTER = re.compile(r"[ \t]*(%|건|원|명|개|년|월|일|세|달러|만원|천원|백만원)")
-_FORM_NUMBER = re.compile(r"^서식\s*\d+$")
+# 표 머리의 서식 번호 칸("서식 1", "붙임2", "별지 제3호")
+_FORM_NUMBER = re.compile(r"^(서식|붙임|별지|별첨|참고|양식)\s*(제?\s*\d+\s*호?)?$")
+# 사진·사본을 붙이는 자리(값을 쓰는 칸이 아님)
+_ATTACHMENT_AREA = re.compile(r"사본|사진|이미지|스캔")
 
 
 def _clean(text: str) -> str:
@@ -101,7 +107,9 @@ def classify_cell(text: str) -> CellKind:
         return "placeholder"  # 안내 문구 + 빈 줄로 자리를 잡아 둔 칸(사진 칸 등)
     if re.fullmatch(r"[가-힣](\s+[가-힣])+", value):
         return "label"  # "성    명"처럼 글자 사이를 띄운 항목명(빈칸이 아님)
-    if _INLINE_BLANK.search(raw):
+    blanks = [m.group().strip(" \t\u00a0") for m in _INLINE_BLANK.finditer(raw)]
+    # "대표자 :"처럼 콜론으로 끝나는 항목명 하나만 있는 칸은 빈칸이 아니라 항목명입니다.
+    if blanks and blanks not in ([":"], ["："]):
         return "inline"
     if len(value) <= _MAX_LABEL_CHARS and not _SENTENCE_END.search(value):
         return "label"
@@ -144,6 +152,8 @@ def inline_blank_labels(text: str) -> list[str]:
         line_start = text.rfind("\n", 0, match.start()) + 1
         before = text[max(line_start, previous_end):match.start()]
         before = re.sub(r"^[\sㅇ○◯•\-·(（]+", "", before).rstrip(" \t(（:：")
+        # 넓은 공백 앞은 앞 항목의 글자입니다("(   )은행    계좌번호 :" → "계좌번호").
+        before = re.split(r"[ \t\u00a0]{2,}", before)[-1]
         label = compact_label(before).strip(" :")
         unit = None
         if not match.group().endswith((")", "）")) or match.group().startswith(("(", "（")):
@@ -155,7 +165,10 @@ def inline_blank_labels(text: str) -> list[str]:
             previous_end = found.end()  # 단위는 다음 빈칸 이름에 넣지 않습니다.
         if not label:
             after = text[match.end():].split("\n", 1)[0]
-            label = compact_label(_INLINE_BLANK.split(after, 1)[0]).strip(" :()")
+            after = _INLINE_BLANK.split(after, 1)[0]
+            # "(   )은행    계좌번호 :"에서 첫 빈칸 이름은 "은행"입니다(넓은 공백 뒤는 다른 항목).
+            after = re.split(r"\s{2,}", after.strip(" :()"), maxsplit=1)[0]
+            label = compact_label(after).strip(" :()")
         labels.append(_LABEL_MARKS.sub("", label).strip() or f"빈칸 {len(labels) + 1}")
     return labels
 
@@ -169,10 +182,17 @@ def fill_inline(text: str, values: dict[int, str]) -> str:
             continue
         blank = match.group()
         value = values[index].replace("\n", " ").strip()
+        # 빈칸 바로 뒤 글자("(   )은행", "(   )건")를 값이 다시 쓰면 뺍니다("하나은행" → "하나").
+        suffix = re.match(r"[)）]?\s*([가-힣A-Za-z%]+)", text[match.end() - (blank[-1] in ")）"):])
+        if suffix and value.endswith(suffix.group(1)) and len(value) > len(suffix.group(1)):
+            value = value[: -len(suffix.group(1))].strip()
         if blank[0] in "(（":
             filled = f"{blank[0]} {value} {blank[-1]}"
-        elif blank[0] in ":：":
+        elif blank[0] in ":：" and blank.rstrip().endswith(")"):
             filled = f"{blank[0]} {value} )"
+        elif blank[0] in ":：":
+            # 콜론 뒤 공백 빈칸: 다음 항목과의 간격은 남깁니다.
+            filled = f"{blank[0]} {value}" + ("   " if len(blank) > 1 and text[match.end():match.end() + 1] not in ("", "\n") else "")
         elif blank.startswith("_"):
             filled = value
         else:
@@ -546,7 +566,7 @@ def find_slots(cells: list[Cell], title: str | list[str] | None = None,
         right = grid.get((cell["row"], cell["column"] + cell["column_span"]))
         if (
             kind == "blank" and left is not None and right is not None
-            and _FORM_NUMBER.fullmatch(_clean(left["text"]))
+            and _FORM_NUMBER.fullmatch(re.sub(r"\s+", "", _clean(left["text"])))
             and _clean(right["text"])
             and len({_key(c) for c in cells if c["row"] == cell["row"]}) == 3
             and len({c["row"] for c in cells}) == 1
@@ -578,12 +598,17 @@ def find_slots(cells: list[Cell], title: str | list[str] | None = None,
             # 뒤쪽 빈칸은 첫 빈칸의 이름 아래에 둡니다("해외 매출 > 주요고객").
             names = inline_blank_labels(cell["text"])
             first = re.sub(r"\s*\([^()]*\)$", "", names[0]) if names else ""
+            # 괄호 속 하위 빈칸("(주요고객 :   )")만 첫 빈칸 이름 아래에 둡니다.
+            nested = [m.group().rstrip().endswith((")", "）")) and m.group()[0] in ":："
+                      for m in _INLINE_BLANK.finditer(cell["text"])]
             for index, name in enumerate(names):
-                prefix = [first] if index and first and first != name else []
+                prefix = [first] if index and nested[index] and first and first != name else []
                 add(cell, kind, list(dict.fromkeys([*path, *prefix, name])), index)
             continue
         if len(path) <= len(heading):
             continue  # 이름을 붙일 수 없는 자리(장식용 빈 칸 등)
+        if kind == "blank" and _ATTACHMENT_AREA.search(path[-1]):
+            continue  # "통장사본", "사업장 사진" 아래 빈 칸은 사진·사본을 붙이는 자리입니다.
         if any(re.search(r"작성\s*요령|삭제할\s*것", part) for part in path[len(heading):]):
             continue  # "작성요령(제출시 삭제할 것)" 같은 안내 칸
         add(cell, kind, path)

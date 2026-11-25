@@ -97,25 +97,25 @@ class ModelStub:
         return {'done': True, 'message': {'content': json.dumps(result, ensure_ascii=False)}}
 
 
-@pytest.mark.parametrize('label', ['연락처', 'Tel', 'phone', '☎️', '연결 가능한 번호'])
-def test_label_variants_use_model_decision_and_exact_location(label, monkeypatch):
+@pytest.mark.parametrize('label', ['연락처', 'Tel', '☎️'])
+def test_table_cells_and_paragraphs_are_not_chosen_by_the_model(label, monkeypatch):
+    """표 셀·본문 문단의 입력 위치는 form_slots·body_regions가 정합니다.
+
+    모델이 항목명 셀을 쓰기 대상으로 골라 덮어쓰던 문제를 막기 위해,
+    위치 ID 판정은 한글 누름틀에만 씁니다.
+    """
     from app.services.llm.ljh import doc_draft_workflow as workflow
     data, state = fixture_state(label)
     stub = ModelStub()
     monkeypatch.setattr(workflow, 'get_agent_llm', llm)
     monkeypatch.setattr(workflow, '_draft_model_call', stub)
-    monkeypatch.setenv('DRAFT_ALLOW_UNVERIFIED_VALUES', '0')
-    monkeypatch.setattr(workflow, 'slot_form_fields', lambda *a: pytest.fail('이전 라벨 규칙 경로 호출'))
-    monkeypatch.setattr(workflow, '_slot_labeled_candidates', lambda *a: pytest.fail('이전 값 추출 경로 호출'))
+    monkeypatch.setattr(workflow, '_extract_form_fields', lambda s: {
+        'form_field_extraction_status': 'no_fields', 'form_fields': [], 'form_extraction_warnings': []})
     state['form_blocks'] = [{'block_index': 0}]
     state['selected_form'].update(name='form.hwpx')
-    fields = workflow.extract_form_fields_node(state)['form_fields']
-    assert len(fields) == 1
-    assert fields[0]['field_label'] == '대표자 전화번호'
-    state.update(form_fields=fields, field_evidence=[[source('대표자 Tel: 010-0000-2601')]])
-    result = workflow.generate_grounded_sections_node(state)
-    assert result['sections'][0]['verification_status'] == 'passed'
-    assert result['sections'][0]['writing_rules']['semantic_evidence'][0]['source_quote'] == '대표자 Tel: 010-0000-2601'
+    result = workflow.extract_form_fields_node(state)
+    assert result['form_fields'] == []
+    assert not [call for call in stub.calls if call[0] == 'location_extraction']
 
 
 @pytest.mark.parametrize('suffix', ['.hwp', '.hwpx'])

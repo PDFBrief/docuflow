@@ -1,4 +1,5 @@
 """초안의 근거 충돌과 사업비 관계를 모델 호출 없이 검사합니다."""
+import re
 from decimal import Decimal, InvalidOperation
 
 
@@ -44,7 +45,11 @@ def validate_budget_sections(sections):
         if key is None:
             continue
         target = section.get('original_fill_target') or section.get('fill_target') or {}
-        table = (target.get('source_locator') or {}).get('table_index')
+        locator = target.get('source_locator') or {}
+        # docx는 table_index, 한글은 (구역, 구역 안 표 번호)로 표를 구분합니다.
+        table = (locator.get('table_index') if locator.get('table_index') is not None
+                 else (locator.get('section_index'), locator.get('table_index_in_section'))
+                 if locator.get('table_index_in_section') is not None else None)
         if table is None:
             continue
         groups.setdefault((table, unit), {}).setdefault(key, []).append(section)
@@ -57,3 +62,29 @@ def validate_budget_sections(sections):
             section.update(verification_status='conflict', fill_target=None, status='needs_input')
             section['missing_information'].append(message)
             section['review_items'].append({'category': 'evidence', 'message': message})
+
+
+def block_repeated_sibling_values(sections: list[dict]) -> None:
+    """번호만 다른 반복 칸("이체증 1 > 지급급여", "이체증 3 > 지급급여")에 같은 값이 들어가면
+    어느 번호의 값인지 확인할 수 없으므로 파일에 넣지 않고 확인 필요로 남깁니다."""
+    groups: dict[tuple, list[dict]] = {}
+    for section in sections:
+        target = section.get("fill_target") or section.get("original_fill_target") or {}
+        content = (section.get("content") or "").strip()
+        parts = [p.strip() for p in section["field_label"].split(">")]
+        if not content or target.get("slot_kind") == "choice" or len(parts) < 2:
+            continue
+        if not re.search(r"\d", parts[-2]):
+            continue
+        key = (re.sub(r"\d+", "#", parts[-2]), parts[-1], re.sub(r"\s+", "", content))
+        groups.setdefault(key, []).append(section)
+    for items in groups.values():
+        if len({item["field_label"] for item in items}) < 2:
+            continue
+        for section in items:
+            message = (f"{section['field_label']}: 번호가 다른 칸에 같은 값이 들어가 "
+                       "어느 항목의 값인지 확인하지 못했습니다. 직접 확인해 주세요.")
+            section.update(verification_status="failed", fill_target=None,
+                           allow_unverified=False, status="needs_input")
+            section.setdefault("missing_information", []).append(message)
+            section.setdefault("review_items", []).append({"category": "evidence", "message": message})
