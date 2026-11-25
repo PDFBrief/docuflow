@@ -13,6 +13,24 @@ def record(path="/api/notices/sync/status", status=200, method="GET"):
 
 
 class AccessLoggingTests(unittest.TestCase):
+    def test_classification_polls_share_throttle_across_notices_but_not_sync(self):
+        filter_ = NoticeSyncAccessFilter(30)
+        with patch('app.core.access_logging.time.monotonic', side_effect=[0, 0, 5, 15, 30]):
+            self.assertTrue(filter_.filter(record(path='/api/preparations/notice-a/classification')))
+            self.assertTrue(filter_.filter(record()))
+            self.assertFalse(filter_.filter(record(path='/api/preparations/notice-a/classification?x=1')))
+            self.assertFalse(filter_.filter(record(path='/api/preparations/notice-b/classification')))
+            self.assertTrue(filter_.filter(record(path='/api/preparations/notice-b/classification')))
+
+    def test_classification_errors_and_writes_are_not_suppressed(self):
+        filter_ = NoticeSyncAccessFilter()
+        path = '/api/preparations/notice/classification'
+        filter_.filter(record(path=path))
+        for item in (record(path=path, status=500), record(path=path, status=401),
+                     record(path=path, method='PUT'), record(path=path + '/retry', method='POST'),
+                     record(path=path + '/document')):
+            self.assertTrue(filter_.filter(item))
+
     def test_only_one_successful_poll_is_logged_per_interval(self):
         filter_ = NoticeSyncAccessFilter(30)
         with patch("app.core.access_logging.time.monotonic", side_effect=[0, 3, 29, 30]):

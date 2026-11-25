@@ -4,6 +4,7 @@
 라이브러리로 읽은 셀·문단의 전체 텍스트와 주변 구조를 모델에 제공합니다.
 """
 import hashlib
+import logging
 from io import BytesIO
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
@@ -13,6 +14,8 @@ from hwpx.opc.security import guard_xml_bytes, guard_zip_file, read_member
 from .doc_draft_hancom import (
     as_hwpx, native_form_tables, _name, _paragraph_text, _SECTION, _SAFE_PARAGRAPH_TAGS,
 )
+
+log = logging.getLogger(__name__)
 
 
 def _identity(version_id, locator):
@@ -108,8 +111,16 @@ def apply_locations(data: bytes, suffix: str, items: list[tuple[dict, str]], ver
     } for t, content in items if t['location_kind'] == 'table_cell']
     if cell_items:
         result = fill_cells(source, cell_items)
-        if len(result.applied) != len(cell_items):
-            raise ValueError('일부 셀을 원본 위치에 반영하지 못했습니다.')
+        # applied는 요청 수가 아니라 실제로 변경된 셀 목록입니다.
+        # 원본과 같은 값을 다시 쓴 경우 목록에 없으므로 개수로 성공을 판단하면 안 됩니다.
+        if result.skipped:
+            failures = []
+            for skipped in result.skipped:
+                log.warning('draft_location_write_skipped section=%s table=%d row=%d col=%d reason=%s',
+                            skipped.section_path, skipped.table_index, skipped.row, skipped.col, skipped.reason)
+                failures.append(f'표 {skipped.table_index + 1}, {skipped.row + 1}행 {skipped.col + 1}열: {skipped.reason}')
+            raise ValueError('원본 셀 입력 실패 — ' + '; '.join(failures[:3]))
+        log.info('draft_location_cells_patched requested=%d changed=%d', len(cell_items), len(result.applied))
         source = result.data
     paragraphs = [(t, c) for t, c in items if t['location_kind'] == 'paragraph']
     if paragraphs:
@@ -154,6 +165,10 @@ def apply_locations(data: bytes, suffix: str, items: list[tuple[dict, str]], ver
     saved = {loc['target']['target_id']: loc['target']['original_text']
              for loc in location_inventory(source, suffix, version_id)}
     for target, content in items:
-        if saved.get(target['target_id'], '').rstrip('\n') != content.replace('\r\n', '\n').replace('\r', '\n').rstrip('\n'):
-            raise ValueError('한글 파일 저장 후 입력 내용이 일치하지 않습니다.')
+        if (target['target_id'] not in saved
+                or saved[target['target_id']].rstrip('\n') != content.replace('\r\n', '\n').replace('\r', '\n').rstrip('\n')):
+            log.warning('draft_location_write_mismatch target_id=%s kind=%s section=%s table=%s row=%s col=%s paragraph=%s',
+                        target['target_id'], target['location_kind'], target['section_index'],
+                        target.get('table_index'), target.get('row'), target.get('column'), target.get('paragraph_index'))
+            raise ValueError(f"한글 파일 저장 후 입력 내용이 일치하지 않습니다 (위치 ID: {target['target_id']}).")
     return source
