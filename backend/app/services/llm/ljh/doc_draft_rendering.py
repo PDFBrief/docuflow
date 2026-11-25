@@ -1,11 +1,15 @@
 """확인된 입력 위치를 채우며 신청서 형식을 보존하는 렌더러입니다."""
 
+import json
+import logging
 import re
 from pathlib import Path
 
 from app.services.llm.contracts import ToolFailure
 from .doc_draft_models import _is_blank_slot
 from .doc_draft_slots import SLOT_KINDS_WITH_TEXT, plan_slot_edits
+
+log = logging.getLogger(__name__)
 
 
 def _slot_items(sections: list[dict]) -> list[tuple[dict, str]]:
@@ -279,16 +283,20 @@ def _render_hwpx_filled(
     original = template_path.read_bytes()
     semantic = [(s['fill_target'], s.get('content', '').strip()) for s in sections
                 if (s.get('fill_target') or {}).get('kind') == 'hancom_location' and s.get('content', '').strip()]
-    if semantic:
+
+    def apply_semantic(content: bytes, applied: int) -> tuple[bytes, str, int]:
+        # 위치 ID 경로는 한글 누름틀에만 쓰며, 표·본문 입력을 마친 파일 위에 반영합니다.
+        if not semantic:
+            return content, _draft_section_lines(sections)[1], applied
         from .doc_draft_locations import apply_locations
         versions = {t['version_id'] for t, _ in semantic}
-        if len(versions) != 1 or any((s.get('fill_target') or {}).get('kind') not in (None, 'hancom_location') for s in sections):
-            raise ToolFailure('unavailable', '서로 다른 양식 위치 체계를 섞어 반영할 수 없습니다.')
+        if len(versions) != 1:
+            raise ToolFailure('unavailable', '서로 다른 양식 버전의 입력 위치를 섞어 반영할 수 없습니다.')
         try:
-            content = apply_locations(original, suffix, semantic, versions.pop())
+            content = apply_locations(content, suffix, semantic, versions.pop())
         except ValueError as exc:
             raise ToolFailure('unavailable', str(exc)) from exc
-        return content, _draft_section_lines(sections)[1], len(semantic)
+        return content, _draft_section_lines(sections)[1], applied + len(semantic)
     targets = [
         (section["fill_target"], section.get("content", "").strip())
         for section in sections
@@ -307,7 +315,7 @@ def _render_hwpx_filled(
         and section.get("value_status") != "filled"
     ]
     if not targets and not slot_items and not body_items:
-        return original, _draft_section_lines(sections)[1], 0
+        return apply_semantic(original, 0)
     source = as_hwpx(original, suffix)
     if body_items:
         try:
@@ -422,6 +430,15 @@ def _render_hwpx_filled(
         if mismatched - slot_positions:
             raise ToolFailure("unavailable", "한글 파일에 입력한 내용이 완전하게 저장되지 않았습니다.")
         if not mismatched:
+            # 쓰기로 정한 칸 밖의 셀이나 표 구조가 바뀌었으면 파일을 만들지 않습니다.
+            written = {position(cell) for cell in active}
+            changed = _unexpected_cell_changes(tables, verified, written)
+            if changed:
+                log.warning("draft_render_unexpected_changes count=%d positions=%s",
+                            len(changed), json.dumps(changed[:20]))
+                raise ToolFailure(
+                    "unavailable", "입력하지 않기로 한 원본 칸이 바뀌어 한글 파일을 만들지 않았습니다."
+                )
             break
         dropped |= mismatched
     else:
@@ -430,12 +447,44 @@ def _render_hwpx_filled(
         not any((*table, row, column) in dropped for table, row, column in keys)
         for keys in slot_section_cells
     )
+    if dropped:
+        log.warning("draft_render_slot_cells_dropped count=%d positions=%s",
+                    len(dropped), json.dumps(sorted(dropped)[:20]))
     if body_items:
         try:
             verify_body(content_bytes, suffix, body_items)
         except ValueError as exc:
             raise ToolFailure("unavailable", str(exc)) from exc
-    return content_bytes, _draft_section_lines(sections)[1], len(targets) + slot_applied + len(body_items)
+    return apply_semantic(content_bytes, len(targets) + slot_applied + len(body_items))
+
+
+def _unexpected_cell_changes(before: list[dict], after: list[dict], written: set[tuple]) -> list:
+    """입력한 칸 외에 글자가 바뀐 셀과 표 구조(표·셀 수, 병합)가 달라진 표의 위치입니다."""
+    def cells(table):
+        return {(c["row"], c["column"]): c for c in table["structure"]["cells"]}
+
+    after_tables = {(t["section_index"], t["table_index"]): t for t in after}
+    changed = []
+    if len(after_tables) != len(before):
+        changed.append(["table_count", len(before), len(after_tables)])
+    for table in before:
+        key = (table["section_index"], table["table_index"])
+        other = after_tables.get(key)
+        if other is None:
+            changed.append([*key, "missing"])
+            continue
+        old, new = cells(table), cells(other)
+        if {k: (c["row_span"], c["column_span"]) for k, c in old.items()} != {
+            k: (c["row_span"], c["column_span"]) for k, c in new.items()
+        }:
+            changed.append([*key, "structure"])
+            continue
+        for (row, column), cell in old.items():
+            if (*key, row, column) in written:
+                continue
+            if cell["text"].rstrip("\n") != new[(row, column)]["text"].rstrip("\n"):
+                changed.append([*key, row, column])
+    return changed
 
 
 def _render_pptx_filled(
