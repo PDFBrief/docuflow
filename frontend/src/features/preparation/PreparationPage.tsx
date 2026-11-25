@@ -107,7 +107,7 @@ export function PreparationPage({
             description="이 공고에 사용할 신청서와 증빙자료를 한곳에 모아보세요."
           >
             <DocumentUpload uploading={uploading} onFilesSelected={onFilesSelected} />
-            <ClassificationPanel key={active.id} noticeId={active.id} documents={uploadedDocuments} onResult={onClassification} />
+            <ClassificationPanel key={`classification:${active.id}`} noticeId={active.id} documents={uploadedDocuments} onResult={onClassification} />
             <DocumentList
               selectedFileId={selectedFileId}
               documents={uploadedDocuments}
@@ -117,7 +117,7 @@ export function PreparationPage({
             />
             <GeneratedDocumentList documents={drafts} />
             {otherGenerated.length > 0 && <GeneratedDocumentList documents={otherGenerated} drafts={false} />}
-            <CompanyInformationPanel key={active.id} noticeId={active.id} documents={uploadedDocuments} uploading={uploading}
+            <CompanyInformationPanel key={`company-information:${active.id}`} noticeId={active.id} documents={uploadedDocuments} uploading={uploading}
               processingDocuments={processing.processing} failedDocuments={processing.failed} />
           </Panel> : <section className="notice-save-prompt" aria-label="공고 준비 시작">
             <span className="notice-save-symbol"><Icon name="folder" size={24} /></span>
