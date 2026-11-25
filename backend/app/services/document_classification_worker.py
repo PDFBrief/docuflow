@@ -4,7 +4,7 @@ import time
 from sqlalchemy import select, text, update
 from app.database import get_engine, get_session_factory
 from app.models import Preparation, DocumentParagraph, DocumentClassificationRun
-from app.services.document_classification import settings, signature, versions, batches, classify
+from app.services.document_classification import settings, signature, versions, batches, classify, ClassificationPaused
 
 log = logging.getLogger(__name__)
 LOCK = 823419720114
@@ -34,7 +34,7 @@ def work_once(factory=None, generate=None):
                 if not paragraphs:
                     continue
                 run = db.get(DocumentClassificationRun, version.id)
-                if run and run.signature == sig and run.status in ('completed', 'failed'):
+                if run and run.signature == sig and run.status in ('completed', 'needs_review', 'failed'):
                     continue
                 if not run:
                     run = DocumentClassificationRun(version_id=version.id, signature=sig, status='queued', result=[])
@@ -50,27 +50,36 @@ def work_once(factory=None, generate=None):
     if not target:
         return False
     prep_id, version_id, sig, categories, parts = target
+    def active():
+        with factory() as db:
+            return valid(db, prep_id, version_id, sig)
     try:
         for index, batch in enumerate(parts):
             with factory() as db:
                 if not valid(db, prep_id, version_id, sig):
                     return True
                 run = db.get(DocumentClassificationRun, version_id)
-                if any(r.get('batch') == index for r in run.result):
+                completed = {r['id'] for r in run.result if r.get('batch') == index and not r.get('needs_review')}
+                batch = [r for r in batch if r['id'] not in completed]
+                if not batch:
                     continue
-            answer = (generate or classify)(batch, categories)
+            answer = generate(batch, categories) if generate else classify(batch, categories, should_continue=active)
             with factory() as db:
                 if not valid(db, prep_id, version_id, sig):
                     return True
                 run = db.get(DocumentClassificationRun, version_id)
-                run.result = [*run.result, *[{**r, 'batch': index} for r in answer]]
+                replaced = {r['id'] for r in answer}
+                run.result = [*[r for r in run.result if not (r.get('batch') == index and r['id'] in replaced)],
+                              *[{**r, 'batch': index} for r in answer]]
                 db.commit()
             log.info('document_classification_progress version=%s completed=%s total=%s', version_id, index+1, len(parts))
         with factory() as db:
             if valid(db, prep_id, version_id, sig):
                 run = db.get(DocumentClassificationRun, version_id)
-                run.status = 'completed'
+                run.status = 'needs_review' if any(r.get('needs_review') for r in run.result) else 'completed'
                 db.commit()
+    except ClassificationPaused:
+        return True
     except Exception as exc:
         log.exception('document_classification_failed version=%s', version_id)
         with factory() as db:

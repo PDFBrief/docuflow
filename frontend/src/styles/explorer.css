@@ -1538,3 +1538,12 @@ a.notice-file-chip:hover {
 .classification-paragraph > div { display: flex; flex-wrap: wrap; gap: 8px; }
 .classification-paragraph label { display: inline-flex; align-items: center; gap: 4px; }
 .document-category-label { overflow-wrap: anywhere; }
+
+.generated-document-section { margin-top: 20px; padding-top: 15px; border-top: 1px solid #dce5e0; }
+.generated-document-card { display: flex; align-items: center; gap: 10px; padding: 12px; margin: 8px 0; background: #f5f8fc; border: 1px solid #dce4ef; border-radius: 10px; flex-wrap: wrap; }
+.generated-document-card > div { flex: 1; min-width: 140px; overflow-wrap: anywhere; }
+.generated-document-card strong { display: block; font-size: 13px; }
+.generated-document-card small { display: block; margin-top: 5px; color: #697687; font-size: 11px; }
+.generated-document-badge { background: #e7edf8; color: #45618b; border-radius: 12px; padding: 4px 8px; font-size: 11px; }
+.generated-document-download { display: inline-flex; align-items: center; gap: 5px; color: #355779; font-size: 12px; text-underline-offset: 3px; }
+.generated-document-empty { color: #738075; font-size: 12px; line-height: 1.7; }

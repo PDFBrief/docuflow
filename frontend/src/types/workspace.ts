@@ -49,6 +49,8 @@ export type NoticeResponse = {
   truncated: boolean
 }
 export type Doc = {
+  sourceType?: 'user_upload' | 'generated' | 'announcement'
+  draftId?: string | null
   id: string
   name: string
   size: string

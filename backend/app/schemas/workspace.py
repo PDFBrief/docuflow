@@ -10,6 +10,8 @@ class StoredDocument(BaseModel):
     size: str
     byteSize: int
     category: str
+    sourceType: str = 'user_upload'
+    draftId: UUID | None = None
     relativePath: str
     downloadUrl: str
     versionId: UUID

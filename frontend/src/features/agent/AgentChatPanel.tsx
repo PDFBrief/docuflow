@@ -21,7 +21,7 @@ const reviewLabels = {
   information: '정보 확인',
 } as const
 
-export function AgentChatPanel({ notice }: { notice: Notice }) {
+export function AgentChatPanel({ notice, onDocumentsChanged }: { notice: Notice; onDocumentsChanged?: () => void }) {
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [activeQuestionId, setActiveQuestionId] = useState<string | null>(null)
   const [questionDraft, setQuestionDraft] = useState({ id: '', text: '' })
@@ -83,6 +83,7 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
         key: item.key, result: await fetchUploadStatus(item.document!.downloadUrl, controller.signal),
       })))
       if (controller.signal.aborted) return
+      if (results.some(entry => entry.status === 'fulfilled' && entry.value.result.status === 'completed')) onDocumentsChanged?.()
       setAttachments((previous) => {
         let changed = false
         const next = previous.map((item) => {
@@ -101,7 +102,7 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
     }
     void poll()
     return () => { controller.abort(); clearTimeout(timer) }
-  }, [attachments])
+  }, [attachments, onDocumentsChanged])
   const attachFiles = async (files: FileList | null) => {
     if (!files?.length || uploading) return
     const selected = Array.from(files)
@@ -158,6 +159,8 @@ export function AgentChatPanel({ notice }: { notice: Notice }) {
       setMessages((previous) => [...previous, ...[message, message.assistantMessage]
         .filter((item) => !previous.some((m) => m.id === item.id))])
       const interaction = message.assistantMessage.interaction
+      // A successful turn may create a draft or update its current output version.
+      onDocumentsChanged?.()
       if (interaction?.type === 'edit_question') setActiveQuestionId(interaction.questionId ?? null)
       if (interaction?.type === 'edit_result') {
         setActiveQuestionId(null)
