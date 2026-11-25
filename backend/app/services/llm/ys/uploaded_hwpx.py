@@ -9,6 +9,7 @@ import zipfile
 from lxml import etree as XML
 
 from app.services.llm.contracts import ToolFailure
+from .uploaded_table_cells import choose_input_cell
 
 HP = "http://www.hancom.co.kr/hwpml/2011/paragraph"
 SECTION = re.compile(r"Contents/section\d+\.xml")
@@ -231,7 +232,46 @@ def value_window(text, start):
     return left, right, "", suffix
 
 
-def fields(root, hint):
+def cell_geometry(cell):
+    addr, span = cell.find(f"{{{HP}}}cellAddr"), cell.find(f"{{{HP}}}cellSpan")
+    if addr is None or span is None:
+        return None
+    try:
+        row, col = int(addr.get("rowAddr")), int(addr.get("colAddr"))
+        height, width = int(span.get("rowSpan")), int(span.get("colSpan"))
+    except (TypeError, ValueError):
+        return None
+    return (row, col, height, width) if min(row, col) >= 0 and min(height, width) > 0 else None
+
+
+def input_cell(cell, direction, allow_below):
+    row = nearest(cell, "tr")
+    cells = row.findall(f"{{{HP}}}tc") if row is not None else []
+    index = cells.index(cell) if cell in cells else -1
+    right = cells[index + 1] if 0 <= index < len(cells) - 1 else None
+    below = None
+    column_headers = False
+    geometry = cell_geometry(cell)
+    table = nearest(cell, "tbl")
+    blank = lambda target: not any(group.text.strip() for group in cell_groups(target))
+    if (direction == "below" or direction is None and allow_below) and geometry and table is not None:
+        label_row, col, height, width = geometry
+        candidates = [(item, cell_geometry(item)) for item in table.findall(f"{{{HP}}}tr/{{{HP}}}tc")]
+        next_row = [(item, position) for item, position in candidates if position and position[0] == label_row + height]
+        aligned = [item for item, (_, start, _, length) in next_row if (start, length) == (col, width)]
+        if len(aligned) == 1:
+            below = aligned[0]
+            blank_columns = {(start, length) for item, (_, start, _, length) in next_row if blank(item)}
+            paired_headers = sum(
+                pos is not None and pos[2] == height and (pos[1], pos[3]) in blank_columns and not blank(item)
+                for item, pos in ((item, cell_geometry(item)) for item in cells)
+            )
+            column_headers = (cell.get("header") == "1" or paired_headers >= 3) and (right is None or not blank(right))
+    return choose_input_cell(right, below, direction, below_blank=below is not None and blank(below),
+                             column_headers=column_headers)
+
+
+def fields(root, hint, direction=None, *, allow_below=True):
     hint = re.sub(r"\s+", "", hint.strip().removesuffix("란").strip())
     if not hint:
         fail("HWPX 항목명을 지정해 주세요.")
@@ -247,16 +287,15 @@ def fields(root, hint):
             delimiter = re.match(r"\s*[:：]", rest)
             cell = nearest(paragraph, "tc")
             if delimiter or rest.strip() or cell is None:
+                if direction:
+                    fail("방향을 지정한 HWPX 항목의 표 입력 칸을 확인하지 못했습니다.")
                 begin = match.end() + (delimiter.end() if delimiter else 0)
                 a, b, old, suffix = value_window(text, begin)
                 found.append((group, a, b, old, suffix))
                 continue
-            row = nearest(cell, "tr")
-            cells = [n for n in row if n.tag == f"{{{HP}}}tc"] if row is not None else []
-            index = cells.index(cell) if cell in cells else -1
-            if index < 0 or index + 1 >= len(cells):
-                fail("항목 오른쪽의 입력 칸을 찾지 못했습니다.")
-            target = cells[index + 1]
+            target = input_cell(cell, direction, allow_below)
+            if target is None or target.get("protect") == "1":
+                fail("HWPX 항목에 쓸 입력 칸을 확인하지 못했습니다. 항목명과 방향을 확인해 주세요.")
             candidates = cell_groups(target)
             nonempty = [candidate for candidate in candidates if candidate.text.strip()]
             if len(nonempty) > 1:
@@ -282,7 +321,8 @@ def edit_hwpx(content, arguments):
     for section, root in package.sections:
         changes = []
         if arguments.field_hint:
-            candidates = fields(root, arguments.field_hint)
+            candidates = fields(root, arguments.field_hint, arguments.field_direction,
+                                allow_below=arguments.original_text is None)
             for group, a, b, old, suffix in candidates:
                 before.append(dict(section=section, field=arguments.field_hint, original_text=old))
                 if arguments.original_text is None:

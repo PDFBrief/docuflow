@@ -6,6 +6,7 @@ from lxml import etree as XML
 
 from app.services.llm.contracts import ToolFailure
 from .uploaded_ooxml import Package, RID, TextRun, apply_text, fail, field_label, require_changes, validate_text, value_range
+from .uploaded_table_cells import choose_input_cell
 
 S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 MAIN_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
@@ -48,6 +49,7 @@ class Sheet:
         data = root.find(f"{{{S}}}sheetData")
         if data is None:
             fail("XLSX 워크시트의 셀 데이터를 찾지 못했습니다.")
+        self.data = data
         for row in data.findall(f"{{{S}}}row"):
             for cell in row.findall(f"{{{S}}}c"):
                 key = coordinate(cell.get("r"))
@@ -103,23 +105,82 @@ class Sheet:
                     fail("세로로 병합된 XLSX 항목은 수정하지 않습니다.")
                 col = end[1]
         target = row, col + 1
-        address(*target)
+        if col == 16384:
+            return None
         for start, end in self.merges:
             if start[0] <= target[0] <= end[0] and start[1] <= target[1] <= end[1]:
                 if target != start or start[0] != end[0]:
                     fail("XLSX 항목의 단일 입력 셀을 확정하지 못했습니다.")
         return target
 
+    def below_of(self, key):
+        row, col = key
+        end_col = col
+        for start, end in self.merges:
+            if start[0] <= row <= end[0] and start[1] <= col <= end[1]:
+                if key != start or start[0] != end[0]:
+                    return None
+                end_col = end[1]
+        if row == 1048576:
+            return None
+        target = row + 1, col
+        for start, end in self.merges:
+            if start[0] <= target[0] <= end[0] and start[1] <= col <= end[1]:
+                return target if start == target and end == (row + 1, end_col) else None
+        return target if end_col == col else None
+
+    def input_cell(self, key, direction, texts):
+        if direction == "below":
+            target = self.below_of(key)
+            if target is None:
+                fail("XLSX 항목 아래의 단일 입력 셀을 확정하지 못했습니다.")
+            return target
+        right = self.right_of(key)
+        if direction == "right":
+            if right is None:
+                fail("XLSX 항목 오른쪽에 입력할 열이 없습니다.")
+            return right
+        below = self.below_of(key)
+        blank = lambda value: value is not None and not value.strip()
+        if below not in texts or not blank(texts[below]):
+            if right is None:
+                fail("XLSX 항목에 쓸 입력 셀을 확인하지 못했습니다. 항목명과 방향을 확인해 주세요.")
+            return right
+        paired_headers = sum(
+            target in texts and blank(texts[target]) for peer, value in texts.items()
+            if peer[0] == key[0] and value and value.strip() and (target := self.below_of(peer)) is not None
+        )
+        # Styled blank cells are recorded in the worksheet, unlike omitted cells.
+        explicit_right = right if right in texts else None
+        headers = paired_headers >= 3 and bool(texts.get(right) and texts[right].strip())
+        return choose_input_cell(explicit_right, below, direction, below_blank=True, column_headers=headers)
+
     def write(self, key, rich):
         if self.root.find(f"{{{S}}}sheetProtection") is not None:
             fail("편집 보호된 XLSX 시트는 자동 수정하지 않습니다.")
         cell = self.cells.get(key)
         if cell is None:
-            row = self.rows[key[0]]
+            row = self.rows.get(key[0])
+            if row is None:
+                row = XML.Element(f"{{{S}}}row", r=str(key[0]))
+                next_row = min((number for number in self.rows if number > key[0]), default=None)
+                if next_row is None:
+                    self.data.append(row)
+                else:
+                    self.rows[next_row].addprevious(row)
+                self.rows[key[0]] = row
             cell = XML.Element(f"{{{S}}}c", r=address(*key))
             index = next((i for i, other in enumerate(row) if other.tag != f"{{{S}}}c" or coordinate(other.get("r"))[1] > key[1]), len(row))
             row.insert(index, cell)
             self.cells[key] = cell
+            dimension = self.root.find(f"{{{S}}}dimension")
+            if dimension is not None:
+                dimensions = dimension.get("ref", "").split(":")
+                r1, c1 = coordinate(dimensions[0])
+                r2, c2 = coordinate(dimensions[-1])
+                first = address(min(r1, key[0]), min(c1, key[1]))
+                last = address(max(r2, key[0]), max(c2, key[1]))
+                dimension.set("ref", first if first == last else f"{first}:{last}")
             dimension = self.root.find(f"{{{S}}}dimension")
             if dimension is not None:
                 corners = [coordinate(ref) for ref in dimension.get("ref", "A1").split(":")]
@@ -179,12 +240,15 @@ def edit_xlsx(content, arguments):
                     rest = text[match.end():]
                     delimiter = re.match(r"\s*[:：]", rest)
                     if not delimiter and not rest.strip():
-                        target = sheet.right_of(key)
+                        direction = arguments.field_direction or ("right" if arguments.original_text is not None else None)
+                        target = sheet.input_cell(key, direction, texts)
                         text = texts.get(target, "")
                         if text is None:
                             fail("XLSX 항목의 값이 수식·숫자·날짜입니다. 이 도구는 텍스트 셀만 수정합니다.")
                         start = 0
                     else:
+                        if arguments.field_direction:
+                            fail("방향을 지정한 XLSX 항목의 입력 셀을 확인하지 못했습니다.")
                         start = match.end() + (delimiter.end() if delimiter else 0)
                     a, b, old = value_range(text, start)
                     bounds = (a, b)

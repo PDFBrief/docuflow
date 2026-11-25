@@ -3,7 +3,7 @@ import re
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .uploaded_schemas import AFFIRMATIVE_EDIT, non_editing_reason
+from .uploaded_schemas import AFFIRMATIVE_EDIT, FIELD_POSITION, field_position, non_editing_reason
 
 
 class PartialEditPlan(BaseModel):
@@ -13,6 +13,7 @@ class PartialEditPlan(BaseModel):
     replacement_text: str | None = Field(default=None, min_length=1, max_length=500)
     field_hint: str = Field(default="", max_length=100)
     page_number: int | None = Field(default=None, ge=1)
+    field_direction: Literal["right", "below"] | None = None
 
     @model_validator(mode="after")
     def single_line(self):
@@ -60,6 +61,7 @@ PARTIAL_PROMPT = (
     "항목명·전체 명령문·지침의 예시를 새 값으로 넣지 마세요. 대표자란의 '란'은 기존 값이 아닙니다. "
     "'이름을 김민수에서 박민수로 바꿔줘'처럼 이름 자체를 바꾸는 요청에서는 field_hint=''입니다. "
     "'담당자 이름을'이나 '이름란을'처럼 위치를 지정하면 해당 항목명을 유지하세요. "
+    "'항목명 아래 빈칸', '항목명 오른쪽 칸'에서 방향 및 '빈칸'은 field_hint에 붙이지 마세요. field_direction은 서버가 확인하므로 null입니다. "
     "명시된 기존 값이 없으면 original_text=null입니다. '내용을'만 있고 항목명이 없으면 field_hint=''입니다. "
     "서버가 준 첨부파일명 목록이 한 종류이고 사용자가 첨부파일을 가리키면 그 파일명을 사용할 수 있습니다. "
     "파일이 여러 종류이면 선택을 추측하지 말고 filename=null입니다. 페이지 지정 없으면 page_number=null입니다."
@@ -81,6 +83,7 @@ def validated_initial(plan, content, attachment_names=()):
     if non_editing_reason(content) or not AFFIRMATIVE_EDIT.search(content):
         raise ValueError("수정 실행 요청을 확인하지 못했습니다. 변경할 항목과 값을 말씀해 주세요.")
     data = plan.model_dump()
+    data["field_direction"] = None
     # An invented optional value is missing information, not authorization to
     # edit and not a reason to discard the grounded filename and field. Ask for
     # the value through the existing question card instead of copying examples.
@@ -93,16 +96,24 @@ def validated_initial(plan, content, attachment_names=()):
         data["original_text"] = None
     assignment = False
     if hint and data["replacement_text"]:
-        if re.search(re.escape(hint) + r"['\"’”]?\s*(?:란|칸|필드|항목)?\s*(?:값)?\s*(?:을|를|은|는|에)?\s*(?:(?:모두|전부|다)\s*)?['\"‘“]?" +
-                re.escape(data["replacement_text"]) + r"['\"’”]?\s*(?:으로|로)\s*(?:바꿔|바꾸|변경|수정|교체|설정)", content):
+        field = re.escape(hint) + r"['\"’”]?\s*(?:란|칸|필드|항목)?" + FIELD_POSITION
+        matched = re.search(field + r"\s*(?:값)?\s*(?:을|를|은|는|에)?\s*(?:(?:모두|전부|다)\s*)?['\"‘“]?" +
+                re.escape(data["replacement_text"]) + r"['\"’”]?\s*(?:으로|로)\s*(?:바꿔|바꾸|변경|수정|교체|설정)", content)
+        if matched:
             data["original_text"] = None
             assignment = True
+            if direction := field_position(matched):
+                data["field_direction"] = direction
         named_input = (
-            re.escape(hint) + r"['\"’”]?\s*(?:(?:칸|필드|항목)\s*)?에\s*['\"‘“]?"
+            field + r"\s*에\s*['\"‘“]?"
             + re.escape(data["replacement_text"]) + r"['\"’”]?\s*(?:을|를|으로|로)?\s*입력"
         )
-        if not data["original_text"] and re.search(named_input, content):
+        matched_input = re.search(named_input, content)
+        if matched_input and (not data["original_text"] or field_position(matched_input)):
+            data["original_text"] = None
             assignment = True
+            if direction := field_position(matched_input):
+                data["field_direction"] = direction
     for key in ("filename", "original_text", "replacement_text", "field_hint"):
         value = data[key]
         if value and value not in content and not (key == "filename" and len(attachment_names) == 1 and value == attachment_names[0]):
@@ -150,7 +161,7 @@ def choose(content, choices):
         number = int(match[1])
     if number and 1 <= number <= len(choices):
         return choices[number - 1]["value"]
-    if any(item["value"] == "all" for item in choices) and re.fullmatch(r"(?:전부|모두|다)(?:요|로|\s*해\s*줘)?", value):
+    if any(item["value"] == "all" for item in choices) and re.fullmatch(r"(?:(?:전부|모두)(?:\s*다)?|다)(?:요|로|\s*해\s*줘)?", value):
         return "all"
     exact = [choice["value"] for choice in choices if value == choice["label"] or
              value == choice["value"] or re.fullmatch(re.escape(choice["label"]) + r"(?:으로|로)?(?:이요|요)?", value)]

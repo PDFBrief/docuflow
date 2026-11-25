@@ -1359,6 +1359,11 @@ a.notice-file-chip:hover {
 .chat-draft-download { display: inline-flex; align-items: center; gap: 7px; padding: 9px 12px; border: 1px solid #b8d7c6; border-radius: 8px; background: #fff; color: #216f57; font-size: 11px; font-weight: 650; text-decoration: none; }
 .chat-draft-download:hover { background: #f1f8f3; border-color: #80b69a; }
 .chat-draft-download:focus-visible { outline: 2px solid #479d75; outline-offset: 2px; }
+.chat-draft-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.chat-draft-actions button[aria-pressed="true"] { background: #e0f0e8; border-color: #80b69a; }
+.chat-draft-selection { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; padding: 6px 9px; border-radius: 8px; background: #edf6f0; color: #216f57; font-size: 12px; }
+.chat-draft-selection span { min-width: 0; overflow-wrap: anywhere; }
+.chat-draft-selection button { flex-shrink: 0; }
 .chat-draft-review summary { cursor: pointer; padding: 9px 11px; font-weight: 650; }
 .chat-draft-review-content { max-height: 320px; overflow-y: auto; padding: 0 11px 10px; overflow-wrap: anywhere; }
 .chat-draft-review h4 { margin: 10px 0 4px; font-size: 11px; }

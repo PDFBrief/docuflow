@@ -14,9 +14,16 @@ from .service import scoped_draft
 
 def _render(template_path, title, sections):
     from app.services.llm.ljh.doc_draft_rendering import render_draft_file
+    from .draft_inline_fields import fill_inline_sections
 
-    content, _, suffix, mime_type, _ = render_draft_file(template_path, title, sections)
+    inline, regular = [], []
     for section in sections:
+        target = section.get("fill_target") or {}
+        (inline if target.get("kind") == "hwpx_inline" else regular).append(section)
+    content, _, suffix, mime_type, _ = render_draft_file(template_path, title, regular)
+    if inline:
+        content = fill_inline_sections(content, inline)
+    for section in regular:
         if section.get("status") != "user_edited":
             continue
         if section["content"].strip():
@@ -55,6 +62,18 @@ def _render(template_path, title, sections):
     return content, full_text, suffix, mime_type
 
 
+def _draft_template(db, draft, context):
+    form = db.get(DocumentVersion, draft.form_version_id)
+    source = db.get(Document, form.document_id) if form else None
+    if not source or source.deleted_at is not None or not (
+        (source.source_type == "user_upload" and source.owner_id == context.user_id
+         and source.preparation_id == draft.preparation_id)
+        or (source.source_type == "announcement" and source.announcement_id == context.announcement_id)
+    ):
+        raise ToolFailure("not_found", "초안 작성에 사용한 신청서 버전을 확인할 수 없습니다.")
+    return form
+
+
 def refresh_draft_file(context: AgentContext, draft_id: UUID, revision: int, *, session_factory=None):
     factory = session_factory or get_session_factory()
     with factory() as db:
@@ -85,24 +104,23 @@ def refresh_draft_file(context: AgentContext, draft_id: UUID, revision: int, *, 
             payload.append({**metadata, "field_label": section.field_label,
                             "content": section.content, "status": section.status})
         form_version_id = draft.form_version_id
-        form = db.get(DocumentVersion, form_version_id)
-        source = db.get(Document, form.document_id) if form else None
-        if (not form or not form.is_current or not source or source.deleted_at is not None
-                or source.owner_id not in (None, context.user_id)):
-            raise ToolFailure("not_found", "최신 원본 신청서를 확인할 수 없습니다.")
+        form = _draft_template(db, draft, context)
         template_path = storage_path(form.storage_key)
         title = draft.title
         source_checksum = form.sha256
-        original_name = source.name
+        original_name = db.get(Document, form.document_id).name
+    with template_path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != source_checksum:
+            raise ToolFailure("revision_conflict", "초안 작성에 사용한 신청서 파일이 저장된 버전과 일치하지 않습니다.")
     content, full_text, suffix, mime_type = _render(template_path, title, payload)
     created_path = None
     try:
         with factory() as db, db.begin():
             draft = scoped_draft(db, context, draft_id)
             db.refresh(draft, with_for_update=True)
-            form = db.get(DocumentVersion, form_version_id)
+            form = _draft_template(db, draft, context)
             if (draft.revision != revision or draft.form_version_id != form_version_id
-                    or not form or not form.is_current or form.sha256 != source_checksum):
+                    or form.sha256 != source_checksum):
                 raise ToolFailure("revision_conflict", "파일 생성 중 초안 또는 원본이 변경되었습니다.")
             generated = db.get(Document, draft.output_document_id) if draft.output_document_id else None
             if generated and (generated.owner_id != context.user_id or generated.deleted_at is not None

@@ -1,5 +1,6 @@
 """Arguments for exact-name, owner-scoped edits of uploaded originals."""
 import re
+from typing import Literal
 from pydantic import Field, model_validator
 from app.services.llm.contracts import ToolInput
 
@@ -23,6 +24,14 @@ AFFIRMATIVE_EDIT = re.compile(
     r"|(?:변경|수정|교체|편집|설정|통일|입력)(?:해\s*(?:줘|주세요|주십시오)|하세요|해라|해|\s*부탁(?:드립니다|드려요)))"
     r"[.!?。\s]*$",
 )
+FIELD_POSITION = r"(?:\s*(?P<direction>바로\s*아래|아래쪽?|아랫칸|밑|오른쪽|우측)\s*(?:빈\s*칸|입력\s*칸|칸)?)?"
+
+
+def field_position(match):
+    direction = match["direction"] if match else None
+    if direction:
+        return "right" if direction in {"오른쪽", "우측"} else "below"
+    return None
 
 
 def non_editing_reason(content):
@@ -71,6 +80,8 @@ class ReplaceUploadedTextInput(FindUploadedDocumentsInput):
     replacement_text: str = Field(min_length=1, max_length=500, description="넣을 새 값만. 항목명이나 문장의 조사를 덧붙이지 않는다.")
     field_hint: str = Field(default="", max_length=100, description="대표자·담당자 등 사용자가 지정한 항목명. 없으면 빈 문자열.")
     page_number: int | None = Field(default=None, ge=1, description="사용자가 지정한 페이지 번호. 전체 페이지이면 null.")
+    field_direction: Literal["right", "below"] | None = Field(default=None,
+        description="항목명 옆에 명시된 방향. 오른쪽은 right, 아래쪽은 below, 생략하면 null.")
 
     @model_validator(mode="after")
     def single_line(self):
@@ -82,7 +93,18 @@ class ReplaceUploadedTextInput(FindUploadedDocumentsInput):
             raise ValueError("Specify a filename and nonblank before/after text.")
         if self.original_text is None and not self.field_hint.strip():
             raise ValueError("A field name is required when no before text is supplied.")
+        if self.field_direction and not self.field_hint.strip():
+            raise ValueError("An input direction requires a field name.")
+        if self.field_direction and self.original_text is not None:
+            raise ValueError("Use a field assignment when specifying an input direction.")
         return self
+
+
+def field_assignment_pattern(hint, replacement):
+    return re.compile(
+        r"(?<!\w)" + re.escape(hint) + r"['\"’”]?\s*(?:란|칸|필드|항목)?" + FIELD_POSITION + r"\s*(?:값)?\s*(?:을|를|은|는|에)?\s*"
+        r"(?:(?:모두|전부|다)\s*)?['\"‘“]?" + re.escape(replacement) +
+        r"['\"’”]?\s*(?:(?:으로|로)\s*(?:바꿔|바꾸|변경|수정|교체|설정|통일)|(?:을|를|으로|로)?\s*입력)")
 
 
 def validate_current_request(edit, content, *, attachment_filenames=()):
@@ -100,15 +122,14 @@ def validate_current_request(edit, content, *, attachment_filenames=()):
         if re.search(r"시트|탭|\b(?:sheet\d*|tab|cell)(?![A-Za-z0-9_])|\b[A-Za-z]{1,3}[1-9]\d{0,6}(?![A-Za-z0-9_])|셀\s*(?:주소|범위)", selectors, re.IGNORECASE):
             raise ValueError("XLSX는 현재 전체 통합 문서의 문자열·항목 교체만 지원합니다. 시트나 셀 주소를 지정한 요청은 아직 실행하지 않습니다.")
     hint = edit.field_hint.removesuffix("란").strip()
-    assignment = bool(hint and re.search(
-        r"(?<![\w'\"‘“])" + re.escape(hint) + r"\s*(?:란|항목)?\s*(?:값)?\s*(?:을|를|은|는)?\s*"
-        r"(?:(?:모두|전부|다)\s*)?['\"‘“]?" + re.escape(edit.replacement_text) +
-        r"['\"’”]?\s*(?:으로|로)\s*(?:바꿔|바꾸|변경|수정|교체|설정|통일)", content))
+    assignment = field_assignment_pattern(hint, edit.replacement_text).search(content) if hint else None
     if assignment:
         # '대표자란을 새이름으로' contains no before value, even if a model emits '란'.
-        edit = edit.model_copy(update={"original_text": None})
+        edit = edit.model_copy(update={"original_text": None, "field_direction": field_position(assignment)})
     elif edit.original_text is None:
         raise ValueError("현재 요청에서 기존 값 또는 항목 값 지정 표현을 확인하지 못했습니다.")
+    elif edit.field_direction is not None:
+        raise ValueError("입력 방향과 새 값만 지정해 주세요. 예: 항목 아래 칸에 630,000을 입력해줘.")
     if attachment_filenames:
         from app.services.llm.chat_attachments import mentioned_attachment_names
         mentioned = mentioned_attachment_names(content, attachment_filenames)

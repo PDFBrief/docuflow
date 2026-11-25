@@ -39,6 +39,9 @@ class AgentContext(BaseModel):
     resolved_edit_targets: tuple[ResolvedEditTarget, ...] = ()
     edit_dialogue_enabled: bool = False
     reply_to_question_id: UUID | None = None
+    selected_draft_id: UUID | None = None
+    recent_draft_id: UUID | None = None
+    follows_draft: bool = False
     selected_draft_form_id: UUID | None = None
     stale_attachments: bool = False
     current_attachments: bool = False

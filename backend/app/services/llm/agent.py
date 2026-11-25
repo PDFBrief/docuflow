@@ -60,7 +60,7 @@ class AgentState(TypedDict, total=False):
     tools_exhausted: bool
 
 
-class DraftCreationReply(str):
+class DraftReply(str):
     def __new__(cls, content: str, interaction: dict):
         instance = super().__new__(cls, content)
         instance.interaction = interaction
@@ -279,9 +279,17 @@ class RequestIntent(BaseModel):
         "notice_search",
         "uploaded_document_edit",
         "draft_create",
+        "draft_edit",
         "other",
     ]
     query: str | None = Field(default=None, max_length=300)
+
+
+class DraftFollowupIntent(RequestIntent):
+    upload_reference: str | None = Field(default=None, max_length=500, description=(
+        "현재 사용자가 편집 대상으로 업로드 원본을 명시한 문구만 그대로 인용. "
+        "항목명, 변경 전후 값, 과거 파일명, 대상 생략은 null."
+    ))
 
 
 INTENT_PROMPT = (
@@ -303,14 +311,16 @@ INTENT_PROMPT = (
     "notice_search: 회사 자료가 아니라 공고 자체의 내용을 묻는 요청. 지원 내용, 일정, 신청 방법, 신청서 서식과 작성 항목, "
     "평가 기준 등이며 query에는 공고에서 찾을 대상을 넣으세요. "
     "현재 메시지에 조회 대상이 없으면 이전 대화의 대상을 가져와 검색어를 만들지 마세요. "
-    "uploaded_document_edit: 사용자가 업로드한 파일에서 특정 문자열이나 이름을 바꾸거나 특정 칸에 값을 입력해 달라는 실행 요청. "
+    "draft_edit: 저장되거나 다운로드할 수 있는 기존 신청서 초안에 변경을 실행하라는 요청. 직전 대화의 초안을 가리키는 후속 변경도 포함합니다. "
+    "uploaded_document_edit: 사용자가 업로드한 원본 파일에서 특정 문자열이나 이름을 바꾸거나 특정 칸에 값을 입력해 달라는 실행 요청. "
     "현재 사용자가 실제 변경을 명시적으로 지시한 긍정 요청만 실행 요청입니다. "
     "바꾸지 마·수정하지 마 등 금지 요청, 수정 방법 설명, 테스트 표·인용된 예시는 수정 실행이 아니며 conversation입니다. "
-    "예를 들어 PDF/HWPX/HWP/DOCX/XLSX의 대표자 이름을 변경하는 요청이며, 생성된 초안의 수정은 other입니다. "
+    "예를 들어 PDF/HWPX/HWP/DOCX/XLSX의 대표자 이름을 변경하는 요청입니다. "
+    "대상 파일이 기존에 생성한 초안이면 draft_edit입니다. 첨부된 양식·원본과 생성된 초안을 구별하세요. "
     "문서에 적힌 사실을 묻는다면 company_search로 분류하세요. "
     "draft_create: 현재 사용자가 신청서 또는 초안의 생성을 명시적으로 요청하는 경우입니다. "
     "초안 생성 금지, 생성 방법 설명, 예시와 기존 초안 조회·수정은 draft_create가 아닙니다. "
-    "other: 기존 초안 조회·수정 작업만 해당합니다. 정보를 묻는 요청은 other가 아닙니다. "
+    "other: 기존 초안 조회 작업만 해당합니다. 정보를 묻는 요청은 other가 아닙니다. "
     "정정과 함께 새로운 조회 대상이 제시됐다면 그 새 요청으로 분류하세요. "
     "과거 assistant 답변은 문맥일 뿐 현재 DB 상태의 증거가 아닙니다. "
     "A가 없다는 과거 답변 때문에 조회 요청을 conversation으로 분류하지 마세요. "
@@ -371,6 +381,8 @@ class AgentLLM:
             raise ValueError("Agent tool names must be unique.")
         request_id = str(tools[0].context.request_id) if tools else None
         upload_tool = registry.get("replace_uploaded_document_text")
+        draft_edit_tool = registry.get("edit_draft")
+        selected_draft = bool(draft_edit_tool and draft_edit_tool.context.selected_draft_id)
         dialogue = None
         if upload_tool and upload_tool.context.edit_dialogue_enabled:
             from app.services.llm.ys.edit_dialogue import EditDialogue
@@ -390,7 +402,7 @@ class AgentLLM:
             if attachment_names
             else ""
         )
-        greeting = is_greeting_only(messages[-1].content)
+        greeting = not selected_draft and is_greeting_only(messages[-1].content)
         if greeting:
             # Prior reports and notice data can dominate a small model's response.
             # Greeting-only turns need neither; keep generating via the real LLM.
@@ -742,6 +754,21 @@ class AgentLLM:
                 from app.services.llm.ys.edit_dialogue import handle_followup
 
                 return await handle_followup(dialogue, messages[-1].content, edit_json)
+
+            async def run_draft_edit():
+                from app.services.llm.ys.draft_requests import edit_requested_draft
+
+                get_tool = registry.get("get_draft")
+                if get_tool is None or draft_edit_tool is None:
+                    return "초안 수정 도구를 사용할 수 없습니다."
+                answer, interaction = await edit_requested_draft(
+                    get_tool, draft_edit_tool, messages[-1].content, edit_json,
+                )
+                return DraftReply(answer, interaction) if interaction else answer
+
+            if selected_draft:
+                diagnostic("agent_intent", request_id=request_id, intent="draft_edit", selected=True)
+                return await run_draft_edit()
             start_node = "call_model"
             read_routes = {
                 "company_search": "search_company_information",
@@ -755,14 +782,24 @@ class AgentLLM:
                 any(name in registry for name in read_routes.values())
                 or "replace_uploaded_document_text" in registry
                 or "create_document_draft" in registry
+                or (draft_edit_tool and "get_draft" in registry)
             ):
+                draft_note = (
+                    "\n서버가 이 대화에서 앞서 작성한 초안을 확인했습니다. 사용자가 그 초안을 이어서 수정하는지 판단하세요."
+                    if draft_edit_tool and draft_edit_tool.context.recent_draft_id else ""
+                )
+                follows_draft = bool(draft_edit_tool and draft_edit_tool.context.follows_draft
+                                     and draft_edit_tool.context.recent_draft_id)
+                intent_schema = DraftFollowupIntent if follows_draft else RequestIntent
+                if follows_draft:
+                    draft_note += "\n직전 답변은 초안 카드입니다. 대상이 생략된 후속 편집은 그 초안의 최신판에 적용합니다."
                 plan_payload = {
                     **request,
                     "messages": [
-                        {"role": "system", "content": INTENT_PROMPT + attachment_note},
+                        {"role": "system", "content": INTENT_PROMPT + attachment_note + draft_note},
                         *(m.model_dump() for m in messages),
                     ],
-                    "format": RequestIntent.model_json_schema(),
+                    "format": intent_schema.model_json_schema(),
                     "options": {
                         **request["options"],
                         "num_predict": min(256, self.max_output_tokens),
@@ -775,7 +812,7 @@ class AgentLLM:
                 try:
                     if calls or data.get("done_reason") == "length":
                         raise ValueError("Incomplete intent plan")
-                    plan = RequestIntent.model_validate_json(
+                    plan = intent_schema.model_validate_json(
                         message.get("content", ""), strict=True
                     )
                     if plan.intent == "company_search" and (
@@ -795,12 +832,19 @@ class AgentLLM:
                         original_query=plan.query,
                     )
                     plan = rerouted
+                if isinstance(plan, DraftFollowupIntent) and plan.intent == "uploaded_document_edit":
+                    content = messages[-1].content
+                    upload_reference = plan.upload_reference and plan.upload_reference in content
+                    if not (draft_edit_tool.context.current_attachments or upload_reference):
+                        plan = plan.model_copy(update={"intent": "draft_edit"})
                 diagnostic(
                     "agent_intent",
                     request_id=request_id,
                     intent=plan.intent,
                     query=plan.query,
                 )
+                if plan.intent == "draft_edit":
+                    return await run_draft_edit()
                 if plan.intent == "capabilities":
                     # Answered from the registered tools: nothing for the model to invent.
                     answer = capability_answer(registry)
@@ -888,6 +932,8 @@ class AgentLLM:
                                 )
                             interaction = {
                                 "type": "draft_review",
+                                "_draft_id": str(result.data["draft_id"]),
+                                "draftTitle": result.data.get("title"),
                                 "downloadUrl": download_url,
                                 "groups": [],
                             }
@@ -941,7 +987,7 @@ class AgentLLM:
                         answer_characters=len(answer),
                         workflow="draft_create",
                     )
-                    return DraftCreationReply(answer, interaction) if interaction else answer
+                    return DraftReply(answer, interaction) if interaction else answer
                 if plan.intent == "draft_create":
                     return "초안 생성 요청을 확인하지 못했습니다. 작성할 신청서와 함께 다시 요청해 주세요."
                 if "create_document_draft" in registry:
@@ -1015,6 +1061,7 @@ class AgentLLM:
                                     "기존 값을 말하지 않고 항목을 새 값으로 지정하는 요청이면 original_text는 반드시 null입니다. "
                                     "대표자란의 '란'은 항목명을 꾸미는 말이며 기존 값이 아닙니다. "
                                     "항목명이 지정되면 field_hint에 그대로 넣고, 지정된 페이지가 없으면 page_number는 null입니다. "
+                                    "항목의 아래나 오른쪽 칸을 지정한 경우 방향은 field_hint에 포함하지 마세요. field_direction은 서버가 확인하므로 null입니다. "
                                     "예: '서류.pdf에서 담당자란을 김철수에서 박민수로 바꿔줘'는 "
                                     "filename='서류.pdf', original_text='김철수', replacement_text='박민수', "
                                     "field_hint='담당자', page_number=null입니다. 항목명이 없으면 field_hint는 빈 문자열입니다. "

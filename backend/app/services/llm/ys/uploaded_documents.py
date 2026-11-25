@@ -243,7 +243,8 @@ def record_result(run_id, context, target_id, result, factory):
 
 def replace_uploaded_document_text(context, arguments, *, session_factory=None):
     factory = session_factory or get_session_factory()
-    input_hash = hashlib.sha256(arguments.model_dump_json().encode()).hexdigest()
+    excluded = {"field_direction"} if arguments.field_direction is None else None
+    input_hash = hashlib.sha256(arguments.model_dump_json(exclude=excluded).encode()).hexdigest()
     if context.resolved_edit_targets:
         input_hash = hashlib.sha256((input_hash + json.dumps(
             [target.model_dump(mode="json") for target in context.resolved_edit_targets], sort_keys=True)).encode()).hexdigest()

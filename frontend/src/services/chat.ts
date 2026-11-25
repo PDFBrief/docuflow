@@ -19,9 +19,10 @@ export function deleteChatTurn(noticeId: string, turnId: string, signal: AbortSi
 export function fetchChat(noticeId: string, signal: AbortSignal, before?: string) {
   return request<ChatHistory>(url(noticeId) + (before ? '?before=' + encodeURIComponent(before) : ''), { signal })
 }
-export function sendChat(noticeId: string, content: string, clientMessageId: string, signal: AbortSignal, replyToQuestionId?: string) {
+export function sendChat(noticeId: string, content: string, clientMessageId: string, signal: AbortSignal,
+  target: { replyToQuestionId?: string; draftMessageId?: string } = {}) {
   return request<ChatReply>(url(noticeId), { method: 'POST', signal,
-    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content, clientMessageId, replyToQuestionId }) })
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content, clientMessageId, ...target }) })
 }
 
 export function fetchChatProgress(noticeId: string, requestId: string, signal: AbortSignal) {

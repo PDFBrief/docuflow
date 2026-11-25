@@ -1,6 +1,8 @@
 """Scoped edits with optimistic concurrency and transactional revision history."""
 import hashlib
 import json
+import re
+import unicodedata
 from typing import Literal
 from uuid import uuid4
 
@@ -9,12 +11,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, update, func
 
 from app.database import get_session_factory
+from app.models.agents import AgentConversationMessage
 from app.models.announcements import Preparation
 from app.models.drafts import Draft, DraftSection, DraftRevision
 from app.models.documents import DocumentVersion
 from app.services.llm.contracts import AgentContext, ToolFailure, ToolResult
 from .prompts import REWRITE_SYSTEM_PROMPT
-from .schemas import EditDraftInput, GetDraftInput
+from .schemas import EditDraftInput, GetDraftInput, SelectedDraftFields
+from .draft_inline_fields import template_inline_sections
 
 
 class RewriteResult(BaseModel):
@@ -100,6 +104,60 @@ def scoped_draft(db, context, draft_id):
     return draft
 
 
+def compact_field_label(label: str) -> str:
+    return "".join(unicodedata.normalize("NFKC", label).casefold().split())
+
+
+def matches_short_field_label(field_label, requested):
+    """Match a leaf and an ordered abbreviation of its actual heading."""
+    heading, _, leaf = field_label.rpartition(" > ")
+    leaf = compact_field_label(leaf)
+    # A standalone Korean year/month/day placeholder is a date field.
+    names = (leaf, "날짜", "일자") if leaf == "년월일" else (leaf,)
+    for name in names:
+        if not name or not requested.endswith(name):
+            continue
+        qualifier = "".join(re.findall(r"[^\W_]+", requested[:-len(name)]))
+        if not qualifier:
+            if requested == name:
+                return True
+            continue
+        words = re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", heading).casefold())
+        # A heading can omit words in its short form. Every character of
+        # the supplied qualifier must still be accounted for by whole words.
+        offsets = {0}
+        for word in words:
+            offsets.update({i + len(word) for i in offsets if qualifier.startswith(word, i)})
+        if len(qualifier) in offsets or (qualifier.endswith("의") and len(qualifier) > 1
+                                         and len(qualifier) - 1 in offsets):
+            return True
+    return False
+
+
+def matching_sections(db, draft, arguments, context):
+    query = select(DraftSection).where(DraftSection.draft_id == draft.id)
+    if arguments.section_id is not None:
+        query = query.where(DraftSection.id == arguments.section_id)
+    stored = list(db.scalars(query.order_by(DraftSection.position, DraftSection.id)))
+    wanted = compact_field_label(arguments.field_label)
+    def matches_label(section):
+        return not wanted or wanted in (compact_field_label(section.field_label),
+                                        compact_field_label(section.field_label.rsplit(" > ", 1)[-1]))
+
+    sections = [s for s in stored if matches_label(s)]
+    if (wanted and all(s.field_key.startswith("hwpx_inline:") for s in sections)
+            or arguments.section_id and not sections):
+        known = {s.id for s in stored}
+        discovered = [s for s in template_inline_sections(db, draft, context)
+                      if s.id not in known and (not arguments.section_id or arguments.section_id == s.id)]
+        sections.extend(s for s in discovered if matches_label(s))
+        if wanted and not sections:
+            sections = [s for s in (*stored, *discovered) if matches_short_field_label(s.field_label, wanted)]
+        sections.sort(key=lambda s: (s.position, s.id))
+    return [s for s in sections if not arguments.text or arguments.text in s.content
+            or (not wanted and arguments.text in s.field_label)]
+
+
 def get_draft(context: AgentContext, arguments: GetDraftInput, *, session_factory=None):
     factory = session_factory or get_session_factory()
     with factory() as db:
@@ -113,8 +171,18 @@ def get_draft(context: AgentContext, arguments: GetDraftInput, *, session_factor
                 Preparation.status != "archived",
             )
             if arguments.draft_title:
-                query = query.where(Draft.title.contains(arguments.draft_title, autoescape=True))
-            drafts = list(db.scalars(query.order_by(Draft.updated_at.desc(), Draft.id).limit(21)))
+                query = query.where(*(Draft.title.icontains(word, autoescape=True)
+                                      for word in arguments.draft_title.split()))
+            if arguments.latest_created:
+                sent_at = select(AgentConversationMessage.created_at).where(
+                    AgentConversationMessage.conversation_id == context.conversation_id,
+                    AgentConversationMessage.client_message_id == context.request_id,
+                    AgentConversationMessage.role == "user",
+                ).scalar_subquery()
+                query = query.where(Draft.created_at <= func.coalesce(sent_at, func.now()))
+                drafts = list(db.scalars(query.order_by(Draft.created_at.desc(), Draft.id).limit(1)))
+            else:
+                drafts = list(db.scalars(query.order_by(Draft.updated_at.desc(), Draft.id).limit(21)))
             if not drafts:
                 raise ToolFailure("not_found", "현재 공고에서 조회할 초안을 찾지 못했습니다. 초안을 먼저 생성해 주세요.")
             if len(drafts) != 1:
@@ -125,12 +193,7 @@ def get_draft(context: AgentContext, arguments: GetDraftInput, *, session_factor
                 }, missing_information=["수정할 초안을 제목으로 지정해 주세요."])
             draft = drafts[0]
 
-        query = select(DraftSection).where(DraftSection.draft_id == draft.id)
-        if arguments.section_id is not None:
-            query = query.where(DraftSection.id == arguments.section_id)
-        sections = list(db.scalars(query.order_by(DraftSection.position, DraftSection.id)))
-        if arguments.text:
-            sections = [s for s in sections if arguments.text in s.content or arguments.text in s.field_label]
+        sections = matching_sections(db, draft, arguments, context)
         if not sections:
             return ToolResult(status="needs_input", data={"draft_id": str(draft.id), "revision": draft.revision},
                               missing_information=["해당 항목이나 문구를 찾지 못했습니다. 수정할 항목명 또는 원문을 확인해 주세요."])
@@ -189,14 +252,20 @@ def snapshot(draft, sections):
                 for s in sections]}
 
 
-def edit_draft(context: AgentContext, arguments: EditDraftInput, *, session_factory=None, rewrite=None):
+def edit_draft(context: AgentContext, arguments: EditDraftInput | SelectedDraftFields, *, session_factory=None, rewrite=None):
     factory = session_factory or get_session_factory()
     fingerprint = hashlib.sha256(arguments.model_dump_json().encode()).hexdigest()
     # Do not hold a DB transaction or row lock while waiting for model inference.
     with factory() as db:
         draft = scoped_draft(db, context, arguments.draft_id)
-        previous = db.scalar(select(DraftRevision).where(
-            DraftRevision.draft_id == draft.id,
+        revisions = select(DraftRevision).where(DraftRevision.draft_id == draft.id)
+        if arguments._single_edit_per_request:
+            applied = db.scalar(revisions.where(
+                DraftRevision.snapshot["edit"]["request_id"].astext == str(context.request_id),
+            ).order_by(DraftRevision.revision.desc()).limit(1))
+            if applied:
+                return ToolResult.model_validate(applied.snapshot["edit"]["result"])
+        previous = db.scalar(revisions.where(
             DraftRevision.revision == arguments.expected_revision + 1,
         ))
         if previous:
@@ -208,20 +277,48 @@ def edit_draft(context: AgentContext, arguments: EditDraftInput, *, session_fact
             raise ToolFailure("revision_conflict", "초안이 변경되었습니다. 최신 버전을 확인한 뒤 다시 요청해주세요.")
         if draft.status not in ("editing", "review"):
             raise ToolFailure("permission_denied", "승인 또는 내보내기가 완료된 초안은 편집 상태로 전환한 뒤 수정해주세요.")
-        section = db.scalar(select(DraftSection).where(
-            DraftSection.id == arguments.target.section_id, DraftSection.draft_id == draft.id))
-        if section is None:
-            raise ToolFailure("not_found", "이 초안에서 수정할 항목을 찾지 못했습니다.")
-        offset = resolve_offset(section.content, arguments.target)
-        if offset is None:
-            return ToolResult(status="needs_input", missing_information=[
-                "대상 문구가 없거나 여러 곳에 있습니다. 최신 항목에서 수정할 문구와 정확한 위치를 선택해주세요."],
-                data={"draft_id": str(draft.id), "revision": draft.revision,
-                      "section_id": str(section.id)})
-        original_content = section.content
-        section_revision = section.revision
-        db.expunge(section)
+        if isinstance(arguments, SelectedDraftFields):
+            selected = list(db.scalars(select(DraftSection).where(
+                DraftSection.draft_id == draft.id, DraftSection.id.in_(arguments.section_ids))))
+            missing_ids = set(arguments.section_ids) - {s.id for s in selected}
+            if missing_ids:
+                selected.extend(s for s in template_inline_sections(db, draft, context) if s.id in missing_ids)
+            changes = {}
+            found = set()
+            for item in selected:
+                found.add(item.id)
+                limit = item.writing_rules.get("max_characters")
+                if isinstance(limit, int) and len(arguments.replacement) > limit:
+                    return ToolResult(status="needs_input", missing_information=[
+                        f"‘{item.field_label}’ 항목에 {limit}자까지 입력할 수 있습니다."])
+                if item.content != arguments.replacement or item.status != "user_edited":
+                    changes[item.id] = (item.content, item.revision, arguments.replacement)
+            if found != set(arguments.section_ids):
+                raise ToolFailure("revision_conflict", "선택한 항목이 변경되었습니다. 다시 요청해 주세요.")
+        else:
+            section = db.scalar(select(DraftSection).where(
+                DraftSection.id == arguments.target.section_id, DraftSection.draft_id == draft.id))
+            if section is None:
+                section = next((s for s in template_inline_sections(db, draft, context)
+                                if s.id == arguments.target.section_id), None)
+                if section is None:
+                    raise ToolFailure("not_found", "이 초안에서 수정할 항목을 찾지 못했습니다.")
+            if arguments.action == "set_value":
+                offset = 0 if section.content == arguments.target.original_text else None
+            else:
+                offset = resolve_offset(section.content, arguments.target)
+            if offset is None:
+                return ToolResult(status="needs_input", missing_information=[
+                    "대상 문구가 없거나 여러 곳에 있습니다. 최신 항목에서 수정할 문구와 정확한 위치를 선택해주세요."],
+                    data={"draft_id": str(draft.id), "revision": draft.revision,
+                          "section_id": str(section.id)})
+            original_content = section.content
+            section_revision = section.revision
+            if section in db:
+                db.expunge(section)
 
+    if isinstance(arguments, SelectedDraftFields):
+        return commit_edits(factory, context, arguments, fingerprint, changes, {"changed_count": len(changes)})
     if arguments.action == "rewrite":
         replacement = (rewrite or rewrite_text)(arguments, section)
         if isinstance(replacement, ToolResult):
@@ -237,10 +334,20 @@ def edit_draft(context: AgentContext, arguments: EditDraftInput, *, session_fact
     if isinstance(limit, int) and limit > 0 and len(new_content) > limit:
         return ToolResult(status="needs_input", missing_information=[
             f"수정 결과가 항목의 {limit}자 제한을 초과합니다. 내용을 줄여주세요."])
-    if new_content == original_content:
+    if new_content == original_content and (arguments.action != "set_value" or section.status == "user_edited"):
         return ToolResult(status="success", data={"operation": "edit_draft", "changed": False,
             "draft_id": str(arguments.draft_id), "revision": arguments.expected_revision})
 
+    return commit_edits(factory, context, arguments, fingerprint,
+                        {section.id: (original_content, section_revision, new_content)},
+                        {"changes": [{"section_id": str(section.id), "action": arguments.action,
+                                      "before": old, "after": inserted}]})
+
+
+def commit_edits(factory, context, arguments, fingerprint, changes, details):
+    if not changes:
+        return ToolResult(status="success", data={"operation": "edit_draft", "changed": False,
+            "draft_id": str(arguments.draft_id), "revision": arguments.expected_revision, **details})
     with factory() as db, db.begin():
         draft = scoped_draft(db, context, arguments.draft_id)
         # CAS protects against concurrent writers, even if they do not use row locks.
@@ -253,19 +360,25 @@ def edit_draft(context: AgentContext, arguments: EditDraftInput, *, session_fact
             raise ToolFailure("revision_conflict", "편집 중 초안이 변경되었습니다. 최신 버전으로 다시 요청해주세요.")
         sections = list(db.scalars(select(DraftSection).where(
             DraftSection.draft_id == draft.id).order_by(DraftSection.position, DraftSection.id).with_for_update()))
-        current = next((s for s in sections if s.id == arguments.target.section_id), None)
-        if current is None or current.content != original_content or current.revision != section_revision:
-            raise ToolFailure("revision_conflict", "편집 중 항목이 변경되었습니다. 최신 내용을 확인해주세요.")
         before = snapshot(draft, sections)
+        missing_ids = changes.keys() - {s.id for s in sections}
+        if missing_ids:
+            added = [s for s in template_inline_sections(db, draft, context) if s.id in missing_ids]
+            db.add_all(added)
+            sections.extend(added)
+        affected = [s for s in sections if s.id in changes]
+        if len(affected) != len(changes) or any((s.content, s.revision) != changes[s.id][:2] for s in affected):
+            raise ToolFailure("revision_conflict", "편집 중 항목이 변경되었습니다. 최신 내용을 확인해주세요.")
         old_snapshot = db.scalar(select(DraftRevision).where(
             DraftRevision.draft_id == draft.id, DraftRevision.revision == arguments.expected_revision))
         if old_snapshot is None:
             db.add(DraftRevision(id=uuid4(), draft_id=draft.id, revision=arguments.expected_revision,
                                 edited_by=context.user_id, snapshot=before))
-        current.content = new_content
-        current.revision += 1
-        current.status = "user_edited"
-        current.updated_at = func.now()
+        for current in affected:
+            current.content = changes[current.id][2]
+            current.revision += 1
+            current.status = "user_edited"
+            current.updated_at = func.now()
         if draft.output_document_id is not None:
             db.execute(update(DocumentVersion).where(
                 DocumentVersion.document_id == draft.output_document_id,
@@ -275,8 +388,7 @@ def edit_draft(context: AgentContext, arguments: EditDraftInput, *, session_fact
         result = ToolResult(status="success", data={
             "operation": "edit_draft", "changed": True, "draft_id": str(draft.id),
             "previous_revision": arguments.expected_revision, "revision": draft.revision,
-            "changes": [{"section_id": str(current.id), "action": arguments.action,
-                         "before": old, "after": inserted}],
+            **details,
         })
         if len(result.model_dump_json()) > 20000:
             raise ToolFailure("result_too_large", "수정 결과가 너무 큽니다. 더 짧은 문구를 선택해주세요.")
