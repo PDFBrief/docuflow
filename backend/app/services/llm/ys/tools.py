@@ -1,4 +1,5 @@
 """Adapter for the existing server-owned agent tool registry."""
+from app.services.chat_progress import report_progress
 import logging
 from uuid import UUID
 
@@ -15,11 +16,13 @@ def handle_get_draft(context: AgentContext, arguments: GetDraftInput) -> ToolRes
 
 
 def handle_edit_draft(context: AgentContext, arguments: EditDraftInput) -> ToolResult:
+    report_progress("초안 수정 내용 반영 중")
     result = edit_draft(context, arguments)
     if result.status != "success":
         return result
     data = dict(result.data)
     try:
+        report_progress("수정된 문서 파일 저장 중")
         data.update(refresh_draft_file(context, UUID(data["draft_id"]), data["revision"]))
         data["file_status"] = "ready"
     except Exception as error:

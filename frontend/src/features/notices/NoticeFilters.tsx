@@ -8,7 +8,7 @@ type Props = {
   filters: Filters
   onChange: (patch: Partial<Filters>) => void
   onToggle: (
-    key: 'category' | 'status' | 'target' | 'fileType',
+    key: 'category' | 'status' | 'target',
     value: string,
   ) => void
   onReset: () => void
@@ -60,14 +60,6 @@ export function NoticeFilters({
         label: group.options.find((o) => o.value === value)?.label || value,
       })),
     ),
-    ...f.fileType.map((value) => ({
-      key: 'fileType',
-      value,
-      label: value.toUpperCase(),
-    })),
-    ...(f.ocrDone
-      ? [{ key: 'ocrDone', value: 'true', label: 'OCR 완료만' }]
-      : []),
     ...(f.sort !== 'deadline'
       ? [
           {
@@ -82,11 +74,9 @@ export function NoticeFilters({
     if (
       key === 'category' ||
       key === 'status' ||
-      key === 'target' ||
-      key === 'fileType'
+      key === 'target'
     )
       onToggle(key, value)
-    else if (key === 'ocrDone') onChange({ ocrDone: false })
     else if (key === 'sort') onChange({ sort: 'deadline' })
     else onChange({ [key]: '' })
   }
@@ -168,30 +158,6 @@ export function NoticeFilters({
           </div>
         </div>
       ))}
-      <div className="filter-group">
-        <span className="filter-label">파일 형식</span>
-        <div className="filter-options">
-          {['pdf', 'hwp'].map((type) => (
-            <Button
-              key={type}
-              className={
-                'filter-chip' + (f.fileType.includes(type) ? ' on' : '')
-              }
-              aria-pressed={f.fileType.includes(type)}
-              onClick={() => onToggle('fileType', type)}
-            >
-              {type.toUpperCase()}
-            </Button>
-          ))}
-          <Button
-            className={'filter-chip' + (f.ocrDone ? ' on' : '')}
-            aria-pressed={f.ocrDone}
-            onClick={() => onChange({ ocrDone: !f.ocrDone })}
-          >
-            OCR 완료만
-          </Button>
-        </div>
-      </div>
       {active.length > 0 && (
         <div className="active-filters">
           <span>적용된 필터</span>

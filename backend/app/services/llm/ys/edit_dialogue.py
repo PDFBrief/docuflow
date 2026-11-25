@@ -1,4 +1,5 @@
 """Explicit upload-edit question replies backed by existing chat records."""
+from app.services.chat_progress import report_progress
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -8,7 +9,7 @@ from uuid import UUID, uuid4, uuid5
 from app.services.llm.contracts import AgentContext, ResolvedEditTarget, ToolFailure, ToolResult
 from .edit_dialogue_store import DialogueReply, DialogueStore
 from .edit_dialogue_schemas import (FOLLOWUP_PROMPT, VALUE_ANSWER_PROMPT, FollowupPlan, QuestionValueAnswer, PartialEditPlan,
-    cancellation, choose, validate_followup)
+    cancellation, strict_choice, validate_followup)
 from .edit_preflight import inspect_plan, question, choice
 from .uploaded_schemas import AFFIRMATIVE_EDIT, ReplaceUploadedTextInput, non_editing_reason
 from .uploaded_documents import format_edit_result, replace_uploaded_document_text
@@ -16,7 +17,8 @@ from .uploaded_pdf import FIELD_MATCH_VERSION
 
 
 def public_question(value):
-    return {"type": "edit_question", "workflow": "uploaded_document_edit", "questionId": value["id"], "kind": value["kind"],
+    return {"type": "edit_question", "workflow": "uploaded_document_edit", "questionId": value["id"], "kind": value["kind"], "prompt": value["text"],
+        "inputMode": "choice" if value["choices"] else "text",
         "choices": [{"label": item["label"], "answer": str(index + 1)} for index, item in enumerate(value["choices"])]}
 
 
@@ -158,6 +160,7 @@ class EditDialogue:
     def run(self, state):
         state = dict(state)
         if state["phase"] == "inspect":
+            report_progress("수정할 위치 확인 중")
             try:
                 state.update(inspect_plan(state, self.store.factory))
             except ToolFailure as error:
@@ -165,6 +168,7 @@ class EditDialogue:
         if state["phase"] == "ask":
             reply = DialogueReply(question_text(state["question"]), public_question(state["question"]))
         elif state["phase"] == "execute":
+            report_progress("수정 내용을 문서에 반영 중")
             # Persist the exact frozen plan before publishing a new file. A retry
             # uses the existing writer's deterministic request key and result.
             self.store.save(state)
@@ -265,7 +269,10 @@ async def handle_followup(dialogue, content, ask_json):
         return await asyncio.to_thread(dialogue.answer, state, {}, action="cancel")
     if different_edit_target(content, state["plan"].get("filename")) and pending["kind"] != "filename":
         return await asyncio.to_thread(dialogue.repeat, state, "새 초안이나 다른 문서의 요청은 아래 일반 채팅 입력창에서 보내 주세요. 이 질문의 파일은 변경하지 않았습니다.")
-    selection = choose(content, pending["choices"])
+    try:
+        selection = strict_choice(content, pending["choices"])
+    except ValueError:
+        return await asyncio.to_thread(dialogue.repeat, state, "제공된 선택지에서 선택해 주세요.")
     if selection is not None or pending["kind"] == "reattach" and dialogue.context.current_attachments:
         return await asyncio.to_thread(dialogue.answer, state, {}, selection=selection)
     literal = literal_question_value(content, pending["kind"])

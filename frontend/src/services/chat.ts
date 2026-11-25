@@ -1,4 +1,4 @@
-import type { ChatHistory, ChatReply } from '../types/chat'
+import type { ChatHistory, ChatReply, ChatProgress } from '../types/chat'
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const response = await fetch(path, { ...options, credentials: 'include' })
@@ -22,4 +22,8 @@ export function fetchChat(noticeId: string, signal: AbortSignal, before?: string
 export function sendChat(noticeId: string, content: string, clientMessageId: string, signal: AbortSignal, replyToQuestionId?: string) {
   return request<ChatReply>(url(noticeId), { method: 'POST', signal,
     headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content, clientMessageId, replyToQuestionId }) })
+}
+
+export function fetchChatProgress(noticeId: string, requestId: string, signal: AbortSignal) {
+  return request<ChatProgress>('/api/notices/' + encodeURIComponent(noticeId) + '/chat/progress/' + encodeURIComponent(requestId), { signal })
 }
