@@ -208,3 +208,39 @@ def test_missing_model_value_is_no_evidence():
     state['field_evidence'] = [[source('사업장 정보만 존재')]]
     result = generate_locations(state, llm(), stub)
     assert result['sections'][0]['verification_status'] == 'no_evidence'
+
+
+@pytest.mark.parametrize('suffix', ['.hwpx', '.hwp'])
+def test_unchanged_cell_does_not_fail_applied_count_check(suffix):
+    data, state = fixture_state(suffix=suffix)
+    locations = state['selected_form']['location_targets']
+    label = next(l['target'] for l in locations if l['target'].get('row') == 0 and l['target'].get('column') == 0)
+    blank = next(l['target'] for l in locations if l['target'].get('row') == 0 and l['target'].get('column') == 1)
+    version = state['selected_form']['version_id']
+    for items in [[(label, label['original_text'])], [(label, label['original_text']), (blank, '010-0000-2601')]]:
+        result = apply_locations(data, suffix, items, version)
+        saved = {l['target']['target_id']: l['target']['original_text'] for l in location_inventory(result, suffix, version)}
+        for target, value in items:
+            assert saved[target['target_id']] == value
+
+
+def test_unreported_write_failure_is_caught_by_readback(monkeypatch):
+    import hwpx.table_patch
+    data, state = fixture_state()
+    blank = next(l['target'] for l in state['selected_form']['location_targets']
+                 if l['target'].get('row') == 0 and l['target'].get('column') == 1)
+    monkeypatch.setattr(hwpx.table_patch, 'fill_cells', lambda *args: SimpleNamespace(data=args[0], applied=(), skipped=()))
+    with pytest.raises(ValueError, match='저장 후 입력 내용'):
+        apply_locations(data, '.hwpx', [(blank, '010-0000-2601')], state['selected_form']['version_id'])
+
+
+def test_skipped_write_reports_coordinates_and_reason(monkeypatch):
+    import hwpx.table_patch
+    from hwpx.table_patch import CellSkipped
+    data, state = fixture_state()
+    blank = next(l['target'] for l in state['selected_form']['location_targets']
+                 if l['target'].get('row') == 0 and l['target'].get('column') == 1)
+    skipped = CellSkipped('Contents/section0.xml', 0, 0, 1, 'cell has no paragraph')
+    monkeypatch.setattr(hwpx.table_patch, 'fill_cells', lambda *args: SimpleNamespace(data=args[0], applied=(), skipped=(skipped,)))
+    with pytest.raises(ValueError, match='표 1, 1행 2열: cell has no paragraph'):
+        apply_locations(data, '.hwpx', [(blank, '010-0000-2601')], state['selected_form']['version_id'])
