@@ -121,9 +121,17 @@ def persist_draft_node(context: AgentContext, result: DraftWorkflowState) -> dic
                         "unavailable",
                         "출처 위치가 없어 초안을 안전하게 저장할 수 없습니다.",
                     )
-                if source.native_block_id is not None and source.source_type != "template":
-                    raise ToolFailure("permission_denied", "원본 표 좌표는 신청서 출처로만 사용할 수 있습니다.")
-                block_model = NativeFormBlock if source.native_block_id else DocumentBlock
+                if (
+                    source.native_block_id is not None
+                    and source.source_type != "template"
+                ):
+                    raise ToolFailure(
+                        "permission_denied",
+                        "원본 표 좌표는 신청서 출처로만 사용할 수 있습니다.",
+                    )
+                block_model = (
+                    NativeFormBlock if source.native_block_id else DocumentBlock
+                )
                 block_id = source.native_block_id or source.block_id
                 source_row = db.execute(
                     select(Document, DocumentVersion)
@@ -232,12 +240,21 @@ def persist_draft_node(context: AgentContext, result: DraftWorkflowState) -> dic
                 content=section["content"],
                 status=section["status"],
                 revision=1,
-                writing_rules={**section["writing_rules"], 'draft_validation': {
-                    'verification_status': section.get('verification_status'),
-                    'original_fill_target': section.get('original_fill_target'),
-                    'conflicting_evidence': section.get('conflicting_evidence', []),
-                    'location_contract_version': 1 if (section.get('original_fill_target') or {}).get('kind') == 'hancom_location' else None,
-                }},
+                writing_rules={
+                    **section["writing_rules"],
+                    "draft_validation": {
+                        "verification_status": section.get("verification_status"),
+                        "original_fill_target": section.get("original_fill_target"),
+                        "conflicting_evidence": section.get("conflicting_evidence", []),
+                        "location_contract_version": (
+                            1
+                            if (section.get("original_fill_target") or {}).get("kind")
+                            == "hancom_location"
+                            else None
+                        ),
+                        "allow_unverified": section.get("allow_unverified", False),
+                    },
+                },
                 missing_information=section["missing_information"],
             )
             db.add(model)
@@ -325,23 +342,42 @@ def create_draft_file_node(
     if template_path.suffix.lower() in {".docx", ".hwp", ".hwpx"} and (
         hashlib.sha256(template_path.read_bytes()).hexdigest() != form_checksum
     ):
-        raise ToolFailure("revision_conflict", "신청서 원본이 저장된 버전과 일치하지 않습니다.")
+        raise ToolFailure(
+            "revision_conflict", "신청서 원본이 저장된 버전과 일치하지 않습니다."
+        )
     content, full_text, suffix, mime_type, applied = render_draft_file(
         template_path, title, sections
     )
     log.info(
         "draft_file_rendered request_id=%s section_count=%d target_count=%d "
         "content_count=%d target_with_content_count=%d applied_count=%d",
-        context.request_id, len(sections),
+        context.request_id,
+        len(sections),
         sum(bool(section.get("fill_target")) for section in sections),
         sum(bool((section.get("content") or "").strip()) for section in sections),
-        sum(bool(section.get("fill_target")) and bool((section.get("content") or "").strip()) for section in sections),
+        sum(
+            bool(section.get("fill_target"))
+            and bool((section.get("content") or "").strip())
+            for section in sections
+        ),
         applied,
     )
     from collections import Counter
-    log.info('draft_validation_summary request_id=%s located_count=%d states=%s applied_count=%d',
-             context.request_id, sum(bool(section.get('original_fill_target') or section.get('fill_target')) for section in sections),
-             dict(Counter(section.get('verification_status', 'legacy') for section in sections)), applied)
+
+    log.info(
+        "draft_validation_summary request_id=%s located_count=%d states=%s applied_count=%d",
+        context.request_id,
+        sum(
+            bool(section.get("original_fill_target") or section.get("fill_target"))
+            for section in sections
+        ),
+        dict(
+            Counter(
+                section.get("verification_status", "legacy") for section in sections
+            )
+        ),
+        applied,
+    )
     if applied == 0:
         return {"output_document_id": None, "download_url": None, "file_name": None}
     checksum = hashlib.sha256(content).hexdigest()
@@ -368,14 +404,22 @@ def create_draft_file_node(
                 raise ToolFailure("not_found", "??? ??? ?? ? ????.")
             current_form = db.scalar(
                 select(DocumentVersion)
-                .where(DocumentVersion.id == form_version_id, DocumentVersion.is_current.is_(True))
+                .where(
+                    DocumentVersion.id == form_version_id,
+                    DocumentVersion.is_current.is_(True),
+                )
                 .with_for_update()
             )
             if (
-                draft.revision != revision or draft.form_version_id != form_version_id
-                or current_form is None or current_form.sha256 != form_checksum
+                draft.revision != revision
+                or draft.form_version_id != form_version_id
+                or current_form is None
+                or current_form.sha256 != form_checksum
             ):
-                raise ToolFailure("revision_conflict", "파일 생성 중 초안 또는 신청서가 변경되었습니다.")
+                raise ToolFailure(
+                    "revision_conflict",
+                    "파일 생성 중 초안 또는 신청서가 변경되었습니다.",
+                )
 
             generated = None
             existing_version = None
