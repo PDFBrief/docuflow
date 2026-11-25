@@ -3,7 +3,7 @@ import httpx
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +16,7 @@ from app.models import (
     Announcement,
     Document,
     DocumentVersion,
+    Draft,
     ProcessingJob,
 )
 from app.schemas.workspace import PreparationList, SavedPreparation, StoredDocument
@@ -193,12 +194,42 @@ def remove(
             Document.id == document_id,
             Document.owner_id == user.id,
             Document.preparation_id == preparation_id,
-            Document.source_type == "user_upload",
+            Document.source_type.in_(("user_upload", "generated")),
             Document.deleted_at.is_(None),
         )
     )
     if doc is None:
         raise HTTPException(404, "파일을 찾을 수 없습니다.")
+    if doc.source_type != "generated":
+        _soft_delete(db, doc)
+        return
+    # 에이전트가 이 공고에서 초안을 작성·수정하는 중이면 결과 파일을 지우지 않습니다.
+    # 채팅과 같은 잠금을 별도 연결로 잡아, 세션의 연결이 바뀌어도 잠금이 남지 않게 합니다.
+    key = {"key": f"agent-chat:{user.id}:{preparation.announcement_id}"}
+    with db.get_bind().engine.connect() as lock:
+        acquired = lock.scalar(text("SELECT pg_try_advisory_lock(hashtextextended(:key, 0))"), key)
+        lock.commit()
+        if not acquired:
+            raise HTTPException(409, "에이전트가 이 공고의 작업을 처리 중입니다. 답변이 끝난 뒤 다시 삭제해 주세요.")
+        try:
+            # 초안 파일을 지우면 그 초안(항목·수정 이력)도 지워 다시 수정 대상으로 잡히지 않게 합니다.
+            for draft in db.scalars(select(Draft).where(
+                Draft.owner_id == user.id,
+                Draft.preparation_id == preparation_id,
+                Draft.output_document_id == doc.id,
+            )).all():
+                db.delete(draft)
+            db.flush()
+            _soft_delete(db, doc)
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            lock.execute(text("SELECT pg_advisory_unlock(hashtextextended(:key, 0))"), key)
+            lock.commit()
+
+
+def _soft_delete(db, doc):
     doc.deleted_at = datetime.now(timezone.utc)
     version_ids = select(DocumentVersion.id).where(
         DocumentVersion.document_id == doc.id

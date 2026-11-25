@@ -28,7 +28,7 @@ type PreparationPageProps = {
   documents: Doc[]
   onBack: () => void
   onFilesSelected: (files: FileList | null) => void
-  onRemoveDocument: (id: string) => void
+  onRemoveDocument: (id: string) => Promise<void> | void
   onDocumentsChanged?: () => void
 }
 
@@ -115,8 +115,8 @@ export function PreparationPage({
               processing={processing.view}
               classification={classification?.noticeId === active.id ? classification.value : undefined}
             />
-            <GeneratedDocumentList documents={drafts} />
-            {otherGenerated.length > 0 && <GeneratedDocumentList documents={otherGenerated} drafts={false} />}
+            <GeneratedDocumentList documents={drafts} onRemove={onRemoveDocument} />
+            {otherGenerated.length > 0 && <GeneratedDocumentList documents={otherGenerated} drafts={false} onRemove={onRemoveDocument} />}
             <CompanyInformationPanel key={`company-information:${active.id}`} noticeId={active.id} documents={uploadedDocuments} uploading={uploading}
               processingDocuments={processing.processing} failedDocuments={processing.failed} />
           </Panel> : <section className="notice-save-prompt" aria-label="공고 준비 시작">
