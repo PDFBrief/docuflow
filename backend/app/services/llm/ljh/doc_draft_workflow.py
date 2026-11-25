@@ -1545,6 +1545,10 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
         for index, chunk in enumerate(chunks, start=1)
     ]
     while pending_chunks:
+        # Retries and subdivisions share the original chunk's label prefix.
+        # A chunk is processed only when all of its queued subdivisions finish.
+        remaining_roots = {entry[1].split(".", 1)[0] for entry in pending_chunks}
+        report_progress("작성 항목 분석 중", completed=len(chunks) - len(remaining_roots), total=len(chunks))
         chunk, chunk_label, split_depth, source_retries, output_limit = (
             pending_chunks.pop(0)
         )
@@ -2120,6 +2124,8 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
             and not blocked_indexes.intersection(field.source_block_indexes)
         )
 
+    if chunks:
+        report_progress("작성 항목 분석 중", completed=len(chunks), total=len(chunks))
     retained_fields = []
     output_blocked_indexes = {index for index, _ in output_blocked_rows}
     for field in extracted_fields:
