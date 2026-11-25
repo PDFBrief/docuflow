@@ -28,3 +28,7 @@ export function sendChat(noticeId: string, content: string, clientMessageId: str
 export function fetchChatProgress(noticeId: string, requestId: string, signal: AbortSignal) {
   return request<ChatProgress>('/api/notices/' + encodeURIComponent(noticeId) + '/chat/progress/' + encodeURIComponent(requestId), { signal })
 }
+
+export function fetchDraftJob(noticeId: string, jobId: string, signal: AbortSignal) {
+  return request<ChatProgress>('/api/notices/' + encodeURIComponent(noticeId) + '/chat/draft-jobs/' + encodeURIComponent(jobId), { signal })
+}

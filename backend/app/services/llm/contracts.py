@@ -45,6 +45,9 @@ class AgentContext(BaseModel):
     selected_draft_form_id: UUID | None = None
     stale_attachments: bool = False
     current_attachments: bool = False
+    # The chat route queues drafts for the background worker; other callers
+    # (tests, the worker itself) run the draft tool inline.
+    background_drafts: bool = False
 
 
 class ToolInput(BaseModel):

@@ -1,5 +1,6 @@
 export type ChatInteraction = {
-  type: 'edit_question' | 'draft_question' | 'edit_result' | 'draft_review' | 'draft_edit'
+  type: 'edit_question' | 'draft_question' | 'edit_result' | 'draft_review' | 'draft_edit' | 'draft_job'
+  jobId?: string
   inputMode?: 'choice' | 'text'
   prompt?: string
   questionId?: string
