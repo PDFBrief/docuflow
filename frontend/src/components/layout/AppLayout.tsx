@@ -10,6 +10,14 @@ type Props = Omit<SidebarProps, 'onClose'> & {
 }
 export function AppLayout({ children, title, ...props }: Props) {
   const [drawer, setDrawer] = useState(false)
+  // 넓은 화면에서 사이드바를 접어 본문을 넓게 씁니다. 선택은 브라우저에 기억합니다.
+  const [collapsed, setCollapsed] = useState(() => {
+    try { return localStorage.getItem('docuflow.sidebarCollapsed') === '1' } catch { return false }
+  })
+  const toggleSidebar = () => setCollapsed((value) => {
+    try { localStorage.setItem('docuflow.sidebarCollapsed', value ? '0' : '1') } catch { /* Works without storage. */ }
+    return !value
+  })
   const drawerRef = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
   useEffect(() => {
@@ -49,7 +57,7 @@ export function AppLayout({ children, title, ...props }: Props) {
     }
   }, [drawer])
   return (
-    <div className="explorer-app">
+    <div className={'explorer-app' + (collapsed ? ' sidebar-collapsed' : '')}>
       <a href="#main-content" className="skip-link">
         본문 바로가기
       </a>
@@ -66,6 +74,8 @@ export function AppLayout({ children, title, ...props }: Props) {
         role={drawer ? 'dialog' : undefined}
         aria-modal={drawer ? true : undefined}
         aria-label={drawer ? '개인 파일 탐색기' : undefined}
+        id="explorer-sidebar"
+        inert={collapsed && !drawer}
       >
         <Sidebar
           {...props}
@@ -80,6 +90,16 @@ export function AppLayout({ children, title, ...props }: Props) {
           }}
         />
       </div>
+      <button
+        className="sidebar-toggle"
+        aria-controls="explorer-sidebar"
+        aria-expanded={!collapsed}
+        aria-label={collapsed ? '탐색기 펼치기' : '탐색기 접기'}
+        title={collapsed ? '탐색기 펼치기' : '탐색기 접기'}
+        onClick={toggleSidebar}
+      >
+        <Icon name="chevron" size={16} />
+      </button>
       <main id="main-content" className="explorer-main" tabIndex={-1}>
         <div className="mobile-toolbar">
           <button
