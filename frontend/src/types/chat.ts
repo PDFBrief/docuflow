@@ -23,6 +23,7 @@ export type ChatMessage = {
 }
 export type ChatReply = ChatMessage & { assistantMessage: ChatMessage }
 export type ChatHistory = {
+  pendingRequest?: { clientMessageId: string; content: string; replyToQuestionId?: string | null; progress: ChatProgress } | null
   conversationId: string | null
   messages: ChatMessage[]
   hasMore: boolean

@@ -96,12 +96,14 @@ def history(
         AgentConversationMessage.role == "assistant",
         AgentConversationMessage.interaction["questionId"].astext == active_id,
     ).order_by(AgentConversationMessage.id.desc()).limit(1)) if active_id else None
+    from app.services.chat_pending import pending_request
     return ChatHistory(
         conversationId=conversation.id,
         messages=[message_view(m) for m in reversed(messages[:limit])],
         hasMore=len(messages) > limit,
         activeQuestionId=active_id,
         activeQuestion=message_view(active_message) if active_message else None,
+        pendingRequest=pending_request(db, conversation.id, user.id, announcement_id),
     )
 
 
@@ -131,7 +133,8 @@ def chat_progress(announcement_id: str, request_id: uuid.UUID, response: Respons
             AgentConversation.announcement_id == announcement_id,
             AgentConversationMessage.client_message_id == request_id,
             AgentConversationMessage.role == "user"))
-    return (message.interaction or {}).get("progress", {"stage": "요청 확인 중", "status": "running"}) if message else {"stage": "요청 접수 중", "status": "running"}
+    from app.services.chat_pending import progress_for
+    return progress_for(db, message, user.id, announcement_id) if message else {"stage": "요청 접수 중", "status": "running"}
 
 
 @router.post(
