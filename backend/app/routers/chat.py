@@ -16,7 +16,9 @@ from sqlalchemy.orm import Session
 from app.core.auth import validate_auth_origin
 from app.dependencies import get_current_user, get_db
 from app.models import Announcement, User, AgentConversation, AgentConversationMessage, Draft, Preparation
-from app.schemas.chat import ChatHistory, ChatMessage, ChatMessageInput, ChatReply
+from app.services.chat_progress import progress_reporter, report_progress
+from app.database import get_session_factory
+from app.schemas.chat import ChatHistory, ChatMessage, ChatMessageInput, ChatReply, ChatProgress
 
 router = APIRouter(prefix="/api/notices", tags=["agent chat"])
 log = logging.getLogger("uvicorn.error")
@@ -106,12 +108,52 @@ def history(
     ).all()
     edit_state = latest_question_state(db, conversation.id)
     pending_question = edit_state.get("question") if edit_state and edit_state.get("phase") == "ask" else None
+    draft_question = pending_draft_question(db, conversation.id)
+    active_id = pending_question["id"] if pending_question else draft_question.interaction["questionId"] if draft_question else None
+    active_message = db.scalar(select(AgentConversationMessage).where(
+        AgentConversationMessage.conversation_id == conversation.id,
+        AgentConversationMessage.role == "assistant",
+        AgentConversationMessage.interaction["questionId"].astext == active_id,
+    ).order_by(AgentConversationMessage.id.desc()).limit(1)) if active_id else None
+    from app.services.chat_pending import pending_request
     return ChatHistory(
         conversationId=conversation.id,
         messages=[message_view(m) for m in reversed(messages[:limit])],
         hasMore=len(messages) > limit,
-        activeQuestionId=pending_question["id"] if pending_question else None,
+        activeQuestionId=active_id,
+        activeQuestion=message_view(active_message) if active_message else None,
+        pendingRequest=pending_request(db, conversation.id, user.id, announcement_id),
     )
+
+
+def pending_draft_question(db, conversation_id):
+    question = db.scalar(select(AgentConversationMessage).where(
+        AgentConversationMessage.conversation_id == conversation_id,
+        AgentConversationMessage.role == "assistant",
+        AgentConversationMessage.interaction["type"].astext == "draft_question",
+    ).order_by(AgentConversationMessage.id.desc()).limit(1))
+    if question is None:
+        return None
+    answered = db.scalar(select(AgentConversationMessage.id).where(
+        AgentConversationMessage.conversation_id == conversation_id,
+        AgentConversationMessage.role == "user",
+        AgentConversationMessage.interaction["reply_to_question_id"].astext == question.interaction["questionId"],
+    ).limit(1))
+    return None if answered else question
+
+
+@router.get("/{announcement_id}/chat/progress/{request_id}", response_model=ChatProgress)
+def chat_progress(announcement_id: str, request_id: uuid.UUID, response: Response,
+                  user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    private(response)
+    message = db.scalar(select(AgentConversationMessage).join(
+        AgentConversation, AgentConversation.id == AgentConversationMessage.conversation_id
+    ).where(AgentConversation.owner_id == user.id,
+            AgentConversation.announcement_id == announcement_id,
+            AgentConversationMessage.client_message_id == request_id,
+            AgentConversationMessage.role == "user"))
+    from app.services.chat_pending import progress_for
+    return progress_for(db, message, user.id, announcement_id) if message else {"stage": "요청 접수 중", "status": "running"}
 
 
 @router.post(
@@ -137,9 +179,33 @@ def send(
             raise HTTPException(
                 409, "이 공고의 답변을 작성 중입니다. 잠시 후 다시 전송해 주세요."
             )
+        def save_progress(stage, *, completed=None, total=None):
+            with get_session_factory()() as progress_db:
+                conversation_id = progress_db.scalar(select(AgentConversation.id).where(
+                    AgentConversation.owner_id == user.id,
+                    AgentConversation.announcement_id == announcement_id))
+                if conversation_id is None:
+                    return
+                row = progress_db.scalar(select(AgentConversationMessage).where(
+                    AgentConversationMessage.conversation_id == conversation_id,
+                    AgentConversationMessage.client_message_id == payload.clientMessageId,
+                    AgentConversationMessage.role == "user").with_for_update())
+                if row is not None:
+                    row.interaction = {**(row.interaction or {}), "progress": {
+                        "stage": stage, "completed": completed, "total": total,
+                        "status": "completed" if stage == "완료" else "failed" if stage == "실패" else "running",
+                    }}
+                    progress_db.commit()
+        token = progress_reporter.set(save_progress)
         try:
-            return send_reply(announcement_id, payload, user, db)
+            result = send_reply(announcement_id, payload, user, db)
+            report_progress("완료")
+            return result
+        except Exception:
+            report_progress("실패")
+            raise
         finally:
+            progress_reporter.reset(token)
             lock.execute(
                 text("SELECT pg_advisory_unlock(hashtextextended(:key, 0))"),
                 {"key": key},
@@ -319,6 +385,32 @@ def send_reply(announcement_id, payload, user, db):
             user_interaction["reply_to_question_id"] = str(payload.replyToQuestionId)
         if payload.draftMessageId:
             user_interaction["draft_message_id"] = str(payload.draftMessageId)
+        draft_selection = None
+        draft_instruction = None
+        draft_cancelled = False
+        if payload.replyToQuestionId:
+            question = db.scalar(select(AgentConversationMessage).where(
+                AgentConversationMessage.conversation_id == conversation.id,
+                AgentConversationMessage.role == "assistant",
+                AgentConversationMessage.interaction["type"].astext == "draft_question",
+                AgentConversationMessage.interaction["questionId"].astext == str(payload.replyToQuestionId),
+            ))
+            if question:
+                previous = db.scalar(select(AgentConversationMessage.id).where(
+                    AgentConversationMessage.conversation_id == conversation.id,
+                    AgentConversationMessage.role == "user",
+                    AgentConversationMessage.client_message_id != payload.clientMessageId,
+                    AgentConversationMessage.interaction["reply_to_question_id"].astext == str(payload.replyToQuestionId),
+                ).limit(1))
+                if previous:
+                    raise HTTPException(409, "이미 답변한 질문입니다. 대화 기록을 다시 불러와 주세요.")
+                draft_cancelled = payload.content.strip() == "취소"
+                selected = next((choice for choice in question.interaction["choices"]
+                                 if choice["answer"] == payload.content.strip()), None)
+                if not draft_cancelled and selected is None:
+                    raise HTTPException(422, "제공된 선택지에서 선택해 주세요.")
+                draft_selection = uuid.UUID(selected["documentId"]) if selected else None
+                draft_instruction = question.interaction["instruction"]
         db.execute(
             insert(AgentConversationMessage)
             .values(
@@ -380,9 +472,12 @@ def send_reply(announcement_id, payload, user, db):
             ).all()
             model_messages = build_model_messages(recent, message.id)
             follows_draft = bool(recent_draft_id and len(recent) > 1 and recent[1].id == recent_card_id)
+            if draft_instruction:
+                model_messages[-1] = ModelMessage(role="user", content=draft_instruction)
             db.commit()
+            report_progress("요청 분석 중")
             try:
-                answer = from_thread.run(
+                answer = "초안 작성을 취소했습니다." if draft_cancelled else from_thread.run(
                     generate_agent_reply,
                     model_messages,
                     "파일 내용은 메시지에 직접 포함되지 않습니다. 첨부 문서 ID가 있으면 권한이 적용된 도구로 조회하세요. 처리 중인 파일은 아직 사용할 수 없을 수 있습니다.\n"
@@ -392,7 +487,8 @@ def send_reply(announcement_id, payload, user, db):
                         announcement_id=announcement_id,
                         conversation_id=conversation_id,
                         request_id=payload.clientMessageId,
-                        reply_to_question_id=payload.replyToQuestionId,
+                        reply_to_question_id=None if draft_instruction else payload.replyToQuestionId,
+                        selected_draft_form_id=draft_selection,
                         selected_draft_id=selected_draft_id,
                         recent_draft_id=recent_draft_id,
                         follows_draft=follows_draft,

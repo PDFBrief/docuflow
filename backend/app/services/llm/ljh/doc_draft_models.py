@@ -39,6 +39,8 @@ class FormCandidate(TypedDict):
     category: str | None
     extraction: Readiness
     embedding: Readiness
+    # 원본 버전에 묶인 위치 ID·좌표·주변 구조. 한글 양식 로드 시 생성합니다.
+    location_targets: NotRequired[list[dict]]
 
 
 class FormBlock(TypedDict):

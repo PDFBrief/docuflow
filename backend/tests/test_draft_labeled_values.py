@@ -91,8 +91,9 @@ def test_render_blocks_conflict_and_allows_explicit_user_edit(tmp_path):
     assert sections[1]['fill_target'] == target
 
 
-def test_narrative_repair_rechecks_evidence_and_limits_attempts():
+def test_narrative_repair_rechecks_evidence_and_limits_attempts(monkeypatch):
     """실패한 서술형만 재작성하고 재검증한 결과를 채택합니다."""
+    monkeypatch.setenv('DRAFT_ALLOW_UNVERIFIED_VALUES', '0')
     import json
     from unittest.mock import patch
     from test_doc_draft_tool import DraftGenerationBatchTests

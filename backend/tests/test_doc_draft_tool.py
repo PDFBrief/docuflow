@@ -1734,6 +1734,83 @@ class DraftGenerationBatchTests(unittest.TestCase):
             })] for index in range(count)],
         }
 
+    @patch.dict(os.environ, {"DRAFT_ALLOW_UNVERIFIED_VALUES": "1"})
+    @patch("app.services.llm.ljh.doc_draft_workflow._grounded_content", side_effect=AssertionError("unexpected evidence verification"))
+    @patch("app.services.llm.ljh.doc_draft_workflow._recover_labeled_value", side_effect=AssertionError("unexpected evidence recovery"))
+    def test_experimental_fill_keeps_unverified_values_and_review_warnings(self, _recover, _grounded):
+        from docx import Document as DocxDocument
+        from tempfile import TemporaryDirectory
+
+        state = self.fields_state(5)
+        for index, field in enumerate(state["form_fields"]):
+            field["fill_target"] = {
+                "kind": "table_cell", "row": index, "column": 1,
+                "source_locator": {"table_index": 0}, "slot_kind": "blank",
+            }
+        state["form_fields"][3]["field_label"] = "기관명"
+        state["field_evidence"] = [
+            [], [], [self.source.model_copy(update={"source_type": "applicant", "excerpt": "다른 항목: 다른 값"})],
+            [self.source.model_copy(update={"source_type": "applicant", "excerpt": text})
+             for text in ("기관명: 가람", "기관명: 누리")],
+            [],
+        ]
+        state["form_fields"][4]["fill_target"].update(
+            slot_kind="choice", options=["예", "아니오"],
+            cells=[{"row": 4, "column": 1, "text": "□예 □아니오"}],
+        )
+        values = ["제안 0", "제안 1", "제안 2", "제안 3", "없는 선택지"]
+        refs = [[], [99], [0], [0], []]
+        real_client = httpx.Client
+
+        def respond(request):
+            fields = json.loads(json.loads(request.content)["messages"][1]["content"])["fields"]
+            positions = [3 if field["label"] == "기관명" else int(field["label"].split()[-1]) for field in fields]
+            return httpx.Response(200, json={"done": True, "message": {"content": json.dumps({
+                "sections": [{"content": values[i], "evidence_indexes": refs[i]} for i in positions],
+            }, ensure_ascii=False)}})
+
+        with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+        ):
+            sections = generate_grounded_sections_node(state)["sections"]
+
+        for index in range(4):
+            self.assertEqual(sections[index]["content"], values[index])
+            self.assertTrue(sections[index]["allow_unverified"])
+            self.assertIsNotNone(sections[index]["fill_target"])
+            self.assertEqual(sections[index]["status"], "needs_input")
+            self.assertNotEqual(sections[index]["verification_status"], "passed")
+        self.assertEqual(sections[1]["sources"], [])
+        self.assertIn("근거 번호", sections[1]["missing_information"][0])
+        self.assertEqual(sections[3]["verification_status"], "not_checked")
+        self.assertTrue(all(not section["sources"] for section in sections))
+        self.assertFalse(sections[4]["allow_unverified"])
+        self.assertIsNone(sections[4]["fill_target"])
+
+        with TemporaryDirectory() as directory:
+            template = Path(directory) / "form.docx"
+            document = DocxDocument()
+            table = document.add_table(rows=5, cols=2)
+            table.cell(4, 1).text = "□예 □아니오"
+            document.save(template)
+            original = template.read_bytes()
+            saved_sections = [
+                {**section, "sources": [source.model_dump(mode="json") for source in section["sources"]]}
+                for section in sections
+            ]
+            payload, _, _, _, applied = render_draft_file(template, "Draft", saved_sections)
+            rendered = DocxDocument(BytesIO(payload))
+            self.assertEqual(applied, 4)
+            self.assertEqual([rendered.tables[0].cell(i, 1).text for i in range(4)], values[:4])
+            self.assertEqual(rendered.tables[0].cell(4, 1).text, "□예 □아니오")
+            self.assertEqual(template.read_bytes(), original)
+            table.cell(0, 1).text = "기존 값"
+            document.save(template)
+            payload, _, _, _, applied = render_draft_file(template, "Draft", saved_sections)
+            self.assertEqual(applied, 3)
+            self.assertEqual(DocxDocument(BytesIO(payload)).tables[0].cell(0, 1).text, "기존 값")
+
     def test_evidence_search_uses_local_field_context_instead_of_form_title(self):
         from app.services.llm.ljh.doc_draft_workflow import _evidence_query
 
@@ -1803,6 +1880,7 @@ class DraftGenerationBatchTests(unittest.TestCase):
         self.assertEqual(result["sections"][0]["status"], "needs_input")
         self.assertIn("항목명과 작성 규칙이 비어", result["missing_information"][0])
 
+    @patch.dict(os.environ, {"DRAFT_ALLOW_UNVERIFIED_VALUES": "0"})
     def test_more_than_100_fields_are_generated_in_ordered_batches(self):
         real_client = httpx.Client
         batch_sizes = []
@@ -1965,6 +2043,7 @@ class DraftGenerationBatchTests(unittest.TestCase):
         self.assertEqual(rendered.tables[0].cell(0, 1).text, address)
         self.assertEqual(rendered.tables[0].cell(1, 1).text, narrative)
 
+    @patch.dict(os.environ, {"DRAFT_ALLOW_UNVERIFIED_VALUES": "0"})
     def test_wrong_values_are_recovered_from_unambiguous_labeled_sources(self):
         from docx import Document as DocxDocument
         from tempfile import TemporaryDirectory
@@ -2042,6 +2121,7 @@ class DraftGenerationBatchTests(unittest.TestCase):
             "175111-0000000", "https://example.com", "부산광역시", "",
         ])
 
+    @patch.dict(os.environ, {"DRAFT_ALLOW_UNVERIFIED_VALUES": "0"})
     def test_recovery_keeps_conflicts_and_explicit_missing_information_for_review(self):
         state = self.fields_state(2)
         state["form_fields"][0]["field_label"] = "기업명"
@@ -2105,6 +2185,7 @@ class DraftGenerationBatchTests(unittest.TestCase):
             set(section["missing_information"]),
         )
 
+    @patch.dict(os.environ, {"DRAFT_ALLOW_UNVERIFIED_VALUES": "0"})
     def test_synonyms_and_spacing_use_model_selection_but_require_complete_source_values(self):
         state = self.fields_state(6)
         cases = [
@@ -2296,6 +2377,7 @@ class DraftGenerationBatchTests(unittest.TestCase):
         self.assertEqual(section["content"], "")
         self.assertEqual(section["sources"], [])
 
+    @patch.dict(os.environ, {"DRAFT_ALLOW_UNVERIFIED_VALUES": "0"})
     def test_company_candidates_are_presented_before_other_applicant_candidates(self):
         state = self.fields_state(1)
         applicant = self.source.model_copy(update={
@@ -2365,6 +2447,7 @@ class DraftGenerationBatchTests(unittest.TestCase):
         self.assertIn("company_search=http_error", entry)
         self.assertNotIn("private error", entry)
 
+    @patch.dict(os.environ, {"DRAFT_ALLOW_UNVERIFIED_VALUES": "0"})
     def test_generation_logs_distinguish_empty_output_and_failed_verification(self):
         state = self.fields_state(2)
         state["form_fields"][0]["field_label"] = "private label"
@@ -2513,6 +2596,7 @@ class DraftGenerationBatchTests(unittest.TestCase):
             [f"Field {index:03d}" for index in range(5)],
         )
 
+    @patch.dict(os.environ, {"DRAFT_ALLOW_UNVERIFIED_VALUES": "0"})
     def test_invalid_evidence_skips_only_affected_items_across_batches(self):
         from docx import Document as DocxDocument
         from tempfile import TemporaryDirectory
@@ -2592,6 +2676,7 @@ class DraftGenerationBatchTests(unittest.TestCase):
             ["generated 0", "", "", "Existing value", "generated 4"],
         )
 
+    @patch.dict(os.environ, {"DRAFT_ALLOW_UNVERIFIED_VALUES": "0"})
     def test_all_invalid_evidence_produces_no_filled_file(self):
         from docx import Document as DocxDocument
         from tempfile import TemporaryDirectory
@@ -3721,7 +3806,7 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
         from sqlalchemy.orm import sessionmaker
         from app.database import get_engine
         from app.models import (
-            Announcement, Document, DocumentBlock, DocumentVersion, DraftSectionSource,
+            Announcement, Document, DocumentBlock, DocumentVersion, DraftSection, DraftSectionSource,
             Folder, NativeFormBlock, Preparation, User,
         )
         from app.services.llm.ljh.doc_draft_persistence import (
@@ -3793,18 +3878,29 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
                         block_id,
                     )
                     helper.state.update(loaded)
-                    extracted = helper.run_extraction([{
-                        "label": "회사명", "value_status": "blank",
-                        "source_block_indexes": [native["block_index"]],
-                        "target_block_index": native["block_index"],
-                        "target_row": 0, "target_column": 1,
-                    }])
+                    def location_response(_client, payload, **_kwargs):
+                        locations = json.loads(payload["messages"][1]["content"])["locations"]
+                        decisions = [{
+                            "target_id": item["target"]["target_id"],
+                            "write": item["target"].get("location_kind") == "table_cell"
+                                     and item["target"].get("row") == 0
+                                     and item["target"].get("column") == 1,
+                            "field_meaning": "회사명", "writing_rules": [],
+                        } for item in locations]
+                        return {"done": True, "message": {"content": json.dumps({"locations": decisions})}}
+
+                    with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=helper.llm), patch(
+                        "app.services.llm.ljh.doc_draft_workflow._draft_model_call", side_effect=location_response
+                    ):
+                        extracted = extract_form_fields_node(helper.state)
                     field = extracted["form_fields"][0]
                     sections = [{
                         "field_key": field["field_key"], "field_label": field["field_label"],
                         "position": 0, "writing_rules": {}, "value_status": "blank",
                         "fill_target": field["fill_target"], "content": "가나다",
-                        "sources": field["sources"], "missing_information": [], "status": "generated",
+                        "original_fill_target": field["fill_target"], "verification_status": "failed",
+                        "allow_unverified": True, "sources": field["sources"],
+                        "missing_information": ["미검증 값 확인"], "status": "needs_input",
                     }]
                     saved = persist_draft_node(helper.state["context"], {
                         "preparation_id": prep, "selected_form": loaded["selected_form"],
@@ -3824,6 +3920,12 @@ class NativeHancomCoordinatesTests(unittest.TestCase):
                         select(DraftSectionSource).where(DraftSectionSource.version_id == version_id)
                     ).first()
                     self.assertEqual(stored_source.native_block_id, native["native_block_id"])
+                    stored_rules = connection.scalar(
+                        select(DraftSection.writing_rules).where(DraftSection.draft_id == UUID(saved["draft_id"]))
+                    )
+                    self.assertTrue(stored_rules["draft_validation"]["allow_unverified"])
+                    self.assertEqual(stored_rules["draft_validation"]["verification_status"], "failed")
+                    self.assertTrue(saved["sections"][0]["allow_unverified"])
                     output = create_draft_file_node(helper.state["context"], UUID(saved["draft_id"]), saved["sections"])
                     generated = connection.execute(
                         select(DocumentVersion.storage_key).where(
@@ -4110,7 +4212,7 @@ class FormSlotDraftTests(unittest.TestCase):
         from sqlalchemy.orm import sessionmaker
         from app.database import get_engine
         from app.models import (
-            Announcement, Document, DocumentBlock, DocumentVersion, DraftSectionSource, Folder,
+            Announcement, Document, DocumentBlock, DocumentVersion, DraftSection, DraftSectionSource, Folder,
             NativeFormBlock, Preparation, User,
         )
         from app.services.llm.ljh.doc_draft_persistence import persist_draft_node
@@ -4206,6 +4308,10 @@ class FormSlotDraftTests(unittest.TestCase):
                          "sources": fields[label]["sources"], "missing_information": [], "status": "generated"}
                         for position, (label, value) in enumerate((("기업명", "가나다"), ("담당자", "홍길동")))
                     ]
+                    sections[0].update(
+                        verification_status="failed", allow_unverified=True,
+                        status="needs_input", missing_information=["직접 확인 필요"],
+                    )
                     saved = persist_draft_node(helper.state["context"], {
                         "preparation_id": prep, "selected_form": loaded["selected_form"],
                         "sections": sections, "missing_information": [],
@@ -4217,6 +4323,14 @@ class FormSlotDraftTests(unittest.TestCase):
                         {source.native_block_id for source in stored_sources},
                         {block["native_block_id"] for block in native},
                     )
+                    stored_section = connection.execute(
+                        select(DraftSection).where(
+                            DraftSection.draft_id == UUID(saved["draft_id"]),
+                            DraftSection.field_key == sections[0]["field_key"],
+                        )
+                    ).first()
+                    self.assertTrue(stored_section.writing_rules["draft_validation"]["allow_unverified"])
+                    self.assertTrue(saved["sections"][0]["allow_unverified"])
                     payload, _, _, _, applied = render_draft_file(template, "Draft", saved["sections"])
                     rendered = DocxDocument(BytesIO(payload))
                     self.assertEqual(applied, 2)

@@ -42,6 +42,7 @@ class AgentContext(BaseModel):
     selected_draft_id: UUID | None = None
     recent_draft_id: UUID | None = None
     follows_draft: bool = False
+    selected_draft_form_id: UUID | None = None
     stale_attachments: bool = False
     current_attachments: bool = False
 

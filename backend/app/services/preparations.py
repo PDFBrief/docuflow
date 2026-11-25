@@ -116,7 +116,7 @@ def ensure_preparation(db, owner_id, announcement_id, *, allow_create=True):
     return preparation, announcement
 
 
-def document_view(doc, version, category=None):
+def document_view(doc, version, category=None, draft_id=None):
     size = (
         f"{version.byte_size / 1024:.1f} KB"
         if version.byte_size < 1048576
@@ -128,6 +128,8 @@ def document_view(doc, version, category=None):
         size=size,
         byteSize=version.byte_size,
         category=category or "미분류",
+        sourceType=doc.source_type,
+        draftId=draft_id,
         relativePath=doc.relative_path,
         downloadUrl="/api/preparations/"
         + str(doc.preparation_id)
@@ -164,13 +166,18 @@ def preparation_views(db, owner_id, pairs):
     from app.services.document_readiness import completed_embedding_version_ids
 
     ready_versions = completed_embedding_version_ids(db) if rows else set()
+    # A generated file is a draft only when the persisted draft points to it.
+    # Other generated documents must never be presented as uploaded evidence or drafts.
+    from app.services.document_origins import draft_output_ids
+    generated_ids = [doc.id for doc, _, _ in rows if doc.source_type == 'generated']
+    draft_ids = draft_output_ids(db, owner_id, identifiers, generated_ids)
     for doc, version, category in rows:
         if version.extraction_status != "completed":
             continue
         if doc.source_type == "user_upload" and version.id not in ready_versions:
             continue
         documents.setdefault(doc.preparation_id, []).append(
-            document_view(doc, version, category)
+            document_view(doc, version, category, draft_ids.get((doc.preparation_id, doc.id)))
         )
     official = {}
     attachments = db.execute(

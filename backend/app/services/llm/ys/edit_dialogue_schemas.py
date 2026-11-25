@@ -183,3 +183,13 @@ def validate_followup(answer, content):
     if answer.action == "revise" and not (AFFIRMATIVE_EDIT.search(content) or "말고" in content):
         raise ValueError("수정 내용의 정정 요청을 확인하지 못했습니다.")
     return answer.model_dump()
+
+
+def strict_choice(content, choices):
+    """Question panels submit only an ID from the persisted choice ordering."""
+    if not choices:
+        return None
+    ids = {str(index + 1): item["value"] for index, item in enumerate(choices)}
+    if content.strip() not in ids:
+        raise ValueError("Answer must be one of the offered choice IDs")
+    return ids[content.strip()]

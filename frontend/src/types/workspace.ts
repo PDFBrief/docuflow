@@ -49,6 +49,8 @@ export type NoticeResponse = {
   truncated: boolean
 }
 export type Doc = {
+  sourceType?: 'user_upload' | 'generated' | 'announcement'
+  draftId?: string | null
   id: string
   name: string
   size: string
@@ -69,8 +71,6 @@ export type NoticeFilters = {
   category: string[]
   status: string[]
   target: string[]
-  fileType: string[]
-  ocrDone: boolean
   sort: 'deadline' | 'latest' | 'views'
   page: number
 }

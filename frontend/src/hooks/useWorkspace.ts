@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useCallback } from "react";
 import type { Doc, Notice, WorkspaceTab } from "../types/workspace";
 import {
   deleteDocument,
@@ -21,6 +21,7 @@ export function useWorkspace(
   const [loading, setLoading] = useState(Boolean(userId));
   const [error, setError] = useState("");
   const [refreshKey, setRefreshKey] = useState(0);
+  const refreshDocuments = useCallback(() => setRefreshKey((value) => value + 1), []);
   const [uploadCounts, setUploadCounts] = useState<Record<string, number>>({});
   const [toast, setToast] = useState("");
   const [savingNoticeIds, setSavingNoticeIds] = useState<string[]>([]);
@@ -301,5 +302,6 @@ export function useWorkspace(
     removeNotice,
     receiveFiles,
     removeDocument,
+    refreshDocuments,
   };
 }

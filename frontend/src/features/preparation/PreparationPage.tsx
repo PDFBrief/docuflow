@@ -9,6 +9,7 @@ import { Panel } from '../../components/common/Panel'
 import { AgentChatPanel } from '../agent/AgentChatPanel'
 import { CompanyInformationPanel } from './CompanyInformationPanel'
 import { DocumentList } from './DocumentList'
+import { GeneratedDocumentList } from './GeneratedDocumentList'
 import { DocumentUpload } from './DocumentUpload'
 import { PreparationSteps } from './PreparationSteps'
 import { useDocumentProcessing } from './useDocumentProcessing'
@@ -28,6 +29,7 @@ type PreparationPageProps = {
   onBack: () => void
   onFilesSelected: (files: FileList | null) => void
   onRemoveDocument: (id: string) => void
+  onDocumentsChanged?: () => void
 }
 
 export function PreparationPage({
@@ -44,9 +46,13 @@ export function PreparationPage({
   onBack,
   onFilesSelected,
   onRemoveDocument,
+  onDocumentsChanged,
 }: PreparationPageProps) {
   const grid = useRef<HTMLDivElement>(null)
-  const processing = useDocumentProcessing(documents)
+  const uploadedDocuments = documents.filter(doc => !doc.sourceType || doc.sourceType === 'user_upload')
+  const drafts = documents.filter(doc => doc.sourceType === 'generated' && doc.draftId)
+  const otherGenerated = documents.filter(doc => doc.sourceType === 'generated' && !doc.draftId)
+  const processing = useDocumentProcessing(uploadedDocuments)
   const [classification, setClassification] = useState<{ noticeId: string; value: ClassificationView } | null>(null)
   const onClassification = useCallback((value: ClassificationView) => setClassification({ noticeId: active.id, value }), [active.id])
   const [detailRatio, setDetailRatio] = useState(() => {
@@ -101,15 +107,17 @@ export function PreparationPage({
             description="이 공고에 사용할 신청서와 증빙자료를 한곳에 모아보세요."
           >
             <DocumentUpload uploading={uploading} onFilesSelected={onFilesSelected} />
-            <ClassificationPanel key={active.id} noticeId={active.id} documents={documents} onResult={onClassification} />
+            <ClassificationPanel key={`classification:${active.id}`} noticeId={active.id} documents={uploadedDocuments} onResult={onClassification} />
             <DocumentList
               selectedFileId={selectedFileId}
-              documents={documents}
+              documents={uploadedDocuments}
               onRemove={onRemoveDocument}
               processing={processing.view}
               classification={classification?.noticeId === active.id ? classification.value : undefined}
             />
-            <CompanyInformationPanel key={active.id} noticeId={active.id} documents={documents} uploading={uploading}
+            <GeneratedDocumentList documents={drafts} />
+            {otherGenerated.length > 0 && <GeneratedDocumentList documents={otherGenerated} drafts={false} />}
+            <CompanyInformationPanel key={`company-information:${active.id}`} noticeId={active.id} documents={uploadedDocuments} uploading={uploading}
               processingDocuments={processing.processing} failedDocuments={processing.failed} />
           </Panel> : <section className="notice-save-prompt" aria-label="공고 준비 시작">
             <span className="notice-save-symbol"><Icon name="folder" size={24} /></span>
@@ -152,7 +160,7 @@ export function PreparationPage({
               setDetailRatio(value)
               saveRatio(value)
             }}><span /></div>
-          <AgentChatPanel key={active.id} notice={active} />
+          <AgentChatPanel key={active.id} notice={active} onDocumentsChanged={onDocumentsChanged} />
         </>}
       </div>
     </>

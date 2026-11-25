@@ -90,6 +90,9 @@ def refresh_draft_file(context: AgentContext, draft_id: UUID, revision: int, *, 
             validation = (section.writing_rules or {}).get('draft_validation') or {}
             if validation:
                 metadata = {**metadata, **validation}
+            target = metadata.get('original_fill_target') or metadata.get('fill_target') or {}
+            if target.get('kind') == 'hancom_location' and str(target.get('version_id')) != str(draft.form_version_id):
+                raise ToolFailure('unavailable', '저장된 입력 위치가 신청서 원본 버전과 다릅니다.')
             if section.status == 'user_edited' and metadata.get('original_fill_target'):
                 # 자동 검증에 실패했어도 사용자가 수정한 값은 보존된 원래 위치를 사용합니다.
                 metadata = {**metadata, 'fill_target': metadata['original_fill_target'],
@@ -105,6 +108,7 @@ def refresh_draft_file(context: AgentContext, draft_id: UUID, revision: int, *, 
         template_path = storage_path(form.storage_key)
         title = draft.title
         source_checksum = form.sha256
+        original_name = db.get(Document, form.document_id).name
     with template_path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != source_checksum:
             raise ToolFailure("revision_conflict", "초안 작성에 사용한 신청서 파일이 저장된 버전과 일치하지 않습니다.")
@@ -122,7 +126,13 @@ def refresh_draft_file(context: AgentContext, draft_id: UUID, revision: int, *, 
             if generated and (generated.owner_id != context.user_id or generated.deleted_at is not None
                               or generated.preparation_id != draft.preparation_id or generated.source_type != "generated"):
                 raise ToolFailure("permission_denied", "출력 파일의 접근 범위를 확인할 수 없습니다.")
-            name = f"application-draft-{draft_id}{suffix}"
+            from app.services.llm.draft_filenames import reserve_name
+            prior = db.scalar(select(DocumentVersion).where(DocumentVersion.document_id == generated.id,
+                              DocumentVersion.is_current.is_(True))) if generated else None
+            renamed = bool(prior and (prior.artifacts or {}).get('generated', {}).get('edited_name'))
+            name = generated.name if generated and renamed and generated.name.lower().endswith(suffix) else reserve_name(
+                db, context.user_id, draft.preparation_id, original_name, suffix, edited=True,
+                exclude_id=generated.id if generated else None)
             if generated is None:
                 preparation = db.get(Preparation, draft.preparation_id)
                 generated = Document(id=uuid4(), owner_id=context.user_id, folder_id=preparation.folder_id,
@@ -152,7 +162,7 @@ def refresh_draft_file(context: AgentContext, draft_id: UUID, revision: int, *, 
                 version_number=max((v.version_number for v in versions), default=0) + 1,
                 sha256=hashlib.sha256(content).hexdigest(), storage_key=key, mime_type=mime_type,
                 byte_size=len(content), is_current=True, extraction_status="completed", full_text=full_text,
-                artifacts={"generated": {"kind": "document_draft", "draft_id": str(draft_id), "revision": revision}}))
+                artifacts={"generated": {"kind": "document_draft", "draft_id": str(draft_id), "revision": revision, "edited_name": True}}))
             output = _output(draft, generated)
     except BaseException:
         if created_path is not None:
