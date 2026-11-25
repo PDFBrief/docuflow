@@ -20,6 +20,7 @@ body {
 .sidebar-holder {
   width: 300px;
   flex: none;
+  transition: width 0.25s ease;
 }
 .explorer-sidebar {
   position: fixed;
@@ -32,6 +33,55 @@ body {
   background: var(--surface);
   border-right: 1px solid var(--line);
   z-index: 20;
+  transition: transform 0.25s ease, visibility 0s linear 0s;
+}
+.sidebar-toggle {
+  position: fixed;
+  top: 50%;
+  left: 300px;
+  z-index: 21;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 52px;
+  margin-top: -26px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-left: 0;
+  border-radius: 0 8px 8px 0;
+  background: var(--surface);
+  color: var(--muted);
+  cursor: pointer;
+  transition: left 0.25s ease, color 0.15s ease;
+}
+.sidebar-toggle:hover,
+.sidebar-toggle:focus-visible {
+  color: var(--primary);
+}
+.sidebar-toggle svg {
+  transform: rotate(180deg);
+  transition: transform 0.25s ease;
+}
+.sidebar-collapsed .sidebar-holder {
+  width: 0;
+}
+.sidebar-collapsed .explorer-sidebar {
+  transform: translateX(-100%);
+  visibility: hidden;
+  transition: transform 0.25s ease, visibility 0s linear 0.25s;
+}
+.sidebar-collapsed .sidebar-toggle {
+  left: 0;
+}
+.sidebar-collapsed .sidebar-toggle svg {
+  transform: none;
+}
+.sidebar-collapsed .explorer-main {
+  width: 100%;
+}
+.explorer-main {
+  transition: width 0.25s ease;
 }
 .explorer-brand-row {
   display: flex;
@@ -838,6 +888,13 @@ a.notice-file-chip:hover {
   .sidebar-holder {
     display: none;
   }
+  .sidebar-toggle {
+    display: none;
+  }
+  .sidebar-collapsed .explorer-sidebar {
+    transform: none;
+    visibility: visible;
+  }
   .explorer-main {
     width: 100%;
     padding: 22px 24px 0;
@@ -867,6 +924,7 @@ a.notice-file-chip:hover {
   }
   .drawer-open .explorer-sidebar {
     z-index: 40;
+    animation: sidebar-slide-in 0.25s ease;
   }
   .drawer-close {
     display: flex;
@@ -1001,8 +1059,22 @@ a.notice-file-chip:hover {
     padding: 0 4px;
   }
 }
+@keyframes sidebar-slide-in {
+  from { transform: translateX(-100%); }
+  to { transform: none; }
+}
 @media (prefers-reduced-motion: reduce) {
   .card-skeleton i {
+    animation: none;
+  }
+  .sidebar-holder,
+  .explorer-sidebar,
+  .explorer-main,
+  .sidebar-toggle,
+  .sidebar-toggle svg {
+    transition: none !important;
+  }
+  .drawer-open .explorer-sidebar {
     animation: none;
   }
   html {
@@ -1552,6 +1624,12 @@ a.notice-file-chip:hover {
 .generated-document-badge { background: #e7edf8; color: #45618b; border-radius: 12px; padding: 4px 8px; font-size: 11px; }
 .generated-document-download { display: inline-flex; align-items: center; gap: 5px; color: #355779; font-size: 12px; text-underline-offset: 3px; }
 .generated-document-empty { color: #738075; font-size: 12px; line-height: 1.7; }
+.generated-document-remove { display: inline-flex; align-items: center; gap: 4px; padding: 4px 9px; border: 1px solid #d8dfe8; border-radius: 8px; background: #fff; color: #5b6878; font-size: 12px; cursor: pointer; }
+.generated-document-remove:hover:not(:disabled) { border-color: #c9a3a3; color: #a03b3b; }
+.generated-document-remove.danger { border-color: #d9a0a0; background: #fbeeee; color: #a03b3b; }
+.generated-document-remove:disabled { opacity: .6; cursor: default; }
+.generated-document-confirm { display: inline-flex; gap: 6px; }
+.generated-document-warning { flex-basis: 100%; color: #a03b3b; font-size: 11px; }
 
 /* The conversation keeps its space when response cards or uploads are added. */
 .agent-chat { position: static; height: auto; max-height: none; min-height: 0; align-self: start; padding-bottom: 14px; }
