@@ -277,6 +277,18 @@ def _render_hwpx_filled(
     from .doc_draft_body import fill_body, verify_body
 
     original = template_path.read_bytes()
+    semantic = [(s['fill_target'], s.get('content', '').strip()) for s in sections
+                if (s.get('fill_target') or {}).get('kind') == 'hancom_location' and s.get('content', '').strip()]
+    if semantic:
+        from .doc_draft_locations import apply_locations
+        versions = {t['version_id'] for t, _ in semantic}
+        if len(versions) != 1 or any((s.get('fill_target') or {}).get('kind') not in (None, 'hancom_location') for s in sections):
+            raise ToolFailure('unavailable', '서로 다른 양식 위치 체계를 섞어 반영할 수 없습니다.')
+        try:
+            content = apply_locations(original, suffix, semantic, versions.pop())
+        except ValueError as exc:
+            raise ToolFailure('unavailable', str(exc)) from exc
+        return content, _draft_section_lines(sections)[1], len(semantic)
     targets = [
         (section["fill_target"], section.get("content", "").strip())
         for section in sections
@@ -325,6 +337,10 @@ def _render_hwpx_filled(
     for ((section_index, table_index), row, column), (text, whole) in slot_edits.items():
         slot_positions.add((section_index, table_index, row, column))
         text = text.replace("\r\n", "\n").replace("\r", "\n")
+        paragraph_counts = by_position[(section_index, table_index)]["structure"].get("paragraph_counts", {})
+        # 한 문단 안의 줄바꿈도 LF로 읽힙니다. 실제 문단 수보다 줄이 많으면
+        # fill_cells가 뒷줄을 버리지 않도록 첫 문단의 명시적 줄바꿈으로 저장합니다.
+        line_breaks = len(text.split("\n")) > paragraph_counts.get(f"{row},{column}", len(text.split("\n")))
         seen.add((section_index, table_index, row, column))
         expected_cells.append(((section_index, table_index, row, column), text))
         cells.append({
@@ -333,7 +349,7 @@ def _render_hwpx_filled(
             "row": row,
             "col": column,
             # 칸 전체 교체는 첫 문단에 줄바꿈(\r)으로, 아니면 문단(\n)을 그대로 둡니다.
-            "text": text.replace("\n", "\r") if whole else text,
+            "text": text.replace("\n", "\r") if whole or line_breaks else text,
         })
     for target, content in targets:
         locator = target.get("source_locator") or {}

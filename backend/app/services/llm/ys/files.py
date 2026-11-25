@@ -71,6 +71,9 @@ def refresh_draft_file(context: AgentContext, draft_id: UUID, revision: int, *, 
             validation = (section.writing_rules or {}).get('draft_validation') or {}
             if validation:
                 metadata = {**metadata, **validation}
+            target = metadata.get('original_fill_target') or metadata.get('fill_target') or {}
+            if target.get('kind') == 'hancom_location' and str(target.get('version_id')) != str(draft.form_version_id):
+                raise ToolFailure('unavailable', '저장된 입력 위치가 신청서 원본 버전과 다릅니다.')
             if section.status == 'user_edited' and metadata.get('original_fill_target'):
                 # 자동 검증에 실패했어도 사용자가 수정한 값은 보존된 원래 위치를 사용합니다.
                 metadata = {**metadata, 'fill_target': metadata['original_fill_target'],
