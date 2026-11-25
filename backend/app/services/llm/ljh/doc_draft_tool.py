@@ -1,4 +1,6 @@
-﻿"""근거 기반 문서 초안 툴의 공개 진입점입니다."""
+"""근거 기반 문서 초안 툴의 공개 진입점입니다."""
+
+from app.services.chat_progress import report_progress
 
 from uuid import UUID
 from contextlib import contextmanager
@@ -32,6 +34,10 @@ log = logging.getLogger(__name__)
 
 @contextmanager
 def _draft_stage(context: AgentContext, stage: str):
+    labels = {"inventory": "첨부 문서 확인 중", "load_form": "문서 구조 분석 중",
+              "extract_fields": "작성 항목 분석 중", "retrieve_evidence": "참고 자료 확인 중",
+              "generate": "초안 내용 생성 중", "persist_draft": "초안 저장 중", "render_file": "문서에 반영 중"}
+    report_progress(labels.get(stage, "문서 처리 중"))
     started = time.perf_counter()
     status = "failed"
     log.info("draft_stage_started request_id=%s stage=%s", context.request_id, stage)

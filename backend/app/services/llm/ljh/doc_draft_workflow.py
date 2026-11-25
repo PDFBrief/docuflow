@@ -1,5 +1,6 @@
 """신청서 선택·분석과 근거 검색을 담당하는 LangGraph 노드입니다."""
 
+from app.services.chat_progress import report_progress
 import json
 import logging
 import re
@@ -3110,6 +3111,7 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
     skipped_fields: dict[int, str] = {}
     batch_number = 0
     while pending_batches:
+        report_progress("초안 항목 생성 중", completed=sum(item is not None for item in generated_by_position.values()), total=len(fields))
         assert llm is not None
         indexes = pending_batches.pop(0)
         batch_number += 1
@@ -3337,6 +3339,7 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
     sections, missing = [], list(state.get("form_extraction_warnings", []))
     narrative_repairs = 0
     for index, (field, item, sources) in enumerate(zip(fields, generated_sections, evidence)):
+        report_progress("생성 내용 검토 중", completed=index, total=len(fields))
         review_items: list[DraftReviewItem] = []
         verification = "not_checked"
         # 근거 검증에서 떨어진 내용: DB에는 남겨 사용자가 확인하게 하고 파일에는 넣지 않습니다.

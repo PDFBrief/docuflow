@@ -1,5 +1,7 @@
 export type ChatInteraction = {
-  type: 'edit_question' | 'edit_result' | 'draft_review'
+  type: 'edit_question' | 'draft_question' | 'edit_result' | 'draft_review'
+  inputMode?: 'choice' | 'text'
+  prompt?: string
   questionId?: string
   kind?: string
   status?: string
@@ -26,4 +28,7 @@ export type ChatHistory = {
   hasMore: boolean
   agentAvailable: boolean
   activeQuestionId: string | null
+  activeQuestion?: ChatMessage | null
 }
+
+export type ChatProgress = { stage: string; status: 'running' | 'completed' | 'failed'; completed?: number | null; total?: number | null }

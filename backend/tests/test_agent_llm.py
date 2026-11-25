@@ -1268,7 +1268,7 @@ class OtherIntentCompatibilityTests(unittest.TestCase):
 
 
 class DraftCreationRoutingTests(unittest.TestCase):
-    def run_draft(self, content, *, intent="draft_create", attachments=(), result=None):
+    def run_draft(self, content, *, intent="draft_create", attachments=(), result=None, selected_form_id=None):
         from unittest.mock import Mock
         from app.services.llm.contracts import AttachedUpload
         from app.services.llm.ljh.doc_draft_models import CreateDraftInput
@@ -1279,7 +1279,7 @@ class DraftCreationRoutingTests(unittest.TestCase):
             for name in attachments
         )
         context = AgentToolLoopTests().context().model_copy(
-            update={"uploaded_attachments": self.attachments}
+            update={"uploaded_attachments": self.attachments, "selected_draft_form_id": selected_form_id}
         )
         self.draft = Mock(return_value=result or ToolResult(
             status="success",
@@ -1308,6 +1308,24 @@ class DraftCreationRoutingTests(unittest.TestCase):
             return AgentLLM("model", "http://localhost:11434", 8192, 0, 5, 512).chat(
                 [AgentMessage(role="user", content=content)], tools=tools
             )
+
+    def test_form_selection_returns_question_with_server_owned_choice_ids(self):
+        doc_a, doc_b = uuid4(), uuid4()
+        answer = self.run_draft("신청서 초안을 만들어줘", result=ToolResult(
+            status="needs_input", data={"form_candidates": [
+                {"name": "a.pdf", "document_id": str(doc_a)},
+                {"name": "b.pdf", "document_id": str(doc_b)},
+            ]}, missing_information=["양식을 선택해 주세요."],
+        ))
+        self.assertEqual(answer.interaction["type"], "draft_question")
+        self.assertEqual(answer.interaction["inputMode"], "choice")
+        self.assertEqual(answer.interaction["choices"][1]["answer"], "2")
+        self.assertEqual(answer.interaction["choices"][1]["documentId"], str(doc_b))
+
+    def test_confirmed_server_selection_is_passed_to_scoped_draft_tool(self):
+        selected = uuid4()
+        self.run_draft("신청서 초안을 만들어줘", selected_form_id=selected)
+        self.assertEqual(self.draft.call_args.args[1].form_document_id, selected)
 
     def test_create_routes_directly_with_verified_attachment_and_original_instruction(self):
         content = "이 파일과 회사 정보를 활용해서 신청서 초안을 완성해보자. 필요한 정보가 없으면 채우지 않아도 돼."

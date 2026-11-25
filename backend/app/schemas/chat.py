@@ -39,3 +39,11 @@ class ChatHistory(BaseModel):
     hasMore: bool = False
     agentAvailable: bool = True
     activeQuestionId: UUID | None = None
+    activeQuestion: ChatMessage | None = None
+
+
+class ChatProgress(BaseModel):
+    stage: str = Field(max_length=200)
+    status: Literal["running", "completed", "failed"] = "running"
+    completed: int | None = Field(default=None, ge=0)
+    total: int | None = Field(default=None, gt=0)

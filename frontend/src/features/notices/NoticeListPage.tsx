@@ -9,6 +9,7 @@ import { Button } from '../../components/common/Button'
 import { Icon } from '../../components/common/Icon'
 import { NoticeCard } from './NoticeCard'
 import { NoticeFilters } from './NoticeFilters'
+import { noticePageNumbers } from './noticeQuery'
 
 type Props = {
   tab: WorkspaceTab
@@ -24,7 +25,7 @@ type Props = {
   filters: Filters
   onChange: (patch: Partial<Filters>) => void
   onToggle: (
-    key: 'category' | 'status' | 'target' | 'fileType',
+    key: 'category' | 'status' | 'target',
     value: string,
   ) => void
   onReset: () => void
@@ -52,9 +53,7 @@ export function NoticeListPage({
   onSave,
 }: Props) {
   const pages = Math.max(1, Math.ceil(total / 20))
-  const shownPages = Array.from({ length: pages }, (_, i) => i + 1).filter(
-    (n) => n <= 4 || n >= pages - 3 || Math.abs(n - page) <= 3,
-  )
+  const shownPages = noticePageNumbers(page, pages)
   const [jumpGap, setJumpGap] = useState<number | null>(null)
   const [jumpPage, setJumpPage] = useState('')
   const [date] = useState(() =>
@@ -76,7 +75,7 @@ export function NoticeListPage({
           </h1>
         </div>
         <span>
-          {date} 기준 · {tab === 'browse' ? '기업마당 API' : '내가 담은 공고'}
+          {date} 기준
         </span>
       </div>
       <NoticeFilters
@@ -105,13 +104,6 @@ export function NoticeListPage({
             </Button>
           )}
         </div>
-        <span>
-          {tab === 'browse' && data
-            ? '저장된 ' +
-              data.scannedCount.toLocaleString() +
-              '건에서 검색 · 매일 14시 갱신'
-            : '준비 목록과 파일은 계정에 저장됩니다'}
-        </span>
       </div>
       <div aria-live="polite" className="sr-only">
         {loading ? '공고를 불러오는 중' : error || '검색 결과 ' + total + '건'}
@@ -119,7 +111,6 @@ export function NoticeListPage({
       {tab === 'browse' && !loading && data?.searchMode === 'text_only' && (
         <p role="status">의미 검색을 준비 중이거나 잠시 사용할 수 없어 텍스트 검색 결과를 표시합니다.</p>
       )}
-      {refreshing && <p role="status">첨부파일 다운로드·OCR·임베딩을 진행 중입니다. 모든 처리가 완료된 공고부터 표시합니다.</p>}
       {error && data && <p role="alert">{error}</p>}
       {error && !data ? (
         <div className="explorer-state" role="alert">
@@ -146,11 +137,7 @@ export function NoticeListPage({
           <Icon name="search" size={32} />
           <h3>조건에 맞는 공고가 없어요</h3>
           <p>
-            {filters.ocrDone
-              ? 'OCR 처리가 완료된 첨부파일이 있는 공고가 없습니다. 완료 필터를 해제해 주세요.'
-              : tab === 'saved'
-                ? '공고 탐색에서 관심 공고를 담거나 필터를 변경해 보세요.'
-                : '첨부파일 다운로드·OCR·임베딩이 완료된 공고만 표시됩니다. 검색어나 필터도 확인해 주세요.'}
+            {tab === 'saved' ? '공고 탐색에서 관심 공고를 담거나 필터를 변경해 보세요.' : '검색어나 필터를 변경해 보세요.'}
           </p>
           <Button className="explorer-button" onClick={onReset}>
             필터 초기화
@@ -247,10 +234,7 @@ export function NoticeListPage({
           )}
         </>
       )}
-      <p className="explorer-footnote">
-        신청 자격과 제출서류는 공고 원문에서 확인하세요. 첨부파일의 OCR 상태는
-        서버 처리 진행에 따라 갱신됩니다.
-      </p>
+
     </>
   )
 }
