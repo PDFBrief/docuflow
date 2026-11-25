@@ -236,6 +236,7 @@ def persist_draft_node(context: AgentContext, result: DraftWorkflowState) -> dic
                     'verification_status': section.get('verification_status'),
                     'original_fill_target': section.get('original_fill_target'),
                     'conflicting_evidence': section.get('conflicting_evidence', []),
+                    'location_contract_version': 1 if (section.get('original_fill_target') or {}).get('kind') == 'hancom_location' else None,
                 }},
                 missing_information=section["missing_information"],
             )

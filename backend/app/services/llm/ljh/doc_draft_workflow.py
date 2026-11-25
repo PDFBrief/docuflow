@@ -502,8 +502,6 @@ def load_selected_form_node(state: DraftWorkflowState) -> dict:
                     )
                 suffix = ".hwpx" if document.name.lower().endswith(".hwpx") else ".hwp"
                 native_tables, skipped = native_form_tables(original, suffix)
-                from .doc_draft_body import body_regions
-                selected_form["body_regions"] = body_regions(original, suffix)
             except (OSError, BadZipFile, ParseError, HwpxError, Hwp5Error, ValueError) as exc:
                 log.exception("draft_native_form_read_failed request_id=%s", context.request_id)
                 raise ToolFailure(
@@ -565,6 +563,28 @@ def load_selected_form_node(state: DraftWorkflowState) -> dict:
                 load_warnings.append(
                     f"원본 구조를 확인하지 못한 한글 표 {skipped}개는 자동 입력에서 제외했습니다."
                 )
+            from .doc_draft_locations import location_inventory
+            locations = location_inventory(original, suffix, str(version.id))
+            table_sources = {(b['source_locator']['section_index'], b['source_locator']['table_index_in_section']): b
+                             for b in form_blocks if b.get('native_block_id')}
+            paragraphs = [b for b in form_blocks if not b.get('native_block_id') and b.get('block_type') != 'table']
+            for location in locations:
+                target = location['target']
+                if target['location_kind'] == 'table_cell':
+                    block = table_sources.get((target['section_index'], target['table_index']))
+                else:
+                    texts = [target['original_text'], *[p['text'] for p in location['context']['nearby_paragraphs']]]
+                    candidates = form_blocks if target['location_kind'] == 'native_field' else paragraphs
+                    block = next((b for text in texts if text.strip() for b in candidates
+                                  if _normalize_text(text) in _normalize_text(b['content'])), None)
+                if block is not None:
+                    location['template_source'] = ToolSource(
+                        document_id=document.id, version_id=version.id,
+                        block_id=None if block.get('native_block_id') else block['block_id'],
+                        native_block_id=block.get('native_block_id'), page_number=block.get('page_number'),
+                        excerpt=target['original_text'][:500], source_type='template',
+                    ).model_dump(mode='json')
+            selected_form['location_targets'] = locations
             if not form_blocks:
                 return {
                     "form_load_status": "failed",
@@ -1167,6 +1187,9 @@ def extract_form_fields_node(state: DraftWorkflowState) -> dict:
         raise ToolFailure("invalid_arguments", "신청서가 먼저 확인되어야 합니다.")
 
     llm = get_agent_llm()
+    if 'location_targets' in selected:
+        from .doc_draft_semantic import extract_locations
+        return extract_locations(state, llm, _draft_model_call)
     # 칸 구조를 아는 표는 코드가 입력 자리를 정합니다(doc_draft_slots). 모델은 나머지만 읽습니다.
     slot_fields, slot_blocks = (
         slot_form_fields(blocks, selected) if form_slots_enabled() else ([], set())
@@ -2977,6 +3000,11 @@ def _generation_error_summary(exc: Exception) -> str:
 
 def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
     """확인된 근거로만 항목 내용을 만들고 검증된 출처를 보존합니다."""
+    if state.get('form_fields') and all(
+        (f.get('fill_target') or {}).get('kind') == 'hancom_location' for f in state['form_fields']
+    ):
+        from .doc_draft_semantic import generate_locations
+        return generate_locations(state, get_agent_llm(), _draft_model_call)
     fields, evidence = state.get("form_fields", []), state.get("field_evidence", [])
     if len(fields) != len(evidence):
         raise ToolFailure(

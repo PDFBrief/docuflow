@@ -78,7 +78,9 @@ def native_form_tables(data: bytes, suffix: str) -> tuple[list[dict], int]:
                     rows = [[_UNWRITABLE] * col_count for _ in range(row_count)]
                     occupied = set()
                     writable = []
+                    editable = []
                     cells = []
+                    paragraph_counts = {}
                     for row in (node for node in table if _name(node) == "tr"):
                         for cell in (node for node in row if _name(node) == "tc"):
                             address = next(node for node in cell if _name(node) == "cellAddr")
@@ -90,6 +92,7 @@ def native_form_tables(data: bytes, suffix: str) -> tuple[list[dict], int]:
                             sub = next((node for node in cell if _name(node) == "subList"), None)
                             paragraphs = [node for node in sub if _name(node) == "p"] if sub is not None else []
                             text = "\n".join(_paragraph_text(p) for p in paragraphs)
+                            paragraph_counts[f"{r},{c}"] = len(paragraphs)
                             safe = sub is not None and bool(paragraphs) and all(
                                 _name(node) in _SAFE_PARAGRAPH_TAGS for node in sub.iter()
                             )
@@ -106,6 +109,8 @@ def native_form_tables(data: bytes, suffix: str) -> tuple[list[dict], int]:
                             })
                             if safe and _is_blank_slot(text):
                                 writable.append([r, c])
+                            if safe:
+                                editable.append([r, c])
                     if len(occupied) != row_count * col_count:
                         raise ValueError("Incomplete table grid")
                     ancestor = parents.get(table)
@@ -150,7 +155,8 @@ def native_form_tables(data: bytes, suffix: str) -> tuple[list[dict], int]:
                                     break
                         title = pick_title(before)
                 # title: 표 위 제목 문단(form_slots가 입력 자리 이름의 첫 단계로 씁니다).
-                structure = {"parent": parent, "cells": cells, "title": title}
+                structure = {"parent": parent, "cells": cells, "title": title,
+                             "paragraph_counts": paragraph_counts, "editable_cells": editable}
                 validated_tables[table_index] = structure
                 tables.append({
                     "section_index": section_index,
