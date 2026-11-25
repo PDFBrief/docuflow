@@ -3,7 +3,7 @@ import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { Button } from '../../components/common/Button'
 import { Icon } from '../../components/common/Icon'
-import { deleteChatTurn, fetchChat, fetchChatProgress, sendChat } from '../../services/chat'
+import { deleteChatTurn, fetchChat, fetchChatProgress, fetchDraftJob, sendChat } from '../../services/chat'
 import type { ChatMessage, ChatProgress } from '../../types/chat'
 import { fetchUploadStatus, uploadDocument } from '../../services/preparations'
 import { DOCUMENT_UPLOAD_ACCEPT, isSupportedUpload } from '../../services/uploadFiles'
@@ -20,6 +20,23 @@ const reviewLabels = {
   evidence: '근거 번호 확인',
   information: '정보 확인',
 } as const
+
+function ProgressBody({ progress, fallback }: { progress: ChatProgress | null; fallback: string }) {
+  const measured = !!progress?.total && progress.completed != null
+  const percent = measured ? Math.min(100, Math.max(0, progress!.completed! / progress!.total! * 100)) : undefined
+  return <div className="chat-pending-body">
+    <strong>{progress?.stage || fallback}</strong>
+    <div className="chat-skeleton" aria-hidden="true"><i /><i /><i /></div>
+    <div className={'chat-progress-track' + (measured ? '' : ' is-indeterminate')}
+      role="progressbar" aria-label={progress?.stage || '작업 진행 상태'} aria-valuemin={0} aria-valuemax={100}
+      aria-valuenow={percent === undefined ? undefined : Math.round(percent)}>
+      <span style={percent === undefined ? undefined : { width: `${percent}%` }} />
+    </div>
+    <small>{measured
+      ? `${progress!.completed} / ${progress!.total}개 처리 · ${Math.round(percent!)}% (현재 단계)`
+      : '처리 중 · 이 단계는 전체 작업량을 계산하고 있습니다.'}</small>
+  </div>
+}
 
 export function AgentChatPanel({ notice, onDocumentsChanged }: { notice: Notice; onDocumentsChanged?: () => void }) {
   const [messages, setMessages] = useState<ChatMessage[]>([])
@@ -56,6 +73,38 @@ export function AgentChatPanel({ notice, onDocumentsChanged }: { notice: Notice;
   const olderController = useRef<AbortController | null>(null)
   const questionMessage = [...messages].reverse().find((message) => message.role === 'assistant' &&
     ['edit_question', 'draft_question'].includes(message.interaction?.type ?? '') && message.interaction?.questionId === activeQuestionId) ?? (activeQuestion?.interaction?.questionId === activeQuestionId ? activeQuestion : null)
+  // A background draft answers with a "draft_job" card; the server replaces that
+  // message with the result when the job ends, so polling stops on its own.
+  const activeJobId = [...messages].reverse().find((message) => message.role === 'assistant'
+    && message.interaction?.type === 'draft_job')?.interaction?.jobId ?? null
+  const [jobProgress, setJobProgress] = useState<{ jobId: string; progress: ChatProgress } | null>(null)
+  useEffect(() => {
+    if (!activeJobId) return
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const poll = async () => {
+      try {
+        const value = await fetchDraftJob(notice.id, activeJobId, controller.signal)
+        if (controller.signal.aborted) return
+        setJobProgress({ jobId: activeJobId, progress: value })
+        if (value.status !== 'running') {
+          const history = await fetchChat(notice.id, controller.signal)
+          if (controller.signal.aborted) return
+          setMessages(history.messages)
+          setActiveQuestionId(history.activeQuestionId ?? null)
+          setActiveQuestion(history.activeQuestion ?? null)
+          setHasMore(history.hasMore)
+          onDocumentsChanged?.()
+          return
+        }
+      } catch {
+        // A temporary polling failure keeps the progress card; the next poll retries.
+      }
+      if (!controller.signal.aborted) timer = setTimeout(() => { void poll() }, 3000)
+    }
+    void poll()
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [notice.id, activeJobId, onDocumentsChanged])
   useEffect(() => {
     const controller = new AbortController()
     fetchChat(notice.id, controller.signal)
@@ -349,6 +398,10 @@ export function AgentChatPanel({ notice, onDocumentsChanged }: { notice: Notice;
                     components={{ a: ({ children, href }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> }}
                   >{message.content}</Markdown></div>
                 : <p>{message.content}</p>}
+              {message.role === 'assistant' && message.interaction?.type === 'draft_job' &&
+                message.interaction.jobId === activeJobId && <div className="chat-draft-job" role="status" aria-label="초안 작성 진행 상태">
+                  <ProgressBody progress={jobProgress?.jobId === activeJobId ? jobProgress.progress : null} fallback="초안 작성 대기 중" />
+                </div>}
               {message.role === 'assistant' && (message.interaction?.type === 'draft_review' || message.interaction?.type === 'draft_edit') &&
                 (message.interaction.downloadUrl || message.interaction.canEditDraft) && <div className="chat-draft-actions">
                   {message.interaction.downloadUrl && <a className="chat-draft-download" href={message.interaction.downloadUrl}>
@@ -385,18 +438,7 @@ export function AgentChatPanel({ notice, onDocumentsChanged }: { notice: Notice;
               {!messages.some(m => m.role === 'user' && m.clientMessageId === submittedRequestId) && <article className="chat-message user"><span className="chat-message-author">나</span><p>{submitted}</p></article>}
               <article className="chat-message assistant chat-pending" role="status" aria-label="답변 생성 중">
                 <span className="chat-message-author">공고 에이전트</span>
-                <div className="chat-pending-body">
-                  <strong>{progress?.stage || '답변 생성 중'}</strong>
-                  <div className="chat-skeleton" aria-hidden="true"><i /><i /><i /></div>
-                  <div className={'chat-progress-track' + (progress?.total && progress.completed != null ? '' : ' is-indeterminate')}
-                    role="progressbar" aria-label={progress?.stage || '작업 진행 상태'} aria-valuemin={0} aria-valuemax={100}
-                    aria-valuenow={progress?.total && progress.completed != null ? Math.round(progress.completed / progress.total * 100) : undefined}>
-                    <span style={progress?.total && progress.completed != null ? { width: `${Math.min(100, Math.max(0, progress.completed / progress.total * 100))}%` } : undefined} />
-                  </div>
-                  <small>{progress?.total && progress.completed != null
-                    ? `${progress.completed} / ${progress.total}개 처리 · ${Math.round(progress.completed / progress.total * 100)}% (현재 단계)`
-                    : '처리 중 · 이 단계는 전체 작업량을 계산하고 있습니다.'}</small>
-                </div>
+                <ProgressBody progress={progress} fallback="답변 생성 중" />
               </article>
             </>}
           </>

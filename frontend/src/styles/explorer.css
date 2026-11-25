@@ -1662,6 +1662,7 @@ a.notice-file-chip:hover {
 @media (max-width: 640px) { .agent-chat .agent-chat-messages { height: 480px; min-height: 480px; } }
 @media (prefers-reduced-motion: reduce) { .chat-skeleton i, .chat-spinner, .chat-pending progress:indeterminate { animation: none; } }
 
+.chat-draft-job { margin-top: 10px; }
 .chat-progress-track { height: 7px; width: 100%; overflow: hidden; background: #dae7de; border-radius: 8px; }
 .chat-progress-track > span { display: block; height: 100%; border-radius: inherit; background: #507f6b; transition: width .3s ease; }
 .chat-progress-track.is-indeterminate > span { width: 35%; animation: chat-progress-travel 1.5s ease-in-out infinite; }

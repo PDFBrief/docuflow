@@ -58,6 +58,11 @@ class AgentState(TypedDict, total=False):
     format_retries: int
     retry_format: bool
     tools_exhausted: bool
+    # Routing: entry/read_server set "next", classify sets "plan", and any node
+    # that already produced the reply sets "finished" so the graph ends there.
+    next: str
+    plan: object
+    finished: bool
 
 
 class DraftReply(str):
@@ -263,6 +268,36 @@ SEARCH_INTENTS = {"company_search", "notice_search"}
 # Intents whose tool returns a finished answer; the model does not rewrite it.
 SERVER_ANSWERED = {"eligibility_check", "submission_checklist"}
 
+# Read-only lookups the server runs itself for a classified intent.
+READ_ROUTES = {
+    "company_search": "search_company_information",
+    "missing_information": "get_missing_company_information",
+    "company_status": "get_company_information_status",
+    "eligibility_check": "get_eligibility_table",
+    "submission_checklist": "get_submission_checklist",
+    "notice_search": "search_notice",
+}
+
+# Graph nodes a classified request can branch to.
+INTENT_NODES = ("draft_edit", "capabilities", "draft_create", "uploaded_edit",
+                "read_server", "conversation", "general")
+
+
+def route_by_intent(intent: str) -> str:
+    """Pick the graph node for a classified intent. Pure: no model, no I/O."""
+    if intent in ("draft_edit", "capabilities"):
+        return intent
+    if intent in ("draft_create", "other"):
+        # "other" covers draft follow-ups; without a draft request it falls through.
+        return "draft_create"
+    if intent == "uploaded_document_edit":
+        return "uploaded_edit"
+    if intent in READ_ROUTES:
+        return "read_server"
+    if intent == "conversation":
+        return "conversation"
+    return "general"
+
 
 class RequestIntent(BaseModel):
     """A bounded intent classification, never arbitrary tool names or arguments."""
@@ -327,6 +362,79 @@ INTENT_PROMPT = (
     "의도나 검색 대상이 불명확하면 conversation을 선택하고 query는 null로 두세요. "
     "특정 예시·회사·문서 양식에 한정하지 말고 현재 요청의 의미로 판단하세요."
 )
+
+
+def draft_result_reply(result: ToolResult, request_id, instruction: str):
+    """Chat text and card for a finished draft tool result.
+
+    Shared by the inline path and the background draft worker, so both turns
+    end with the same message and the same question/review card.
+    """
+    if result.status == "error":
+        assert result.error is not None
+        answer = result.error.message
+        interaction = None
+    else:
+        lines = []
+        interaction = None
+        if result.data.get("draft_id"):
+            lines.append("신청서 초안을 저장했습니다.")
+            download_url = result.data.get("download_url")
+            if not download_url:
+                lines.append(
+                    result.data.get("file_warning")
+                    or "초안 파일은 생성하지 못했습니다."
+                )
+            interaction = {
+                "type": "draft_review",
+                "_draft_id": str(result.data["draft_id"]),
+                "draftTitle": result.data.get("title"),
+                "downloadUrl": download_url,
+                "groups": [],
+            }
+            if result.missing_information:
+                from app.services.llm.ljh.doc_draft_tool import _review_groups
+
+                lines.append("일부 내용을 확인해야 합니다. 아래에서 상세 내역을 확인해 주세요.")
+                interaction["groups"] = _review_groups(
+                    result.data.get("sections", []),
+                    result.missing_information,
+                    result.data.get("file_warning"),
+                )
+        else:
+            warning_count = result.data.get("form_analysis_warning_count", 0)
+            if warning_count and warning_count <= len(result.missing_information):
+                from app.services.llm.ljh.doc_draft_tool import _review_groups
+
+                lines.extend(result.missing_information[:-warning_count])
+                lines.append("신청서 분석 상세 내역을 아래에서 확인해 주세요.")
+                interaction = {
+                    "type": "draft_review",
+                    "groups": _review_groups(
+                        [], result.missing_information[-warning_count:], None
+                    ),
+                }
+            else:
+                lines.extend(result.missing_information)
+        candidates = result.data.get("form_candidates", [])
+        if candidates and not result.data.get("draft_id"):
+            lines.extend(f"- {candidate['name']}" for candidate in candidates)
+        if candidates and all(candidate.get("document_id") for candidate in candidates) and not result.data.get("draft_id"):
+            from uuid import uuid5, UUID
+            interaction = {
+                "type": "draft_question", "inputMode": "choice",
+                "questionId": str(uuid5(UUID(str(request_id)), "draft-form")),
+                "prompt": "초안을 작성할 신청서 양식을 선택해 주세요.",
+                "instruction": instruction,
+                "choices": [{"label": candidate["name"], "answer": str(index + 1),
+                             "documentId": str(candidate["document_id"])}
+                            for index, candidate in enumerate(candidates)],
+            }
+            lines.append(interaction["prompt"])
+        answer = (
+            "\n\n".join(lines) or "초안 생성 결과를 확인하지 못했습니다."
+        )
+    return answer, interaction
 
 
 @dataclass(frozen=True)
@@ -456,33 +564,6 @@ class AgentLLM:
             history_messages=len(messages),
             question_preview=messages[-1].content[:200],
         )
-        if registry.keys() & {
-            "replace_uploaded_document_text",
-            "edit_draft",
-            "create_document_draft",
-        }:
-            from app.services.llm.ys.uploaded_schemas import (
-                non_editing_reason,
-                non_editing_response,
-            )
-
-            reason = non_editing_reason(messages[-1].content)
-            if dialogue and upload_tool.context.reply_to_question_id:
-                # Question-card replies validate cancellation and their exact
-                # requested slot; normal messages retain the existing route.
-                reason = None
-            if reason:
-                answer = non_editing_response(reason)
-                diagnostic("agent_write_blocked", request_id=request_id, reason=reason)
-                diagnostic(
-                    "agent_finished",
-                    request_id=request_id,
-                    calls_used=0,
-                    model_requests=0,
-                    answer_characters=len(answer),
-                    workflow="non_executing",
-                )
-                return answer
         model_requests = 0
         async with httpx.AsyncClient(
             base_url=self.base_url, timeout=self.timeout, trust_env=False
@@ -750,11 +831,6 @@ class AgentLLM:
                     raise ValueError("Incomplete edit dialogue answer")
                 return response.get("content", "")
 
-            if dialogue and upload_tool.context.reply_to_question_id:
-                from app.services.llm.ys.edit_dialogue import handle_followup
-
-                return await handle_followup(dialogue, messages[-1].content, edit_json)
-
             async def run_draft_edit():
                 from app.services.llm.ys.draft_requests import edit_requested_draft
 
@@ -766,24 +842,72 @@ class AgentLLM:
                 )
                 return DraftReply(answer, interaction) if interaction else answer
 
-            if selected_draft:
-                diagnostic("agent_intent", request_id=request_id, intent="draft_edit", selected=True)
-                return await run_draft_edit()
-            start_node = "call_model"
-            read_routes = {
-                "company_search": "search_company_information",
-                "missing_information": "get_missing_company_information",
-                "company_status": "get_company_information_status",
-                "eligibility_check": "get_eligibility_table",
-                "submission_checklist": "get_submission_checklist",
-                "notice_search": "search_notice",
-            }
-            if not greeting and (
+            read_routes = READ_ROUTES
+            routing_tools = not greeting and (
                 any(name in registry for name in read_routes.values())
                 or "replace_uploaded_document_text" in registry
                 or "create_document_draft" in registry
                 or (draft_edit_tool and "get_draft" in registry)
-            ):
+            )
+
+            def prune_tools(*names):
+                # Write tools are offered only on their explicit routes.
+                for name in names:
+                    if name in registry:
+                        registry.pop(name)
+                        request["tools"] = [tool.definition() for tool in registry.values()]
+
+            def finished(answer):
+                return {"answer": answer, "finished": True}
+
+            # ---- Graph nodes. Each branch of the former if-chain is one node; the
+            # edges below decide which one runs. Server code, not the model, picks
+            # every write tool and its arguments.
+            async def entry(state: AgentState) -> dict:
+                """Server-side checks that settle the route before any model call."""
+                if registry.keys() & {
+                    "replace_uploaded_document_text",
+                    "edit_draft",
+                    "create_document_draft",
+                }:
+                    from app.services.llm.ys.uploaded_schemas import (
+                        non_editing_reason,
+                        non_editing_response,
+                    )
+
+                    reason = non_editing_reason(messages[-1].content)
+                    if dialogue and upload_tool.context.reply_to_question_id:
+                        # Question-card replies validate cancellation and their exact
+                        # requested slot; normal messages retain the existing route.
+                        reason = None
+                    if reason:
+                        answer = non_editing_response(reason)
+                        diagnostic("agent_write_blocked", request_id=request_id, reason=reason)
+                        diagnostic(
+                            "agent_finished",
+                            request_id=request_id,
+                            calls_used=0,
+                            model_requests=0,
+                            answer_characters=len(answer),
+                            workflow="non_executing",
+                        )
+                        return finished(answer)
+                if dialogue and upload_tool.context.reply_to_question_id:
+                    return {"next": "edit_followup"}
+                if selected_draft:
+                    diagnostic("agent_intent", request_id=request_id, intent="draft_edit", selected=True)
+                    return {"next": "draft_edit"}
+                return {"next": "classify" if routing_tools else "call_model"}
+
+            async def edit_followup(state: AgentState) -> dict:
+                from app.services.llm.ys.edit_dialogue import handle_followup
+
+                return finished(await handle_followup(dialogue, messages[-1].content, edit_json))
+
+            async def draft_edit(state: AgentState) -> dict:
+                return finished(await run_draft_edit())
+
+            async def classify_body():
                 draft_note = (
                     "\n서버가 이 대화에서 앞서 작성한 초안을 확인했습니다. 사용자가 그 초안을 이어서 수정하는지 판단하세요."
                     if draft_edit_tool and draft_edit_tool.context.recent_draft_id else ""
@@ -843,15 +967,21 @@ class AgentLLM:
                     intent=plan.intent,
                     query=plan.query,
                 )
-                if plan.intent == "draft_edit":
-                    return await run_draft_edit()
-                if plan.intent == "capabilities":
-                    # Answered from the registered tools: nothing for the model to invent.
-                    answer = capability_answer(registry)
-                    diagnostic("agent_finished", request_id=request_id, calls_used=0,
-                               model_requests=model_requests, answer_characters=len(answer),
-                               workflow="capabilities")
-                    return answer
+                return plan
+
+            async def classify(state: AgentState) -> dict:
+                plan = await classify_body()
+                return finished(plan) if isinstance(plan, str) else {"plan": plan}
+
+            async def capabilities(state: AgentState) -> dict:
+                # Answered from the registered tools: nothing for the model to invent.
+                answer = capability_answer(registry)
+                diagnostic("agent_finished", request_id=request_id, calls_used=0,
+                           model_requests=model_requests, answer_characters=len(answer),
+                           workflow="capabilities")
+                return finished(answer)
+
+            async def draft_create_body(plan):
                 content = messages[-1].content
                 unquoted = re.sub(
                     r"'[^'\n]*'|\"[^\"\n]*\"|‘[^’\n]*’|“[^”\n]*”|`[^`\n]*`",
@@ -912,326 +1042,312 @@ class AgentLLM:
                     arguments = CreateDraftInput(
                         instruction=content, form_document_id=form_id
                     )
-                    result = ToolResult.model_validate_json(
-                        await tool.aexecute(arguments)
-                    )
-                    if result.status == "error":
-                        assert result.error is not None
-                        answer = result.error.message
-                        interaction = None
-                    else:
-                        lines = []
-                        interaction = None
-                        if result.data.get("draft_id"):
-                            lines.append("신청서 초안을 저장했습니다.")
-                            download_url = result.data.get("download_url")
-                            if not download_url:
-                                lines.append(
-                                    result.data.get("file_warning")
-                                    or "초안 파일은 생성하지 못했습니다."
-                                )
-                            interaction = {
-                                "type": "draft_review",
-                                "_draft_id": str(result.data["draft_id"]),
-                                "draftTitle": result.data.get("title"),
-                                "downloadUrl": download_url,
-                                "groups": [],
-                            }
-                            if result.missing_information:
-                                from app.services.llm.ljh.doc_draft_tool import _review_groups
+                    if tool.context.background_drafts:
+                        # Drafting takes minutes to hours: queue it for the draft worker and
+                        # answer now. The worker replaces this reply with the result.
+                        from app.services.llm.draft_jobs import submit_draft_job
 
-                                lines.append("일부 내용을 확인해야 합니다. 아래에서 상세 내역을 확인해 주세요.")
-                                interaction["groups"] = _review_groups(
-                                    result.data.get("sections", []),
-                                    result.missing_information,
-                                    result.data.get("file_warning"),
-                                )
-                        else:
-                            warning_count = result.data.get("form_analysis_warning_count", 0)
-                            if warning_count and warning_count <= len(result.missing_information):
-                                from app.services.llm.ljh.doc_draft_tool import _review_groups
-
-                                lines.extend(result.missing_information[:-warning_count])
-                                lines.append("신청서 분석 상세 내역을 아래에서 확인해 주세요.")
-                                interaction = {
-                                    "type": "draft_review",
-                                    "groups": _review_groups(
-                                        [], result.missing_information[-warning_count:], None
-                                    ),
-                                }
-                            else:
-                                lines.extend(result.missing_information)
-                        candidates = result.data.get("form_candidates", [])
-                        if candidates and not result.data.get("draft_id"):
-                            lines.extend(f"- {candidate['name']}" for candidate in candidates)
-                        if candidates and all(candidate.get("document_id") for candidate in candidates) and not result.data.get("draft_id"):
-                            from uuid import uuid5, UUID
-                            interaction = {
-                                "type": "draft_question", "inputMode": "choice",
-                                "questionId": str(uuid5(UUID(str(tool.context.request_id)), "draft-form")),
-                                "prompt": "초안을 작성할 신청서 양식을 선택해 주세요.",
-                                "instruction": content,
-                                "choices": [{"label": candidate["name"], "answer": str(index + 1),
-                                             "documentId": str(candidate["document_id"])}
-                                            for index, candidate in enumerate(candidates)],
-                            }
-                            lines.append(interaction["prompt"])
-                        answer = (
-                            "\n\n".join(lines) or "초안 생성 결과를 확인하지 못했습니다."
+                        answer, interaction = await asyncio.to_thread(
+                            submit_draft_job, tool.context, arguments
                         )
+                        workflow = "draft_create_queued"
+                    else:
+                        result = ToolResult.model_validate_json(
+                            await tool.aexecute(arguments)
+                        )
+                        answer, interaction = draft_result_reply(
+                            result, tool.context.request_id, content
+                        )
+                        workflow = "draft_create"
                     diagnostic(
                         "agent_finished",
                         request_id=request_id,
                         calls_used=1,
                         model_requests=model_requests,
                         answer_characters=len(answer),
-                        workflow="draft_create",
+                        workflow=workflow,
                     )
                     return DraftReply(answer, interaction) if interaction else answer
                 if plan.intent == "draft_create":
                     return "초안 생성 요청을 확인하지 못했습니다. 작성할 신청서와 함께 다시 요청해 주세요."
-                if "create_document_draft" in registry:
-                    registry.pop("create_document_draft")
-                    request["tools"] = [tool.definition() for tool in registry.values()]
-                if plan.intent == "uploaded_document_edit":
-                    if dialogue is not None:
-                        from app.services.llm.ys.edit_dialogue_schemas import (
-                            PartialEditPlan,
-                            PARTIAL_PROMPT,
-                            validated_initial,
-                        )
 
-                        try:
-                            fragment = PartialEditPlan.model_validate_json(
-                                await edit_json(
-                                    PARTIAL_PROMPT + attachment_note,
-                                    messages[-1].content,
-                                    PartialEditPlan,
-                                    "uploaded_edit_plan",
-                                ),
-                                strict=True,
-                            )
-                            partial = validated_initial(
-                                fragment, messages[-1].content, attachment_names
-                            )
-                        except (ValidationError, ValueError, TypeError) as error:
-                            return "수정할 파일·항목·변경 값을 확인하지 못했습니다. 예: 회사소개서.pdf 대표자를 집게사장으로 바꿔줘."
-                        return await asyncio.to_thread(
-                            dialogue.start, partial, messages[-1].content
-                        )
-                    from app.services.llm.ys.uploaded_schemas import (
-                        ReplaceUploadedTextInput,
-                        validate_current_request,
-                    )
-                    from app.services.llm.ys.uploaded_documents import (
-                        format_edit_result,
+            async def draft_create(state: AgentState) -> dict:
+                answer = await draft_create_body(state["plan"])
+                # "other" without an explicit draft request continues as a general answer.
+                return {} if answer is None else finished(answer)
+
+            async def uploaded_edit_body(plan):
+                if dialogue is not None:
+                    from app.services.llm.ys.edit_dialogue_schemas import (
+                        PartialEditPlan,
+                        PARTIAL_PROMPT,
+                        validated_initial,
                     )
 
-                    tool = registry.get("replace_uploaded_document_text")
-                    if tool is None:
-                        return (
-                            "업로드 문서 수정 도구가 제공되지 않아 변경하지 못했습니다."
-                        )
-                    from app.services.llm.chat_attachments import (
-                        mentioned_attachment_names,
-                    )
-
-                    named_attachments = mentioned_attachment_names(
-                        messages[-1].content, attachment_names
-                    )
-                    if len(attachment_names) > 1 and not named_attachments:
-                        return "첨부파일이 여러 종류입니다. 수정할 파일명을 함께 적어 주세요: " + ", ".join(
-                            attachment_names
-                        )
-                    edit_schema = ReplaceUploadedTextInput.model_json_schema()
-                    edit_schema["required"] = list(edit_schema["properties"])
-                    if attachment_names:
-                        edit_schema["properties"]["filename"]["enum"] = (
-                            named_attachments or attachment_names
-                        )
-                    edit_payload = {
-                        **request,
-                        "messages": [
-                            {
-                                "role": "system",
-                                "content": (
-                                    "현재 사용자 메시지에서 업로드 문서의 문자열 교체 인자를 JSON으로 추출하세요. "
-                                    "filename, original_text, replacement_text는 현재 메시지의 문자열을 그대로 사용하세요. "
-                                    "original_text는 기존 값만, replacement_text는 새 값만 넣고 항목명·조사를 붙이지 마세요. "
-                                    "기존 값을 말하지 않고 항목을 새 값으로 지정하는 요청이면 original_text는 반드시 null입니다. "
-                                    "대표자란의 '란'은 항목명을 꾸미는 말이며 기존 값이 아닙니다. "
-                                    "항목명이 지정되면 field_hint에 그대로 넣고, 지정된 페이지가 없으면 page_number는 null입니다. "
-                                    "항목의 아래나 오른쪽 칸을 지정한 경우 방향은 field_hint에 포함하지 마세요. field_direction은 서버가 확인하므로 null입니다. "
-                                    "예: '서류.pdf에서 담당자란을 김철수에서 박민수로 바꿔줘'는 "
-                                    "filename='서류.pdf', original_text='김철수', replacement_text='박민수', "
-                                    "field_hint='담당자', page_number=null입니다. 항목명이 없으면 field_hint는 빈 문자열입니다. "
-                                    "예: '서류.pdf 담당자란을 박민수로 바꿔줘'는 original_text=null, "
-                                    "replacement_text='박민수', field_hint='담당자'입니다. "
-                                    "과거 대화의 파일명·이름·문서 ID를 가져오거나 누락된 값을 추측하지 마세요. "
-                                    "첨부파일 목록이 있으면 파일명은 해당 목록에서만 선택하세요. 사용자가 파일명을 생략하고 목록이 한 종류이면 그 파일명을 사용하세요. "
-                                    "첨부파일 목록이 없으면 현재 공고의 준비 폴더 안에서 같은 파일명 문서는 모두 수정하므로 선택 질문을 하지 마세요."
-                                )
-                                + attachment_note,
-                            },
-                            messages[-1].model_dump(),
-                        ],
-                        "format": edit_schema,
-                    }
-                    edit_payload.pop("tools", None)
-                    data, message, calls = await request_model(
-                        edit_payload, "uploaded_edit_plan", initial_state
-                    )
                     try:
-                        if calls or data.get("done_reason") == "length":
-                            raise ValueError("Incomplete upload edit plan")
-                        edit = ReplaceUploadedTextInput.model_validate_json(
-                            message.get("content", ""), strict=True
+                        fragment = PartialEditPlan.model_validate_json(
+                            await edit_json(
+                                PARTIAL_PROMPT + attachment_note,
+                                messages[-1].content,
+                                PartialEditPlan,
+                                "uploaded_edit_plan",
+                            ),
+                            strict=True,
                         )
-                    except (ValidationError, ValueError, TypeError):
-                        return "파일명과 수정할 항목·새 값, 또는 변경 전·후 문자열을 정확히 적어 주세요."
-                    try:
-                        edit = validate_current_request(
-                            edit,
-                            messages[-1].content,
-                            attachment_filenames=attachment_names,
+                        partial = validated_initial(
+                            fragment, messages[-1].content, attachment_names
                         )
-                    except ValueError as error:
-                        return str(error)
-                    if edit.page_number and not re.search(
-                        rf"(?<!\d){edit.page_number}\s*(?:페이지|쪽)|(?:페이지|쪽)\s*{edit.page_number}(?!\d)",
-                        messages[-1].content,
-                    ):
-                        return "수정할 페이지 번호를 현재 요청에서 확인하지 못했습니다. 페이지를 지정하거나 전체 페이지로 요청해 주세요."
-                    # Execute on the server; the model cannot skip lookup, invent IDs,
-                    # or substitute a selection question for this batch operation.
-                    diagnostic(
-                        "uploaded_edit_validated",
-                        request_id=request_id,
-                        operation=(
-                            "set_field"
-                            if edit.original_text is None
-                            else "replace_text"
-                        ),
-                        arguments=diagnostic_arguments(edit.model_dump()),
+                    except (ValidationError, ValueError, TypeError) as error:
+                        return "수정할 파일·항목·변경 값을 확인하지 못했습니다. 예: 회사소개서.pdf 대표자를 집게사장으로 바꿔줘."
+                    return await asyncio.to_thread(
+                        dialogue.start, partial, messages[-1].content
                     )
-                    result = ToolResult.model_validate_json(await tool.aexecute(edit))
-                    answer = format_edit_result(result)
-                    diagnostic(
-                        "agent_finished",
-                        request_id=request_id,
-                        calls_used=1,
-                        model_requests=model_requests,
-                        answer_characters=len(answer),
-                        workflow="uploaded_document_edit",
+                from app.services.llm.ys.uploaded_schemas import (
+                    ReplaceUploadedTextInput,
+                    validate_current_request,
+                )
+                from app.services.llm.ys.uploaded_documents import (
+                    format_edit_result,
+                )
+
+                tool = registry.get("replace_uploaded_document_text")
+                if tool is None:
+                    return (
+                        "업로드 문서 수정 도구가 제공되지 않아 변경하지 못했습니다."
                     )
-                    return answer
-                # Upload writes are available only on the explicit edit route.
-                if "replace_uploaded_document_text" in registry:
-                    registry.pop("replace_uploaded_document_text")
-                    request["tools"] = [tool.definition() for tool in registry.values()]
-                if plan.intent in read_routes:
-                    name = read_routes[plan.intent]
-                    if name not in registry:
-                        return "해당 정보를 조회할 도구가 제공되지 않아 확인하지 못했습니다."
-                    if plan.intent in SERVER_ANSWERED:
-                        # A table is written from its data; the model would only retell it, and
-                        # mixes up its columns doing so.
-                        tool = registry[name]
-                        # The question narrows the table to the items it names, if any.
-                        focus = ({"focus": messages[-1].content[:500]}
-                                 if "focus" in tool.input_model.model_fields else {})
-                        raw = await tool.aexecute(tool.input_model(**focus))
-                        result = ToolResult.model_validate_json(raw)
-                        answer = result.data.get("answer_for_user") if result.status == "success" else None
-                        if isinstance(answer, str) and answer.strip():
-                            diagnostic(
-                                "agent_finished",
-                                request_id=request_id,
-                                calls_used=1,
-                                model_requests=model_requests,
-                                answer_characters=len(answer),
-                                workflow=plan.intent,
-                            )
-                            return answer
-                    # Exclude stale assistant claims from the evidence-bearing turn.
-                    initial_state["messages"] = [
-                        request["messages"][0],
-                        messages[-1].model_dump(),
-                    ]
-                    if plan.intent in SERVER_ANSWERED:
-                        # No finished answer (an error or an old tool): the model explains this
-                        # result instead of running the tool a second time.
-                        initial_state["messages"] += [
-                            {"role": "assistant", "content": "",
-                             "tool_calls": [{"function": {"name": name, "arguments": {}}}]},
-                            {"role": "tool", "tool_name": name, "content": raw},
-                        ]
-                        initial_state["calls_used"] = 1
-                        start_node = "call_model"
-                    else:
-                        initial_state["response"] = {
-                            "role": "assistant",
-                            "content": "",
-                            "tool_calls": [
-                                {
-                                    "function": {
-                                        "name": name,
-                                        "arguments": (
-                                            {"query": plan.query}
-                                            if plan.intent in SEARCH_INTENTS
-                                            else {}
-                                        ),
-                                    }
-                                }
-                            ],
-                        }
-                        start_node = "execute_tools"
-                elif plan.intent == "conversation":
-                    # Corrections/confusion are conversation, not fresh document searches.
-                    registry = {}
-                    request.pop("tools", None)
-                    initial_state["messages"] = [
+                from app.services.llm.chat_attachments import (
+                    mentioned_attachment_names,
+                )
+
+                named_attachments = mentioned_attachment_names(
+                    messages[-1].content, attachment_names
+                )
+                if len(attachment_names) > 1 and not named_attachments:
+                    return "첨부파일이 여러 종류입니다. 수정할 파일명을 함께 적어 주세요: " + ", ".join(
+                        attachment_names
+                    )
+                edit_schema = ReplaceUploadedTextInput.model_json_schema()
+                edit_schema["required"] = list(edit_schema["properties"])
+                if attachment_names:
+                    edit_schema["properties"]["filename"]["enum"] = (
+                        named_attachments or attachment_names
+                    )
+                edit_payload = {
+                    **request,
+                    "messages": [
                         {
                             "role": "system",
                             "content": (
-                                "한국어로 현재 사용자 발언에 직접 짧게 답하세요. 자료 요약·검색을 하지 마세요. "
-                                "답변을 정정하거나 당혹감을 표현했는데 새 의도가 명확하지 않다면 "
-                                "무엇을 잘못 이해했는지 짧게 확인하세요. DB 상태를 추측하지 마세요."
-                                + DOCUMENT_NAMING_RULES
-                            ),
+                                "현재 사용자 메시지에서 업로드 문서의 문자열 교체 인자를 JSON으로 추출하세요. "
+                                "filename, original_text, replacement_text는 현재 메시지의 문자열을 그대로 사용하세요. "
+                                "original_text는 기존 값만, replacement_text는 새 값만 넣고 항목명·조사를 붙이지 마세요. "
+                                "기존 값을 말하지 않고 항목을 새 값으로 지정하는 요청이면 original_text는 반드시 null입니다. "
+                                "대표자란의 '란'은 항목명을 꾸미는 말이며 기존 값이 아닙니다. "
+                                "항목명이 지정되면 field_hint에 그대로 넣고, 지정된 페이지가 없으면 page_number는 null입니다. "
+                                "항목의 아래나 오른쪽 칸을 지정한 경우 방향은 field_hint에 포함하지 마세요. field_direction은 서버가 확인하므로 null입니다. "
+                                "예: '서류.pdf에서 담당자란을 김철수에서 박민수로 바꿔줘'는 "
+                                "filename='서류.pdf', original_text='김철수', replacement_text='박민수', "
+                                "field_hint='담당자', page_number=null입니다. 항목명이 없으면 field_hint는 빈 문자열입니다. "
+                                "예: '서류.pdf 담당자란을 박민수로 바꿔줘'는 original_text=null, "
+                                "replacement_text='박민수', field_hint='담당자'입니다. "
+                                "과거 대화의 파일명·이름·문서 ID를 가져오거나 누락된 값을 추측하지 마세요. "
+                                "첨부파일 목록이 있으면 파일명은 해당 목록에서만 선택하세요. 사용자가 파일명을 생략하고 목록이 한 종류이면 그 파일명을 사용하세요. "
+                                "첨부파일 목록이 없으면 현재 공고의 준비 폴더 안에서 같은 파일명 문서는 모두 수정하므로 선택 질문을 하지 마세요."
+                            )
+                            + attachment_note,
                         },
                         messages[-1].model_dump(),
-                    ]
-
-            graph = (
-                StateGraph(AgentState)
-                .add_node("call_model", call_model)
-                .add_node("execute_tools", execute_tools)
-                .add_edge(START, start_node)
-                .add_conditional_edges(
-                    "call_model",
-                    route_after_model,
-                    {
-                        "tools": "execute_tools",
-                        "done": END,
-                        "retry": "call_model",
-                    },
+                    ],
+                    "format": edit_schema,
+                }
+                edit_payload.pop("tools", None)
+                data, message, calls = await request_model(
+                    edit_payload, "uploaded_edit_plan", initial_state
                 )
-                .add_edge("execute_tools", "call_model")
-                .compile()
-            )
-            result = await graph.ainvoke(
+                try:
+                    if calls or data.get("done_reason") == "length":
+                        raise ValueError("Incomplete upload edit plan")
+                    edit = ReplaceUploadedTextInput.model_validate_json(
+                        message.get("content", ""), strict=True
+                    )
+                except (ValidationError, ValueError, TypeError):
+                    return "파일명과 수정할 항목·새 값, 또는 변경 전·후 문자열을 정확히 적어 주세요."
+                try:
+                    edit = validate_current_request(
+                        edit,
+                        messages[-1].content,
+                        attachment_filenames=attachment_names,
+                    )
+                except ValueError as error:
+                    return str(error)
+                if edit.page_number and not re.search(
+                    rf"(?<!\d){edit.page_number}\s*(?:페이지|쪽)|(?:페이지|쪽)\s*{edit.page_number}(?!\d)",
+                    messages[-1].content,
+                ):
+                    return "수정할 페이지 번호를 현재 요청에서 확인하지 못했습니다. 페이지를 지정하거나 전체 페이지로 요청해 주세요."
+                # Execute on the server; the model cannot skip lookup, invent IDs,
+                # or substitute a selection question for this batch operation.
+                diagnostic(
+                    "uploaded_edit_validated",
+                    request_id=request_id,
+                    operation=(
+                        "set_field"
+                        if edit.original_text is None
+                        else "replace_text"
+                    ),
+                    arguments=diagnostic_arguments(edit.model_dump()),
+                )
+                result = ToolResult.model_validate_json(await tool.aexecute(edit))
+                answer = format_edit_result(result)
+                diagnostic(
+                    "agent_finished",
+                    request_id=request_id,
+                    calls_used=1,
+                    model_requests=model_requests,
+                    answer_characters=len(answer),
+                    workflow="uploaded_document_edit",
+                )
+                return answer
+
+            async def uploaded_edit(state: AgentState) -> dict:
+                prune_tools("create_document_draft")
+                return finished(await uploaded_edit_body(state["plan"]))
+
+            async def read_server_body(plan, update):
+                name = read_routes[plan.intent]
+                if name not in registry:
+                    return "해당 정보를 조회할 도구가 제공되지 않아 확인하지 못했습니다."
+                if plan.intent in SERVER_ANSWERED:
+                    # A table is written from its data; the model would only retell it, and
+                    # mixes up its columns doing so.
+                    tool = registry[name]
+                    # The question narrows the table to the items it names, if any.
+                    focus = ({"focus": messages[-1].content[:500]}
+                             if "focus" in tool.input_model.model_fields else {})
+                    raw = await tool.aexecute(tool.input_model(**focus))
+                    result = ToolResult.model_validate_json(raw)
+                    answer = result.data.get("answer_for_user") if result.status == "success" else None
+                    if isinstance(answer, str) and answer.strip():
+                        diagnostic(
+                            "agent_finished",
+                            request_id=request_id,
+                            calls_used=1,
+                            model_requests=model_requests,
+                            answer_characters=len(answer),
+                            workflow=plan.intent,
+                        )
+                        return answer
+                # Exclude stale assistant claims from the evidence-bearing turn.
+                update["messages"] = [
+                    request["messages"][0],
+                    messages[-1].model_dump(),
+                ]
+                if plan.intent in SERVER_ANSWERED:
+                    # No finished answer (an error or an old tool): the model explains this
+                    # result instead of running the tool a second time.
+                    update["messages"] += [
+                        {"role": "assistant", "content": "",
+                         "tool_calls": [{"function": {"name": name, "arguments": {}}}]},
+                        {"role": "tool", "tool_name": name, "content": raw},
+                    ]
+                    update["calls_used"] = 1
+                    update["next"] = "call_model"
+                else:
+                    update["response"] = {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "function": {
+                                    "name": name,
+                                    "arguments": (
+                                        {"query": plan.query}
+                                        if plan.intent in SEARCH_INTENTS
+                                        else {}
+                                    ),
+                                }
+                            }
+                        ],
+                    }
+                    update["next"] = "execute_tools"
+
+            async def read_server(state: AgentState) -> dict:
+                prune_tools("create_document_draft", "replace_uploaded_document_text")
+                update = {}
+                answer = await read_server_body(state["plan"], update)
+                return update if answer is None else finished(answer)
+
+            async def conversation(state: AgentState) -> dict:
+                prune_tools("create_document_draft", "replace_uploaded_document_text")
+                # Corrections/confusion are conversation, not fresh document searches.
+                registry.clear()
+                request.pop("tools", None)
+                return {"messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "한국어로 현재 사용자 발언에 직접 짧게 답하세요. 자료 요약·검색을 하지 마세요. "
+                            "답변을 정정하거나 당혹감을 표현했는데 새 의도가 명확하지 않다면 "
+                            "무엇을 잘못 이해했는지 짧게 확인하세요. DB 상태를 추측하지 마세요."
+                            + DOCUMENT_NAMING_RULES
+                        ),
+                    },
+                    messages[-1].model_dump(),
+                ]}
+
+            async def general(state: AgentState) -> dict:
+                prune_tools("create_document_draft", "replace_uploaded_document_text")
+                return {}
+
+            def route_entry(state: AgentState) -> str:
+                return "end" if state.get("finished") else state["next"]
+
+            def route_after_classify(state: AgentState) -> str:
+                return "end" if state.get("finished") else route_by_intent(state["plan"].intent)
+
+            graph = StateGraph(AgentState)
+            for name, node in (
+                ("entry", entry), ("edit_followup", edit_followup), ("draft_edit", draft_edit),
+                ("classify", classify), ("capabilities", capabilities), ("draft_create", draft_create),
+                ("uploaded_edit", uploaded_edit), ("read_server", read_server),
+                ("conversation", conversation), ("general", general),
+                ("call_model", call_model), ("execute_tools", execute_tools),
+            ):
+                graph.add_node(name, node)
+            graph.add_edge(START, "entry")
+            graph.add_conditional_edges("entry", route_entry, {
+                "end": END, "edit_followup": "edit_followup", "draft_edit": "draft_edit",
+                "classify": "classify", "call_model": "call_model",
+            })
+            graph.add_conditional_edges("classify", route_after_classify,
+                                        {"end": END, **{name: name for name in INTENT_NODES}})
+            for name in ("edit_followup", "draft_edit", "capabilities", "uploaded_edit"):
+                graph.add_edge(name, END)
+            graph.add_conditional_edges("draft_create", lambda state: "end" if state.get("finished") else "general",
+                                        {"end": END, "general": "general"})
+            graph.add_conditional_edges("read_server", route_entry, {
+                "end": END, "call_model": "call_model", "execute_tools": "execute_tools",
+            })
+            graph.add_edge("conversation", "call_model")
+            graph.add_edge("general", "call_model")
+            graph.add_conditional_edges("call_model", route_after_model, {
+                "tools": "execute_tools", "done": END, "retry": "call_model",
+            })
+            graph.add_edge("execute_tools", "call_model")
+            result = await graph.compile().ainvoke(
                 initial_state,
-                # Each lookup is two steps; the limit note and the final answer add two more.
-                config={"recursion_limit": max_tool_calls * 2 + 6},
+                # Each lookup is two steps; the limit note and the final answer add two more,
+                # and entry/classify/branch nodes add up to four before the loop.
+                config={"recursion_limit": max_tool_calls * 2 + 10},
             )
-            diagnostic(
-                "agent_finished",
-                request_id=request_id,
-                calls_used=result.get("calls_used", 0),
-                model_requests=model_requests,
-                answer_characters=len(result["answer"]),
-            )
+            if not result.get("finished"):
+                diagnostic(
+                    "agent_finished",
+                    request_id=request_id,
+                    calls_used=result.get("calls_used", 0),
+                    model_requests=model_requests,
+                    answer_characters=len(result["answer"]),
+                )
             return result["answer"]
 
 

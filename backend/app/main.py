@@ -32,6 +32,10 @@ async def lifespan(app):
     from app.services.announcement_worker_process import supervise
     upload_task = asyncio.create_task(supervise(stop, module="app.services.chat_upload_worker"))
     classification_task = asyncio.create_task(supervise(stop, module="app.services.document_classification_worker"))
+    from app.services.llm.draft_jobs import enabled as draft_jobs_enabled
+
+    draft_task = (asyncio.create_task(supervise(stop, module="app.services.draft_job_worker"))
+                  if draft_jobs_enabled() else None)
     if os.getenv("COMPANY_INFORMATION_ENABLED", "true").lower() in ("1", "true", "yes"):
         from app.services.announcement_worker_process import supervise
 
@@ -56,6 +60,8 @@ async def lifespan(app):
         stop.set()
         await upload_task
         await classification_task
+        if draft_task:
+            await draft_task
         if task:
             await task
         if embedding_task:

@@ -17,6 +17,7 @@ from app.core.auth import validate_auth_origin
 from app.dependencies import get_current_user, get_db
 from app.models import Announcement, User, AgentConversation, AgentConversationMessage, Draft, Preparation
 from app.services.chat_progress import progress_reporter, report_progress
+from app.services.llm import draft_jobs
 from app.database import get_session_factory
 from app.schemas.chat import ChatHistory, ChatMessage, ChatMessageInput, ChatReply, ChatProgress
 
@@ -156,6 +157,17 @@ def chat_progress(announcement_id: str, request_id: uuid.UUID, response: Respons
     return progress_for(db, message, user.id, announcement_id) if message else {"stage": "요청 접수 중", "status": "running"}
 
 
+@router.get("/{announcement_id}/chat/draft-jobs/{job_id}", response_model=ChatProgress)
+def draft_job_progress(announcement_id: str, job_id: uuid.UUID, response: Response,
+                       user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Progress of a background draft; the chat reply is replaced when it ends."""
+    private(response)
+    progress = draft_jobs.job_progress(db, user.id, announcement_id, job_id)
+    if progress is None:
+        raise HTTPException(404, "초안 작업을 찾을 수 없습니다.")
+    return progress
+
+
 @router.post(
     "/{announcement_id}/chat/messages",
     response_model=ChatReply,
@@ -265,6 +277,8 @@ def delete_turn(
             if request is None:
                 raise HTTPException(404, "대화를 찾을 수 없습니다.")
             cancel_question_turn(db, conversation.id, request.client_message_id)
+            # A draft still running for this turn must not write into a deleted turn.
+            draft_jobs.cancel_for_request(db, user.id, request.client_message_id)
             db.execute(
                 delete(AgentConversationMessage).where(
                     AgentConversationMessage.conversation_id == conversation.id,
@@ -493,6 +507,7 @@ def send_reply(announcement_id, payload, user, db):
                         recent_draft_id=recent_draft_id,
                         follows_draft=follows_draft,
                         edit_dialogue_enabled=True,
+                        background_drafts=draft_jobs.enabled(),
                     ),
                 )
             except EditDialogueUnavailable:
