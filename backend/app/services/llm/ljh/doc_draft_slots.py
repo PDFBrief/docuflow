@@ -257,6 +257,45 @@ def format_problem(label: str, value: str) -> str | None:
     return None
 
 
+# 날짜·시간을 조각으로 나눈 칸의 이름("월", "시작 일", "인턴 기간 > 종료 > 월", "오전 > 시")
+_DATE_PART = re.compile(r"(?:(시작|종료)\s*)?(년|월|일|시|분)")
+_DATE_VALUE = re.compile(
+    r"(\d{4})\s*(?:[-./]|년)\s*(\d{1,2})\s*(?:(?:[-./]|월)\s*(\d{1,2})\s*일?)?"
+)
+_TIME_VALUE = re.compile(r"(\d{1,2})\s*(?::|시)\s*(\d{1,2})?\s*분?")
+
+
+def date_part(field: dict) -> tuple[str, bool] | None:
+    """날짜·시간 조각 칸이면 (단위, 범위의 끝 쪽인지)를 돌려줍니다."""
+    path = field.get("label_path") or [
+        part.strip() for part in (field.get("field_label") or "").split(">")
+    ]
+    found = _DATE_PART.fullmatch(re.sub(r"\s+", " ", (path[-1] if path else "")).strip())
+    if not found:
+        return None
+    end = found.group(1) == "종료" or any(
+        part.strip() in ("종료", "오후") for part in path[:-1]
+    )
+    return found.group(2), end
+
+
+def _date_part_value(part: str, end: bool, value: str) -> str | None:
+    """"2026-09-02", "2026년 10월 1일 ~ 2026년 12월 31일", "09:00~18:00"에서 칸의 조각을 꺼냅니다."""
+    if part in ("년", "월", "일"):
+        dates = list(_DATE_VALUE.finditer(value))
+        if not dates:
+            return None
+        date = dates[-1] if end and len(dates) > 1 else dates[0]
+        piece = date.group({"년": 1, "월": 2, "일": 3}[part])
+    else:
+        times = list(_TIME_VALUE.finditer(value))
+        if not times:
+            return None
+        time = times[-1] if end and len(times) > 1 else times[0]
+        piece = time.group(1 if part == "시" else 2)
+    return str(int(piece)).zfill(2) if piece else None
+
+
 _TEMPLATE_PREFIX = re.compile(r"^\s*(\d{2,4})\s*-\s*$")
 _FULL_PHONE = re.compile(r"\(?0\d{1,2}\)?[-\s.]?\d{3,4}[-\s.]?\d{4}")
 
@@ -267,6 +306,13 @@ def complete_template_value(field: dict, content: str) -> str:
     "1234-5678" → "010-1234-5678". 붙여도 전화번호 형식이 아니면 그대로 둡니다.
     """
     target = field.get("fill_target") or {}
+    part = date_part(field) if target.get("slot_kind") else None
+    value = (content or "").strip()
+    if part and value and not re.fullmatch(r"\d{1,4}", value):
+        # 나뉜 날짜·시간 칸에 날짜 전체를 쓴 값: 그 칸의 조각만 넣습니다("2026-09-02" → 월 "09").
+        piece = _date_part_value(part[0], part[1], value)
+        if piece:
+            return piece if part[0] != "년" else str(int(piece))
     unit = target.get("unit")
     if unit:
         # 양식 칸 오른쪽에 단위가 있으면 값 끝의 같은 단위를 뺍니다("8시간" → "8").
@@ -301,6 +347,8 @@ def slot_content_problem(field: dict, content: str, sources: list | None = None)
             return "선택지에 없는 값을 썼습니다. 선택지 중에서 직접 골라 주세요"
         return None
     path = field.get("label_path") or [field.get("field_label", "")]
+    if date_part(field) and not re.fullmatch(r"\d{1,4}", value):
+        return "날짜·시간을 나눈 칸에 숫자가 아닌 값이 들어갔습니다"
     problem = format_problem(path[-1], value)
     if problem:
         return problem

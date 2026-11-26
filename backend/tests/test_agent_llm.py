@@ -165,6 +165,20 @@ class InformationRoutingTests(unittest.TestCase):
         self.assertEqual(routed.intent, "company_search")
         self.assertEqual(routed.query, "동결건조 버섯죽 담당자 연락처 또는 이메일")
 
+    def test_explicit_draft_request_is_not_answered_as_a_document_check(self):
+        content = "'붙임 2. 구미 청년 정착 인턴십 참여 신청서(청년예비취업자 인턴).hwp' 신청서 작성해줘"
+        for intent in ("submission_checklist", "missing_information", "company_search"):
+            with self.subTest(intent=intent):
+                plan = RequestIntent(intent=intent, query=None)
+                routed = route_information_request(plan, content, can_check_submission=True)
+                self.assertEqual(routed.intent, "draft_create")
+        # 작성 방법·서류 질문은 그대로 둡니다.
+        for content in ("신청서 작성하는 방법 알려줘", "신청서 작성해줘야 하는 서류가 뭐야", "제출해야 하는 서류 뭐야?"):
+            with self.subTest(content=content):
+                plan = RequestIntent(intent="submission_checklist", query=None)
+                self.assertEqual(route_information_request(plan, content, can_check_submission=True).intent,
+                                 "submission_checklist")
+
     def test_explicit_gap_questions_stay_missing_information(self):
         for content in ["누락된 자료 알려줘", "부족한 정보가 뭐야?", "추가로 필요한 서류 있어?", "보완할 부분"]:
             with self.subTest(content=content):
