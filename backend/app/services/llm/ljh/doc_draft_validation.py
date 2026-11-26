@@ -78,13 +78,37 @@ def block_repeated_sibling_values(sections: list[dict]) -> None:
             continue
         key = (re.sub(r"\d+", "#", parts[-2]), parts[-1], re.sub(r"\s+", "", content))
         groups.setdefault(key, []).append(section)
+    def hold(section: dict, message: str) -> None:
+        section.update(verification_status="failed", fill_target=None,
+                       allow_unverified=False, status="needs_input")
+        section.setdefault("missing_information", []).append(message)
+        section.setdefault("review_items", []).append({"category": "evidence", "message": message})
+
     for items in groups.values():
         if len({item["field_label"] for item in items}) < 2:
             continue
         for section in items:
-            message = (f"{section['field_label']}: 번호가 다른 칸에 같은 값이 들어가 "
-                       "어느 항목의 값인지 확인하지 못했습니다. 직접 확인해 주세요.")
-            section.update(verification_status="failed", fill_target=None,
-                           allow_unverified=False, status="needs_input")
-            section.setdefault("missing_information", []).append(message)
-            section.setdefault("review_items", []).append({"category": "evidence", "message": message})
+            hold(section, f"{section['field_label']}: 번호가 다른 칸에 같은 값이 들어가 "
+                          "어느 항목의 값인지 확인하지 못했습니다. 직접 확인해 주세요.")
+
+    # 줄마다 반복되는 칸("사업의 종류(업태)", "사업의 종류(업태) 2", … 4): 첫 줄과 같은 값을
+    # 다음 줄에 또 쓴 것은 같은 값을 복사한 것이므로 첫 줄만 남깁니다.
+    rows: dict[tuple, list[tuple[int, dict]]] = {}
+    for section in sections:
+        target = section.get("fill_target") or {}
+        content = (section.get("content") or "").strip()
+        parts = [p.strip() for p in section["field_label"].split(">")]
+        if not content or not target or target.get("slot_kind") == "choice":
+            continue
+        numbered = re.fullmatch(r"(.*\S)\s+(\d+)", parts[-1])
+        name, number = (numbered.group(1), int(numbered.group(2))) if numbered else (parts[-1], 1)
+        key = (tuple(parts[:-1]), name, re.sub(r"\s+", "", content))
+        rows.setdefault(key, []).append((number, section))
+    for items in rows.values():
+        if len({number for number, _ in items}) < 2:
+            continue
+        first = min(number for number, _ in items)
+        for number, section in items:
+            if number != first:
+                hold(section, f"{section['field_label']}: 앞 줄과 같은 값이라 비워 두었습니다. "
+                              "줄마다 다른 값이 있으면 직접 입력해 주세요.")
