@@ -613,10 +613,15 @@ def load_selected_form_node(state: DraftWorkflowState) -> dict:
                     item.content != table["content"]
                     or item.table_data != table["table_data"]
                 ):
-                    raise ToolFailure(
-                        "unavailable",
-                        "저장된 한글 원본 좌표가 현재 분석 결과와 일치하지 않습니다.",
+                    # 원본 파일은 위에서 sha256으로 같은 버전임을 확인했습니다. 차이는 표 해석 규칙이
+                    # 바뀌어 생긴 것(예: 쓸 수 있는 칸 판정 보완)이므로 저장된 해석을 새 결과로 갱신합니다.
+                    # 행 ID와 좌표(구역·표 번호)는 그대로라 기존 초안의 출처 연결은 유지됩니다.
+                    log.warning(
+                        "draft_native_form_reanalyzed request_id=%s version_id=%s section=%d table=%d",
+                        context.request_id, version.id, table["section_index"], table["table_index"],
                     )
+                    item.content = table["content"]
+                    item.table_data = table["table_data"]
                 native_blocks.append((item, table["structure"]))
             db.commit()
             next_index = (
