@@ -140,12 +140,19 @@ class View:
                 for table in self.tables]
 
 
-def value_window(text, start):
+def value_window(text, start, *, replacement=None):
     end = len(text)
     signature = re.search(r"\((?:인|서명|서명\s*또는\s*인)\)\s*$", text[start:])
     if signature:
         end = start + signature.start()
     region = text[start:end]
+    if replacement is not None:
+        # A parenthesized blank is common in HWP forms. Also recognize the
+        # requested value on a retry without treating guidance as an input.
+        wrapped = re.fullmatch(r" *\(([^()\r\n\t\ufffc]*)\) *", region)
+        if wrapped and (not wrapped[1].strip(" ") or wrapped[1] == replacement):
+            old = wrapped[1] if wrapped[1] == replacement else ""
+            return start + wrapped.start(1), start + wrapped.end(1), old, ""
     checked = re.sub(r"\b[A-Za-z][A-Za-z0-9+.-]*://", "", region)
     if any(c in checked for c in (":", "：", "|", "\n", "\t", "\ufffc")) or re.fullmatch(r"\s*\(.+\)\s*", region):
         raise HwpEditFailure("여러 값이나 안내 문구가 섞인 항목입니다. 세부 항목을 지정해 주세요.")
@@ -197,6 +204,7 @@ def plan_edits(view, request):
                 continue
             rest = source[match.end():]
             delimiter = re.match(r"\s*[:：]", rest)
+            assignment = request.replacement_text if request.original_text is None else None
             if not delimiter and not rest.strip() and paragraph.cell is not None:
                 table_index, cell_index = paragraph.cell
                 table = view.tables[table_index]
@@ -206,12 +214,13 @@ def plan_edits(view, request):
                     raise HwpEditFailure("HWP 항목에 쓸 단일 입력 칸을 확인하지 못했습니다. 항목명과 방향을 확인해 주세요.")
                 paragraph = next(p for p in view.paragraphs.values() if p.data is target["paragraphs"][0])
                 source = paragraph.text
-                a, b, old, suffix = value_window(source, 0)
+                a, b, old, suffix = value_window(source, 0, replacement=assignment)
                 cell_op = dict(op="set_cell", table=table_index, row=target["row"], col=target["col"])
             else:
                 if request.field_direction:
                     raise HwpEditFailure("방향을 지정한 HWP 항목의 표 입력 칸을 확인하지 못했습니다.")
-                a, b, old, suffix = value_window(source, match.end() + (delimiter.end() if delimiter else 0))
+                a, b, old, suffix = value_window(source, match.end() + (delimiter.end() if delimiter else 0),
+                                                 replacement=assignment)
             if len(old) > 200:
                 raise HwpEditFailure("항목 값이 너무 깁니다. 변경 전 문자열을 함께 지정해 주세요.")
             before.append(dict(field=request.field_hint, original_text=old))
@@ -219,6 +228,14 @@ def plan_edits(view, request):
                 occurrences = 0 if old == request.replacement_text else 1
                 changed = source[:a] + request.replacement_text + suffix + source[b:]
                 find, replace = (old, request.replacement_text) if old else (source, changed)
+                if not old and a > 0 and source[a - 1] == "(" and source[b:b + 1] == ")":
+                    find, replace = source[a - 1:b + 1], "(" + request.replacement_text + ")"
+                    # Replace just the marker within its original character style.
+                    offset = len(source[:a - 1].encode("utf-16-le")) // 2
+                    if any(offset < pos < offset + len(find) for pos, _ in paragraph.data.get("char_shape_runs", [])):
+                        raise HwpEditFailure("빈 항목의 복합 글자 서식은 현재 자동 입력하지 않습니다.")
+                    if paragraph.identifier:
+                        cell_op = None
             else:
                 occurrences = source[a:b].count(request.original_text)
                 changed = source[:a] + source[a:b].replace(request.original_text, request.replacement_text) + source[b:]
@@ -236,7 +253,7 @@ def plan_edits(view, request):
         else:
             if not paragraph.identifier or not find or source.count(find) != occurrences:
                 raise HwpEditFailure("해당 항목 안의 변경 위치를 하나로 확정하지 못했습니다.")
-            if request.original_text is None and not old and len(paragraph.data.get("char_shape_runs", [])) > 1:
+            if request.original_text is None and not old and find == source and len(paragraph.data.get("char_shape_runs", [])) > 1:
                 raise HwpEditFailure("빈 항목의 복합 글자 서식은 현재 자동 입력하지 않습니다.")
             ops.append(dict(op="replace", address={"id": paragraph.identifier}, **{"from": find, "to": replace}))
         expected[paragraph.path] = changed

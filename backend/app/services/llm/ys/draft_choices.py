@@ -22,7 +22,7 @@ def section_location(section):
     return f"{section.field_label} ({' · '.join(parts)})"
 
 
-def ask_draft_choice(context, data, action, field_label, original, replacement, instruction):
+def ask_draft_choice(context, data, action, field_label, original, replacement, instruction, *, suggest_typos=False):
     store = DialogueStore(context)
     recorded = store.recorded()
     if recorded and recorded.get("reply"):
@@ -32,7 +32,8 @@ def ask_draft_choice(context, data, action, field_label, original, replacement, 
         draft = scoped_draft(db, context, UUID(data["draft_id"]))
         if draft.revision != data["revision"]:
             return "질문을 준비하는 동안 초안이 변경되었습니다. 수정 요청을 다시 보내 주세요.", None
-        sections = matching_sections(db, draft, GetDraftInput(field_label=field_label or "", text=original or ""), context)
+        sections = matching_sections(db, draft, GetDraftInput(field_label=field_label or "", text=original or ""),
+                                     context, suggest_typos=suggest_typos)
         options, targets = [], {}
         for section in sections:
             label = section_location(section)
@@ -49,13 +50,22 @@ def ask_draft_choice(context, data, action, field_label, original, replacement, 
                 options.append(choice(location, key))
                 targets[key] = {"section_id": str(section.id), "start_offset": offset}
         if not options:
+            if suggest_typos:
+                return f"‘{field_label}’과 비슷한 항목을 찾지 못했습니다. 양식에 적힌 항목명을 확인해 주세요.", None
             return "요청한 원문이 들어 있는 항목을 찾지 못했습니다.", None
-        if action == "set_value" and len(options) > 1:
+        prompt = "어떤 항목을 수정할까요?"
+        if suggest_typos:
+            if len(options) == 1:
+                prompt = f"‘{sections[0].field_label}’ 값을 ‘{replacement}’으로 바꿀까요?"
+            else:
+                prompt = f"‘{field_label}’과 비슷한 항목이 여러 곳 있습니다. 어느 항목을 ‘{replacement}’으로 바꿀까요?"
+        elif action == "set_value" and len(options) > 1:
             options.append(choice("모두 변경", "all"))
-        pending = question("draft_section", "어떤 항목을 수정할까요?", choices=options)
+        pending = question("draft_section", prompt, choices=options)
         state = dict(task_id=str(context.request_id), workflow="draft_edit", phase="ask", question=pending,
                      draft_id=str(draft.id), title=draft.title, revision=draft.revision, targets=targets,
-                     action=action, original=original, replacement=replacement, instruction=instruction)
+                     action=action, original=original, replacement=replacement, instruction=instruction,
+                     typo_confirmation=suggest_typos)
     reply = store.save(state, DialogueReply(pending["text"], public_question(pending)))
     return str(reply), reply.interaction
 
@@ -63,10 +73,13 @@ def ask_draft_choice(context, data, action, field_label, original, replacement, 
 def answer_draft_choice(dialogue, state, content):
     store = dialogue.store
     pending = state["question"]
-    if cancellation(content):
+    response = content.strip().rstrip(".!").strip()
+    if cancellation(content) or (state.get("typo_confirmation") and response in {"아니요", "아니오"}):
         reply = DialogueReply("초안 수정을 취소했습니다.", {"type": "edit_result", "status": "cancelled"})
     else:
         key = choose(content, pending["choices"])
+        if state.get("typo_confirmation") and len(pending["choices"]) == 1 and response in {"네", "예", "확인"}:
+            key = pending["choices"][0]["value"]
         if key is None:
             return store.save(state, DialogueReply("수정할 항목을 목록에서 선택해 주세요.", public_question(pending)))
         targets = state["targets"]
