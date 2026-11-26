@@ -36,8 +36,9 @@ def ask_draft_choice(context, data, action, field_label, original, replacement, 
         draft = scoped_draft(db, context, UUID(data["draft_id"]))
         if draft.revision != data["revision"]:
             return "질문을 준비하는 동안 초안이 변경되었습니다. 수정 요청을 다시 보내 주세요.", None
+        ambiguous_fields = action == "set_value" and data.get("matched_sections", 0) > 1
         sections = matching_sections(db, draft, GetDraftInput(field_label=field_label or "", text=original or ""),
-                                     context, suggest_typos=suggest_typos)
+                                     context, suggest_typos=suggest_typos or ambiguous_fields)
         options, targets = [], {}
         for section in sections:
             label = section_location(section)
