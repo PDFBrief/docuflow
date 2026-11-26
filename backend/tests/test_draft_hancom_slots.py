@@ -13,7 +13,9 @@ from hwpx import HwpxDocument
 from app.services.llm.contracts import ToolFailure
 from app.services.llm.ljh.doc_draft_hancom import native_form_tables
 from app.services.llm.ljh.doc_draft_rendering import render_draft_file
-from app.services.llm.ljh.doc_draft_slots import format_problem, plan_slot_edits, slot_form_fields
+from app.services.llm.ljh.doc_draft_slots import (
+    complete_template_value, format_problem, plan_slot_edits, slot_form_fields,
+)
 from app.services.llm.ljh.doc_draft_validation import block_repeated_sibling_values
 from app.services.llm.ljh.form_slots import classify_cell, fill_inline, find_slots
 
@@ -307,3 +309,26 @@ def test_docx_written_cell_is_black(tmp_path):
     cell = Document(BytesIO(data)).tables[0].cell(0, 1)
     assert cell.text == "010-1234-5678"
     assert all(r.font.color.rgb == RGBColor(0, 0, 0) for r in cell.paragraphs[0].runs if r.text)
+
+
+def test_bracket_choice_writes_circle_into_the_empty_middle_cell():
+    target = {"slot_kind": "choice", "options": ["대기업", "중소기업"], "cell_options": ["대기업", "중소기업"],
+              "cells": [{"row": 1, "column": 3, "text": ""}, {"row": 2, "column": 3, "text": ""}]}
+    edits, _ = plan_slot_edits([(target, "중소기업")], lambda t, r, c: "", lambda t: 0)
+    assert edits == {(0, 2, 3): ("○", False)}
+
+
+@pytest.mark.parametrize("value,completed", [("8시간", "8"), ("8", "8"), ("8시간 근무", "8시간 근무")])
+def test_unit_written_by_the_form_is_removed_from_the_value(value, completed):
+    field = {"fill_target": {"slot_kind": "blank", "unit": "시간"}}
+    assert complete_template_value(field, value) == completed
+
+
+def test_cell_with_only_column_control_is_writable():
+    from xml.etree import ElementTree as ET
+    from app.services.llm.ljh.doc_draft_hancom import _safe_cell_content
+    ns = 'xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph"'
+    column = ET.fromstring(f'<hp:subList {ns}><hp:p><hp:run><hp:ctrl><hp:colPr/></hp:ctrl></hp:run></hp:p></hp:subList>')
+    picture = ET.fromstring(f'<hp:subList {ns}><hp:p><hp:run><hp:ctrl><hp:fieldBegin/></hp:ctrl></hp:run></hp:p></hp:subList>')
+    assert _safe_cell_content(column) is True
+    assert _safe_cell_content(picture) is False

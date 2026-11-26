@@ -1,4 +1,4 @@
-from app.services.llm.ljh.form_slots import classify_cell, compact_label, find_slots
+from app.services.llm.ljh.form_slots import classify_cell, compact_label, fill_inline, find_slots, inline_blank_labels
 
 
 def cell(row, column, text="", row_span=1, column_span=1):
@@ -189,3 +189,78 @@ def test_hint_text_in_input_cells_and_stacked_headers():
         "사업비 > 총사업비(가) > (나)+(다)", "사업비 > 민간 부담금액 > 총액(다)",
         "사업비 > 민간 부담금액 > 현금(라)",
     ]
+
+
+# 구미 청년 인턴십 신청서(2026-11-26): "[ | (빈 칸) | ]" 세 칸짜리 선택 칸과 칸으로 나뉜 날짜·시간
+COMPANY_STATUS = [
+    cell(0, 0, "기업현황", row_span=4), cell(0, 1, "구분", column_span=4), cell(0, 5, "상장여부", column_span=4),
+    cell(0, 9, "사업의 종류(업태)"),
+    cell(1, 1, " 대기업"), cell(1, 2, "["), cell(1, 3), cell(1, 4, "]"),
+    cell(1, 5, " 코스피"), cell(1, 6, "["), cell(1, 7), cell(1, 8, "]"), cell(1, 9),
+    cell(2, 1, " 중소기업"), cell(2, 2, "["), cell(2, 3), cell(2, 4, "]"),
+    cell(2, 5, " 비상장"), cell(2, 6, "["), cell(2, 7), cell(2, 8, "]"), cell(2, 9),
+    cell(3, 1, " 기관"), cell(3, 2, "["), cell(3, 3), cell(3, 4, "]"),
+    cell(3, 5), cell(3, 6), cell(3, 7), cell(3, 8), cell(3, 9),
+]
+
+
+def test_bracket_cells_become_choices_and_header_labels_stay():
+    slots = find_slots(COMPANY_STATUS)
+    assert [(s["label"], s["kind"], s["options"], s["cells"]) for s in slots] == [
+        ("기업현황 > 구분", "choice", ["대기업", "중소기업", "기관"], [[1, 3], [2, 3], [3, 3]]),
+        ("기업현황 > 상장여부", "choice", ["코스피", "비상장"], [[1, 7], [2, 7]]),
+        ("기업현황 > 사업의 종류(업태)", "blank", [], [[1, 9]]),
+        ("기업현황 > 사업의 종류(업태) 2", "blank", [], [[2, 9]]),
+        ("기업현황 > 사업의 종류(업태) 3", "blank", [], [[3, 9]]),
+    ]
+
+
+def test_checked_bracket_is_kept_and_value_bracket_takes_unit():
+    insurance = [
+        cell(0, 0, "사대보험(필수)"), cell(0, 1, " 산재보험"), cell(0, 2, "["), cell(0, 3, "○"), cell(0, 4, "]"),
+        cell(1, 0, "근무시간"), cell(1, 1, "▪ 1일 기준 :[ "), cell(1, 2), cell(1, 3, "]시간 ", column_span=2),
+    ]
+    slots = find_slots(insurance)
+    assert [(s["label"], s["kind"], s["unit"]) for s in slots] == [("근무시간 > 1일 기준 (시간)", "blank", "시간")]
+
+
+def test_split_date_and_time_cells_are_named_by_the_unit_on_their_right():
+    period = [
+        cell(0, 0, "인턴 기간"), cell(0, 1, "2026년"), cell(0, 2, "00"), cell(0, 3, "월"), cell(0, 4, "00"),
+        cell(0, 5, "일 ~  2026년"), cell(0, 6, "00"), cell(0, 7, "월"), cell(0, 8, "00"), cell(0, 9, "일"),
+        cell(1, 0, "근무 시간"), cell(1, 1, " 오전"), cell(1, 2), cell(1, 3, "시"), cell(1, 4),
+        cell(1, 5, "분 ~"), cell(1, 6, "오후"), cell(1, 7), cell(1, 8, "시"), cell(1, 9, "분"),
+    ]
+    assert [(s["label"], s["unit"]) for s in find_slots(period)] == [
+        ("인턴 기간 > 시작 > 월", "월"), ("인턴 기간 > 시작 > 일", "일"),
+        ("인턴 기간 > 종료 > 월", "월"), ("인턴 기간 > 종료 > 일", "일"),
+        ("근무 시간 > 오전 > 시", "시"), ("근무 시간 > 오전 > 분", "분"), ("근무 시간 > 오후 > 시", "시"),
+    ]
+    # 단위 칸 하나뿐인 줄("기간 | (빈칸) | 개월")은 예전처럼 항목명으로 부릅니다.
+    assert [s["label"] for s in find_slots([cell(0, 0, "기간"), cell(0, 1), cell(0, 2, "개월")])] == ["기간"]
+
+
+def test_date_line_and_square_bracket_blanks_are_inline():
+    assert classify_cell("2026 년    월    일") == "inline"
+    assert inline_blank_labels("2026년   월   일 ~ 2026년   월   일") == ["시작 월", "시작 일", "종료 월", "종료 일"]
+    assert inline_blank_labels(" ▪ 당월[   ]일   또는  /   ▪ 익월 [   ]일") == ["당월 (일)", "익월 (일)"]
+    assert inline_blank_labels(" ▪ [세전              ]원  ※ 기업에서 지급") == ["세전 (원)"]
+    assert fill_inline("2026 년    월    일", {0: "9", 1: "2일"}) == "2026 년 9 월 2 일"
+    assert fill_inline(" ▪ [세전       ]원", {0: "2,500,000원"}) == " ▪ [세전 2,500,000 ]원"
+    assert fill_inline("근무요일 : [  직접기입  ]", {0: "월~금"}) == "근무요일 : [ 월~금 ]"
+
+
+def test_guide_text_in_content_column_is_a_slot():
+    overview = [
+        cell(0, 0, "항목"), cell(0, 1, "내용"),
+        cell(1, 0, "회사명"), cell(1, 1),
+        cell(2, 0, "본사 위치"), cell(2, 1, "주소"),
+        cell(3, 0, "직원 수"), cell(3, 1, "총 인원 / R&D 인력 비중 등"),
+        cell(4, 0, "상장 여부"), cell(4, 1, "예: 비상장 / 코스닥 상장"),
+    ]
+    assert [(s["label"], s["kind"]) for s in find_slots(overview)] == [
+        ("회사명", "blank"), ("본사 위치", "placeholder"), ("직원 수", "placeholder"), ("상장 여부", "placeholder"),
+    ]
+    job = [cell(0, 0, "직무\n개요"), cell(0, 1, "*무엇을, 왜 하는지 구체적으로 기술"),
+           cell(1, 0, "운영\n계획"), cell(1, 1, "*월별 직무 교육 훈련, 직무 배정 내용 및 방법 등 인턴 운영 계획 기술\n*실제로 해당 기업에서 실시할 내용으로만 기입")]
+    assert [s["label"] for s in find_slots(job)] == ["직무 개요", "운영 계획"]

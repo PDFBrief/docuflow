@@ -13,7 +13,7 @@ HWP/HWPX/DOCX 표의 입력 위치는 이 모듈(form_slots 규칙)이 정합니
 - blank: 빈 칸에 값을 넣습니다(예전과 같음).
 - placeholder: "010-", "ㅇ" 같은 자리표시 글자를 값으로 바꿉니다.
 - inline: 칸 글자 속 빈칸("(   )건", "   %")에만 값을 넣습니다.
-- choice: 고른 선택지 앞의 □를 ■로 바꿉니다.
+- choice: 고른 선택지 앞의 □를 ■로 바꿉니다. "[ | (빈 칸) | ]"로 나뉜 선택 칸은 빈 칸에 ○를 씁니다.
 자리표시·빈칸·선택 칸은 원본 칸 글자가 분석 때와 같을 때만 바꿉니다.
 """
 import logging
@@ -24,6 +24,7 @@ from pathlib import Path
 
 from app.services.llm.contracts import ToolSource
 from .form_slots import (
+    BRACKET_MARK,
     cell_context,
     chosen_options,
     docx_table_cells,
@@ -94,6 +95,8 @@ def _rules(slot: dict) -> list[str]:
     elif slot["kind"] == "placeholder" and re.search(r"0{2,}", slot["text"]):
         # "0000. 00. 00.", "000-00-00000" 같은 형식 견본
         rules.append(f"칸에 적힌 형식에 맞춰 쓰세요: {slot['text'].strip()}")
+    if slot.get("unit"):
+        rules.append(f"양식에 단위({slot['unit']})가 이미 있으니 숫자만 쓰세요.")
     unit = money_unit(slot["label"])
     if unit:
         rules.append(f"금액은 {unit} 단위 숫자만 쓰세요(예: 근거가 70백만원이고 단위가 천원이면 70,000).")
@@ -200,6 +203,8 @@ def slot_form_fields(blocks: list[dict], selected: dict) -> tuple[list[dict], se
                     "source_locator": block["source_locator"],
                     "slot_kind": slot["kind"],
                 }
+                if slot.get("unit"):
+                    fill_target["unit"] = slot["unit"]
                 if slot["kind"] in SLOT_KINDS_WITH_TEXT:
                     fill_target.update(
                         cells=target_cells, options=slot["options"],
@@ -262,6 +267,12 @@ def complete_template_value(field: dict, content: str) -> str:
     "1234-5678" → "010-1234-5678". 붙여도 전화번호 형식이 아니면 그대로 둡니다.
     """
     target = field.get("fill_target") or {}
+    unit = target.get("unit")
+    if unit:
+        # 양식 칸 오른쪽에 단위가 있으면 값 끝의 같은 단위를 뺍니다("8시간" → "8").
+        found = re.fullmatch(rf"\s*(\d[\d,.]*)\s*{re.escape(unit)}\s*", content or "")
+        if found:
+            return found.group(1)
     cells = target.get("cells") or []
     if target.get("slot_kind") != "placeholder" or not cells:
         return content
@@ -366,7 +377,11 @@ def plan_slot_edits(
                     # 칸마다 선택지 하나: 고른 선택지의 칸이면 그 칸의 상자를 표시합니다.
                     if own_option not in chosen:
                         continue
-                    new_text, count = mark_options(cell["text"], [""])
+                    if not cell["text"].strip():
+                        # "[ | (빈 칸) | ]"로 나뉜 선택 칸: 가운데 빈 칸에 ○를 씁니다.
+                        new_text, count = BRACKET_MARK, 1
+                    else:
+                        new_text, count = mark_options(cell["text"], [""])
                 else:
                     new_text, count = mark_options(cell["text"], chosen)
                 total += count

@@ -17,6 +17,19 @@ _SAFE_PARAGRAPH_TAGS = {
     "lineBreak", "tab",
 }
 _MAX_GRID_CELLS = 10000
+
+
+def _safe_cell_content(sub) -> bool:
+    """칸 속이 글자 문단뿐인지. 단 설정 컨트롤(ctrl > colPr)만 있는 문단도 글자를 써도 안전합니다
+    (구미 신청서의 "[ | 칸 | ]" 선택 칸 등). 그 컨트롤은 그대로 남고 글자는 새 run에 들어갑니다."""
+    for node in sub.iter():
+        name = _name(node)
+        if name in _SAFE_PARAGRAPH_TAGS or name == "colPr":
+            continue
+        if name == "ctrl" and len(node) and all(_name(child) == "colPr" for child in node):
+            continue
+        return False
+    return True
 _UNWRITABLE = "[입력 위치 확인 불가]"
 _MERGED = "[병합 셀]"
 
@@ -93,9 +106,7 @@ def native_form_tables(data: bytes, suffix: str) -> tuple[list[dict], int]:
                             paragraphs = [node for node in sub if _name(node) == "p"] if sub is not None else []
                             text = "\n".join(_paragraph_text(p) for p in paragraphs)
                             paragraph_counts[f"{r},{c}"] = len(paragraphs)
-                            safe = sub is not None and bool(paragraphs) and all(
-                                _name(node) in _SAFE_PARAGRAPH_TAGS for node in sub.iter()
-                            )
+                            safe = sub is not None and bool(paragraphs) and _safe_cell_content(sub)
                             for rr in range(r, r + rs):
                                 for cc in range(c, c + cs):
                                     if (rr, cc) in occupied:
