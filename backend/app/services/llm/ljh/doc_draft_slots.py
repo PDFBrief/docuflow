@@ -252,6 +252,27 @@ def format_problem(label: str, value: str) -> str | None:
     return None
 
 
+_TEMPLATE_PREFIX = re.compile(r"^\s*(\d{2,4})\s*-\s*$")
+_FULL_PHONE = re.compile(r"\(?0\d{1,2}\)?[-\s.]?\d{3,4}[-\s.]?\d{4}")
+
+
+def complete_template_value(field: dict, content: str) -> str:
+    """견본 앞자리("010-")만 적힌 칸에 뒷자리만 쓴 값이면 앞자리를 붙입니다.
+
+    "1234-5678" → "010-1234-5678". 붙여도 전화번호 형식이 아니면 그대로 둡니다.
+    """
+    target = field.get("fill_target") or {}
+    cells = target.get("cells") or []
+    if target.get("slot_kind") != "placeholder" or not cells:
+        return content
+    found = _TEMPLATE_PREFIX.match(cells[0].get("text") or "")
+    value = content.strip()
+    if not found or not value or re.sub(r"\D", "", value).startswith(found.group(1)):
+        return content
+    completed = f"{found.group(1)}-{value.lstrip('-').strip()}"
+    return completed if _FULL_PHONE.fullmatch(completed) else content
+
+
 def slot_content_problem(field: dict, content: str, sources: list | None = None) -> str | None:
     """표 자리에 쓴 값이 자리에 맞지 않을 때의 안내 문구입니다(없으면 None).
 
@@ -272,6 +293,9 @@ def slot_content_problem(field: dict, content: str, sources: list | None = None)
     problem = format_problem(path[-1], value)
     if problem:
         return problem
+    template = _TEMPLATE_PREFIX.match((target.get("cells") or [{}])[0].get("text") or "")
+    if kind == "placeholder" and template and not re.sub(r"\D", "", value).startswith(template.group(1)):
+        return f"칸에 적힌 번호 앞자리({template.group(1)}-)와 다른 번호입니다"
     originals = {_squash(cell["text"]) for cell in target.get("cells") or []}
     if _squash(value) in originals or re.fullmatch(r"[\s0○◯()\-.,/:]+", value):
         return "양식의 견본 글자를 그대로 썼습니다. 직접 작성해 주세요"

@@ -171,3 +171,54 @@ def test_change_outside_the_chosen_cells_stops_the_file(tmp_path, monkeypatch):
     monkeypatch.setattr(table_patch, "fill_cells", overwrite_label)
     with pytest.raises(ToolFailure):
         render_draft_file(path, "초안", sections)
+
+
+PHONE_SOURCE = (
+    "대표자: 이서진\n대표자 휴대전화: 010-1234-5678\n"
+    "담당자: 정유림\n담당자 Tel: 043-222-3333\n담당자 핸드폰: 010-9999-8888\n"
+    "팩스: 043-222-4444\n회사 대표번호: 043-222-1111"
+)
+
+
+def phone_field(path, template=None):
+    target = ({"slot_kind": "placeholder", "cells": [{"row": 0, "column": 0, "text": template}]}
+              if template else {"slot_kind": "blank"})
+    return {"label_path": path, "field_label": " > ".join(path), "writing_rules": [], "fill_target": target}
+
+
+@pytest.mark.parametrize("path,template,expected", [
+    (["대표자", "전화번호"], "010-", ["010-1234-5678"]),           # 견본 010- → 휴대전화만
+    (["대표자", "전화"], None, ["010-1234-5678"]),                 # 일반 전화가 없으면 휴대전화
+    (["대표자", "담당자", "전화번호"], "010-", ["010-9999-8888"]),  # 가장 가까운 주체(담당자)
+    (["담당자", "전화"], None, ["043-222-3333"]),                  # 일반 전화(Tel) 우선
+    (["담당자", "휴대전화"], None, ["010-9999-8888"]),
+    (["신청기업 현황", "팩스"], None, ["043-222-4444"]),
+])
+def test_phone_cells_take_the_same_subject_and_kind(path, template, expected):
+    from app.services.llm.ljh.doc_draft_workflow import _slot_labeled_candidates
+
+    assert _slot_labeled_candidates(phone_field(path, template), [PHONE_SOURCE]) == expected
+
+
+def test_landline_is_preferred_across_separate_sources():
+    from app.services.llm.contracts import ToolSource
+    from app.services.llm.ljh.doc_draft_workflow import _recover_labeled_value
+
+    sources = [ToolSource(document_id=uuid4(), version_id=uuid4(), source_type="company",
+                          excerpt=text, original_text=text)
+               for text in ("대표자 휴대전화: 010-1234-5678", "대표자 전화: 02-123-4567")]
+    assert _recover_labeled_value(phone_field(["대표자", "전화"]), sources)[0] == "02-123-4567"
+
+
+@pytest.mark.parametrize("value,completed,problem", [
+    ("1234-5678", "010-1234-5678", False),
+    ("010-1234-5678", "010-1234-5678", False),
+    ("02-123-4567", "02-123-4567", True),   # 견본 앞자리와 다른 번호
+    ("12345", "12345", True),               # 앞자리를 붙여도 번호가 아님
+])
+def test_template_prefix_is_completed_or_rejected(value, completed, problem):
+    from app.services.llm.ljh.doc_draft_slots import complete_template_value, slot_content_problem
+
+    field = phone_field(["대표자", "전화번호"], "010-")
+    assert complete_template_value(field, value) == completed
+    assert (slot_content_problem(field, completed) is not None) is problem
