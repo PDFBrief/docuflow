@@ -19,6 +19,7 @@ from app.services.llm.contracts import AgentContext, ToolFailure, ToolSource
 from .doc_draft_slots import (
     docx_slot_structures,
     form_slots_enabled,
+    complete_template_value,
     money_unit,
     slot_content_problem,
     slot_form_fields,
@@ -2905,19 +2906,46 @@ def _slot_labeled_candidates(field: FormFieldState, texts: list[str]) -> list[st
     context = _label_key(" ".join(path))
     roles = ("실무담당자", "과제책임자", "참여기관", "대표자", "주관기관")
     role = next((r for r in roles if r in context), "")
+    # "대표자 > 담당자 > 전화번호"처럼 경로에 주체가 여럿이면 가장 가까운(마지막) 주체를 씁니다.
+    # 양식의 "담당자"는 자료의 "실무담당자"와 같은 주체로 봅니다.
+    nearest = max(
+        ((context.rfind(r), r) for r in (*roles, "담당자") if r in context), default=(-1, "")
+    )[1]
+    if nearest in ("담당자", "실무담당자"):
+        role = "실무담당자"
     rules = _label_key(str(field.get("writing_rules") or ""))
     if role == "주관기관" and "대표자" in rules:
         role = "대표자"
+    phone_kind = _phone_kind(key) or _phone_kind(semantic_key)
+    template = ((field.get("fill_target") or {}).get("cells") or [{}])[0].get("text") or ""
+    if phone_kind and re.match(r"^\s*01\d\s*-\s*$", template):
+        phone_kind = "mobile"  # "010-" 견본 칸은 휴대전화 번호만 받습니다.
+    landlines, mobiles, faxes = [], [], []
     values = []
     for text in texts:
         for match in _LABELED_VALUE.finditer(text):
             label, raw = _label_key(match[1]), match[2].strip()
-            if semantic_key == "전화" and "휴대전화" in label:
-                continue
-            if semantic_key == "휴대전화" and "휴대전화" not in label:
-                continue
             source_role = next((r for r in roles if r in label), "")
+            if not source_role and "담당자" in label:
+                source_role = "실무담당자"
             if source_role and role and source_role != role:
+                continue
+            if phone_kind:
+                # 전화·휴대전화·팩스 칸은 이름이 달라도 같은 종류의 줄(Tel, 연락처, 핸드폰 …)을 모읍니다.
+                # 번호 종류는 줄 이름이 아니라 번호(01X는 휴대전화)로 다시 확인합니다.
+                source_kind = _phone_kind(label)
+                if source_kind is None:
+                    continue
+                if role not in ("", "주관기관") and source_role != role:
+                    continue  # 대표자·담당자 칸에는 그 주체가 적힌 줄의 번호만 씁니다(회사 대표번호 제외).
+                for number in _PHONE_NUMBER.finditer(raw):
+                    value = number.group().strip()
+                    if source_kind == "fax":
+                        faxes.append(value)
+                    elif re.match(r"\(?01[016789]", value):
+                        mobiles.append(value)
+                    else:
+                        landlines.append(value)
                 continue
             parts = [p.strip() for p in re.split(r"\s+/\s+", raw)]
             if key in ("대분류", "중분류", "소분류"):
@@ -2969,7 +2997,28 @@ def _slot_labeled_candidates(field: FormFieldState, texts: list[str]) -> list[st
                     values.append(" / ".join(parts[1:]) if "성별" in key else parts[1])
                 elif key in ("직위", "직위직급") and len(parts) > 2:
                     values.append(parts[2])
+    if phone_kind == "fax":
+        return list(dict.fromkeys(faxes))
+    if phone_kind == "mobile":
+        return list(dict.fromkeys(mobiles))
+    if phone_kind == "phone":
+        # 종류가 정해지지 않은 "전화"·"연락처" 칸: 일반 전화가 없을 때만 휴대전화를 씁니다.
+        return list(dict.fromkeys(landlines or mobiles))
     return list(dict.fromkeys(values))
+
+
+_PHONE_NUMBER = re.compile(r"(?<!\d)\(?0\d{1,2}\)?[-\s.]?\d{3,4}[-\s.]?\d{4}(?!\d)")
+
+
+def _phone_kind(key: str) -> str | None:
+    """칸·자료 줄 이름의 전화 종류: mobile(휴대전화), fax(팩스), phone(전화·연락처·Tel)."""
+    if re.search(r"휴대|핸드폰|모바일|mobile|cell|^hp|hp$", key):
+        return "mobile"
+    if re.search(r"팩스|fax", key):
+        return "fax"
+    if re.search(r"전화|연락처|tel|phone|대표번호", key):
+        return "phone"
+    return None
 
 
 def _grounded_content(
@@ -3097,6 +3146,15 @@ def _recover_labeled_value(
                 if canonical not in candidates:
                     candidates[canonical] = (value, [])
                 candidates[canonical][1].append(index)
+        # 자료를 합쳐서 고른 후보(일반 전화 우선 등)만 남깁니다.
+        preferred = {
+            _canonical_slot_value(value)
+            for value in _slot_labeled_candidates(field, [
+                source.original_text or source.excerpt for source in sources
+                if source.source_type in ("applicant", "company")
+            ])
+        }
+        candidates = {k: v for k, v in candidates.items() if k in preferred}
         if candidates:
             return next(iter(candidates.values())) if len(candidates) == 1 else None
     name = _label_key((field.get("label_path") or [field["field_label"]])[-1])
@@ -3958,6 +4016,15 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                                 },
                             )
                         )
+            # 자료를 모두 합쳐 고른 후보(예: 일반 전화 우선)에 없는 값은 충돌로 보지 않습니다.
+            preferred = {
+                _canonical_slot_value(value)
+                for value in _slot_labeled_candidates(field, [
+                    source.original_text or source.excerpt for source in sources
+                    if source.source_type in ("company", "applicant")
+                ])
+            }
+            candidates = [c for c in candidates if c[0] in preferred]
             conflicts = conflicting_values(candidates)
         if index in empty_queries:
             used = []
@@ -4037,6 +4104,11 @@ def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
                     review_items = [
                         review for review in review_items if review["message"] in absent
                     ]
+            # "010-" 같은 견본 칸에 뒷자리만 쓴 값은 앞자리를 붙여 완성합니다.
+            if field["value_status"] != "filled" and item.content.strip():
+                completed = complete_template_value(field, item.content)
+                if completed != item.content:
+                    item = item.model_copy(update={"content": completed})
             # 선택 자리는 선택지 중에서 골랐는지 먼저 봅니다.
             problem = (
                 slot_content_problem(field, item.content, used)

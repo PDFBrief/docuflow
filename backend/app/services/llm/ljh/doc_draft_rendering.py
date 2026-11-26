@@ -70,6 +70,15 @@ def _draft_section_lines(sections: list[dict]) -> tuple[list[str], str]:
     return lines, "\n".join(plain).strip()
 
 
+def _black_runs(paragraph) -> None:
+    """작성한 문단의 글자색을 검은색으로 맞춥니다(docx). 견본의 파란 글씨 서식을 남기지 않습니다."""
+    from docx.shared import RGBColor
+
+    for run in paragraph.runs:
+        if run.text:
+            run.font.color.rgb = RGBColor(0, 0, 0)
+
+
 def _replace_paragraph_text(paragraph, value: str, marker: str | None = None) -> bool:
     """확인된 빈칸 표식을 바꾸거나 내용이 없는 문단을 채웁니다."""
     runs = paragraph.runs
@@ -117,6 +126,11 @@ def _render_docx_filled(
         _slot_items(sections), docx_text,
         lambda target: int(target["source_locator"]["table_index"]),
     )
+    choice_keys = {
+        (int(target["source_locator"]["table_index"]), cell["row"], cell["column"])
+        for target, _ in _slot_items(sections) if target.get("slot_kind") == "choice"
+        for cell in target.get("cells") or []
+    }
     skipped_cells = set()
     for cell_key, (text, whole) in edits.items():
         table_index, row, column = cell_key
@@ -130,6 +144,8 @@ def _render_docx_filled(
             line = lines[index] if index < len(lines) else ""
             if paragraph.text != line:
                 _set_paragraph_text(paragraph, line)
+                if cell_key not in choice_keys:
+                    _black_runs(paragraph)
     applied = sum(not (keys & skipped_cells) for keys in section_cells)
     for section in sections:
         target = section.get("fill_target")
@@ -154,7 +170,9 @@ def _render_docx_filled(
                 if paragraph.text and _is_blank_slot(paragraph.text)
                 else None
             )
-            applied += _replace_paragraph_text(paragraph, content, marker=marker)
+            if _replace_paragraph_text(paragraph, content, marker=marker):
+                applied += 1
+                _black_runs(paragraph)
         elif target.get("kind") == "paragraph_marker":
             index = locator.get("paragraph_index")
             marker = target.get("marker")
@@ -277,7 +295,7 @@ def _render_hwpx_filled(
     from io import BytesIO
     from hwpx import HwpxDocument
     from hwpx.table_patch import fill_cells
-    from .doc_draft_hancom import as_hwpx, native_form_tables
+    from .doc_draft_hancom import as_hwpx, black_text, native_form_tables
     from .doc_draft_body import fill_body, verify_body
 
     original = template_path.read_bytes()
@@ -341,6 +359,12 @@ def _render_hwpx_filled(
             return None
 
     slot_edits, slot_section_cells = plan_slot_edits(slot_items, hancom_text, table_key)
+    choice_positions = {
+        (*table_key(target), cell["row"], cell["column"])
+        for target, _ in slot_items if target.get("slot_kind") == "choice"
+        for cell in target.get("cells") or []
+    }
+    body_positions = {(target.get("section_path"), target.get("paragraph_index")) for target, _ in body_items}
     slot_positions = set()
     for ((section_index, table_index), row, column), (text, whole) in slot_edits.items():
         slot_positions.add((section_index, table_index, row, column))
@@ -407,12 +431,17 @@ def _render_hwpx_filled(
         if failed:
             dropped |= failed
             continue
+        # 작성한 칸·문단의 글자는 검은색으로 맞춥니다(양식 견본의 파란 글씨 서식이 남지 않게).
+        # 선택 표시(□→■)만 바꾼 칸은 원래 색을 둡니다.
+        filled = black_text(
+            result.data, {position(cell) for cell in active} - choice_positions, body_positions
+        )
         if suffix == ".hwp":
             output = BytesIO()
-            HwpxDocument.open(result.data).save_to_stream(output, format="hwp", fallback="error")
+            HwpxDocument.open(filled).save_to_stream(output, format="hwp", fallback="error")
             content_bytes = output.getvalue()
         else:
-            content_bytes = result.data
+            content_bytes = filled
         verified, _ = native_form_tables(content_bytes, suffix)
         verified_tables = {(t["section_index"], t["table_index"]): t for t in verified}
         mismatched = set()

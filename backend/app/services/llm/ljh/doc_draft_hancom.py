@@ -166,3 +166,99 @@ def native_form_tables(data: bytes, suffix: str) -> tuple[list[dict], int]:
                     "structure": structure,
                 })
     return tables, skipped
+
+
+def black_text(data: bytes, cells: set[tuple[int, int, int, int]],
+               paragraphs: set[tuple[str, int]] = frozenset()) -> bytes:
+    """초안이 쓴 셀·문단의 글자색을 검은색으로 맞춥니다(hwpx).
+
+    양식의 견본 글자가 파란색이면 그 서식이 남아 작성한 값도 파랗게 보입니다.
+    글자 모양(charPr)을 복제해 색만 검은색으로 바꾸고, 해당 칸의 run이 복제본을 쓰게 합니다.
+    cells: (구역, 구역 안 표 번호, 행, 열). paragraphs: (구역 파일 경로, 최상위 문단 번호).
+    표 번호는 native_form_tables와 같은 순서(구역 안 모든 표, 문서 순서)입니다.
+    """
+    from lxml import etree
+
+    if not cells and not paragraphs:
+        return data
+    with ZipFile(BytesIO(data)) as archive:
+        members = {info.filename: archive.read(info.filename) for info in archive.infolist()}
+        infos = archive.infolist()
+    header_path = "Contents/header.xml"
+    if header_path not in members:
+        return data
+    parser = etree.XMLParser(remove_blank_text=False, resolve_entities=False, no_network=True)
+    header = etree.fromstring(members[header_path], parser)
+    char_props = next((e for e in header.iter() if etree.QName(e).localname == "charProperties"), None)
+    if char_props is None:
+        return data
+    styles = {e.get("id"): e for e in char_props if etree.QName(e).localname == "charPr"}
+    black: dict[str, str] = {}
+
+    def black_id(ref: str | None) -> str | None:
+        style = styles.get(ref)
+        if style is None or (style.get("textColor") or "#000000").upper() == "#000000":
+            return ref
+        if ref not in black:
+            clone = etree.fromstring(etree.tostring(style))
+            new_id = str(max(int(i) for i in styles) + 1)
+            clone.set("id", new_id)
+            clone.set("textColor", "#000000")
+            char_props.append(clone)
+            styles[new_id] = clone
+            black[ref] = new_id
+        return black[ref]
+
+    def recolor(node) -> int:
+        count = 0
+        for run in node.iter():
+            if etree.QName(run).localname == "run" and run.get("charPrIDRef") is not None:
+                new = black_id(run.get("charPrIDRef"))
+                if new != run.get("charPrIDRef"):
+                    run.set("charPrIDRef", new)
+                    count += 1
+        return count
+
+    changed = {}
+    for path, raw in members.items():
+        match = _SECTION.fullmatch(path)
+        if not match:
+            continue
+        section_index = int(match.group(1))
+        wanted = {(t, r, c) for s, t, r, c in cells if s == section_index}
+        wanted_paragraphs = {i for p, i in paragraphs if p == path}
+        if not wanted and not wanted_paragraphs:
+            continue
+        guard_xml_bytes(raw, part_name=path)
+        root = etree.fromstring(raw, parser)
+        modified = 0
+        tables = [e for e in root.iter() if etree.QName(e).localname == "tbl"]
+        for table_index, table in enumerate(tables):
+            for cell in table.iter():
+                if etree.QName(cell).localname != "tc":
+                    continue
+                address = next((e for e in cell if etree.QName(e).localname == "cellAddr"), None)
+                if address is None:
+                    continue
+                key = (table_index, int(address.get("rowAddr")), int(address.get("colAddr")))
+                if key in wanted:
+                    sub = next((e for e in cell if etree.QName(e).localname == "subList"), None)
+                    if sub is not None:
+                        for paragraph in sub:
+                            if etree.QName(paragraph).localname == "p":
+                                modified += recolor(paragraph)
+        top = list(root)
+        for index in wanted_paragraphs:
+            if 0 <= index < len(top):
+                modified += recolor(top[index])
+        if modified:
+            changed[path] = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    if not changed:
+        return data
+    char_props.set("itemCnt", str(len(styles)))
+    changed[header_path] = etree.tostring(header, xml_declaration=True, encoding="UTF-8", standalone=True)
+    output = BytesIO()
+    with ZipFile(output, "w") as result:
+        for info in infos:
+            result.writestr(info, changed.get(info.filename, members[info.filename]))
+    return output.getvalue()

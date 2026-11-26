@@ -171,3 +171,139 @@ def test_change_outside_the_chosen_cells_stops_the_file(tmp_path, monkeypatch):
     monkeypatch.setattr(table_patch, "fill_cells", overwrite_label)
     with pytest.raises(ToolFailure):
         render_draft_file(path, "초안", sections)
+
+
+PHONE_SOURCE = (
+    "대표자: 이서진\n대표자 휴대전화: 010-1234-5678\n"
+    "담당자: 정유림\n담당자 Tel: 043-222-3333\n담당자 핸드폰: 010-9999-8888\n"
+    "팩스: 043-222-4444\n회사 대표번호: 043-222-1111"
+)
+
+
+def phone_field(path, template=None):
+    target = ({"slot_kind": "placeholder", "cells": [{"row": 0, "column": 0, "text": template}]}
+              if template else {"slot_kind": "blank"})
+    return {"label_path": path, "field_label": " > ".join(path), "writing_rules": [], "fill_target": target}
+
+
+@pytest.mark.parametrize("path,template,expected", [
+    (["대표자", "전화번호"], "010-", ["010-1234-5678"]),           # 견본 010- → 휴대전화만
+    (["대표자", "전화"], None, ["010-1234-5678"]),                 # 일반 전화가 없으면 휴대전화
+    (["대표자", "담당자", "전화번호"], "010-", ["010-9999-8888"]),  # 가장 가까운 주체(담당자)
+    (["담당자", "전화"], None, ["043-222-3333"]),                  # 일반 전화(Tel) 우선
+    (["담당자", "휴대전화"], None, ["010-9999-8888"]),
+    (["신청기업 현황", "팩스"], None, ["043-222-4444"]),
+])
+def test_phone_cells_take_the_same_subject_and_kind(path, template, expected):
+    from app.services.llm.ljh.doc_draft_workflow import _slot_labeled_candidates
+
+    assert _slot_labeled_candidates(phone_field(path, template), [PHONE_SOURCE]) == expected
+
+
+def test_landline_is_preferred_across_separate_sources():
+    from app.services.llm.contracts import ToolSource
+    from app.services.llm.ljh.doc_draft_workflow import _recover_labeled_value
+
+    sources = [ToolSource(document_id=uuid4(), version_id=uuid4(), source_type="company",
+                          excerpt=text, original_text=text)
+               for text in ("대표자 휴대전화: 010-1234-5678", "대표자 전화: 02-123-4567")]
+    assert _recover_labeled_value(phone_field(["대표자", "전화"]), sources)[0] == "02-123-4567"
+
+
+@pytest.mark.parametrize("value,completed,problem", [
+    ("1234-5678", "010-1234-5678", False),
+    ("010-1234-5678", "010-1234-5678", False),
+    ("02-123-4567", "02-123-4567", True),   # 견본 앞자리와 다른 번호
+    ("12345", "12345", True),               # 앞자리를 붙여도 번호가 아님
+])
+def test_template_prefix_is_completed_or_rejected(value, completed, problem):
+    from app.services.llm.ljh.doc_draft_slots import complete_template_value, slot_content_problem
+
+    field = phone_field(["대표자", "전화번호"], "010-")
+    assert complete_template_value(field, value) == completed
+    assert (slot_content_problem(field, completed) is not None) is problem
+
+
+def _colors(data, suffix):
+    """(행, 열) → 글자가 있는 run들의 글자색 집합."""
+    from zipfile import ZipFile
+    from lxml import etree
+    from app.services.llm.ljh.doc_draft_hancom import as_hwpx
+
+    archive = ZipFile(BytesIO(as_hwpx(data, suffix)))
+    header = etree.fromstring(archive.read("Contents/header.xml"))
+    colors = {e.get("id"): e.get("textColor") for e in header.iter() if etree.QName(e).localname == "charPr"}
+    section = etree.fromstring(archive.read("Contents/section0.xml"))
+    result = {}
+    for cell in section.iter():
+        if etree.QName(cell).localname != "tc":
+            continue
+        address = next(e for e in cell if etree.QName(e).localname == "cellAddr")
+        runs = [r for r in cell.iter() if etree.QName(r).localname == "run"
+                and "".join(t.text or "" for t in r.iter() if etree.QName(t).localname == "t")]
+        result[(int(address.get("rowAddr")), int(address.get("colAddr")))] = {
+            colors[r.get("charPrIDRef")] for r in runs}
+    return result
+
+
+def _blue_form(suffix):
+    """모든 표 글자를 파란색으로 바꾼 양식(견본 글씨가 파란 양식)."""
+    from zipfile import ZipFile
+    from lxml import etree
+    from app.services.llm.ljh.doc_draft_hancom import as_hwpx
+
+    source = as_hwpx(hancom_form(".hwpx"), ".hwpx")
+    output = BytesIO()
+    with ZipFile(BytesIO(source)) as archive, ZipFile(output, "w") as result:
+        for info in archive.infolist():
+            raw = archive.read(info.filename)
+            if info.filename == "Contents/header.xml":
+                header = etree.fromstring(raw)
+                for style in header.iter():
+                    if etree.QName(style).localname == "charPr":
+                        style.set("textColor", "#0000FF")
+                raw = etree.tostring(header, xml_declaration=True, encoding="UTF-8", standalone=True)
+            result.writestr(info, raw)
+    if suffix == ".hwpx":
+        return output.getvalue()
+    converted = BytesIO()
+    HwpxDocument.open(output.getvalue()).save_to_stream(converted, format="hwp", fallback="error")
+    return converted.getvalue()
+
+
+@pytest.mark.parametrize("suffix", [".hwpx", ".hwp"])
+def test_written_text_is_black_and_other_cells_keep_their_color(tmp_path, suffix):
+    path = Path(tmp_path, "form" + suffix)
+    path.write_bytes(_blue_form(suffix))
+    _, sections = slot_sections(path, {"상호명": "온담들깨식당", "은행": "하나은행"})
+    data, _, _, _, applied = render_draft_file(path, "초안", sections)
+    colors = _colors(data, suffix)
+    assert applied == 2
+    assert colors[(0, 1)] == {"#000000"}          # 작성한 빈칸
+    assert colors[(2, 1)] == {"#000000"}          # 작성한 문장 속 빈칸
+    assert colors[(0, 0)] == {"#0000FF"}          # 항목명은 원래 색 그대로
+    assert colors[(3, 1)] == {"#0000FF"}
+
+
+def test_docx_written_cell_is_black(tmp_path):
+    from docx import Document
+    from docx.shared import RGBColor
+
+    document = Document()
+    table = document.add_table(rows=1, cols=2)
+    table.cell(0, 0).text = "대표자"
+    run = table.cell(0, 1).paragraphs[0].add_run("010-")
+    run.font.color.rgb = RGBColor(0, 0, 0xFF)
+    path = Path(tmp_path, "form.docx")
+    document.save(path)
+    sections = [{"field_label": "대표자 > 전화번호", "content": "010-1234-5678", "sources": [],
+                 "verification_status": "passed", "status": "generated", "value_status": "blank",
+                 "missing_information": [],
+                 "fill_target": {"kind": "table_cell", "row": 0, "column": 1, "slot_kind": "placeholder",
+                                 "source_locator": {"table_index": 0},
+                                 "cells": [{"row": 0, "column": 1, "text": "010-"}],
+                                 "options": [], "blank_index": None, "cell_options": None}}]
+    data = render_draft_file(path, "초안", sections)[0]
+    cell = Document(BytesIO(data)).tables[0].cell(0, 1)
+    assert cell.text == "010-1234-5678"
+    assert all(r.font.color.rgb == RGBColor(0, 0, 0) for r in cell.paragraphs[0].runs if r.text)
