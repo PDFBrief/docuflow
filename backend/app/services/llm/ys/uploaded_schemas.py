@@ -101,8 +101,10 @@ class ReplaceUploadedTextInput(FindUploadedDocumentsInput):
 
 
 def field_assignment_pattern(hint, replacement):
+    # A missing hint captures the literal field in a simple one-label command.
+    label = r"(?P<label>[\w·-]{1,300}?)" if hint is None else re.escape(hint)
     return re.compile(
-        r"(?<!\w)" + re.escape(hint) + r"['\"’”]?\s*(?:란|칸|필드|항목)?" + FIELD_POSITION + r"\s*(?:값)?\s*(?:을|를|은|는|에)?\s*"
+        r"(?<!\w)" + label + r"['\"’”]?\s*(?:란|칸|필드|항목)?" + FIELD_POSITION + r"\s*(?:값)?\s*(?:을|를|은|는|에)?\s*"
         r"(?:(?:모두|전부|다)\s*)?['\"‘“]?" + re.escape(replacement) +
         r"['\"’”]?\s*(?:(?:으로|로)\s*(?:바꿔|바꾸|변경|수정|교체|설정|통일)|(?:을|를|으로|로)?\s*입력)")
 

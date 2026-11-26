@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import unicodedata
+from functools import cache
 from typing import Literal
 from uuid import uuid4
 
@@ -19,6 +20,7 @@ from app.services.llm.contracts import AgentContext, ToolFailure, ToolResult
 from .prompts import REWRITE_SYSTEM_PROMPT
 from .schemas import EditDraftInput, GetDraftInput, SelectedDraftFields
 from .draft_inline_fields import template_inline_sections
+from .draft_source_headings import resolve_source_headings
 
 
 class RewriteResult(BaseModel):
@@ -134,11 +136,100 @@ def matches_short_field_label(field_label, requested):
     return False
 
 
-def matching_sections(db, draft, arguments, context):
+def _edit_distance(left, right, limit):
+    """Levenshtein distance, stopping once a match within the limit is impossible."""
+    if abs(len(left) - len(right)) > limit:
+        return limit + 1
+    previous = list(range(len(right) + 1))
+    for row, char in enumerate(left, 1):
+        current = [row]
+        for col, other in enumerate(right, 1):
+            current.append(min(current[-1] + 1, previous[col] + 1, previous[col - 1] + (char != other)))
+        if min(current) > limit:
+            return limit + 1
+        previous = current
+    return previous[-1]
+
+
+def _lcs_length(left, right):
+    """Count matching characters in order, allowing gaps in either string."""
+    previous = [0] * (len(right) + 1)
+    for char in left:
+        current = [0]
+        for index, other in enumerate(right):
+            current.append(previous[index] + 1 if char == other else max(previous[index + 1], current[-1]))
+        previous = current
+    return previous[-1]
+
+
+def _label_similarity(requested, actual):
+    """Score a close spelling or an ordered abbreviation for the confirmation card."""
+    left = "".join(c for c in compact_field_label(requested) if c.isalnum())
+    right = "".join(c for c in compact_field_label(actual) if c.isalnum())
+    if not left or not right:
+        return 0
+    if left == right:
+        return 1
+    size = len(left)
+    typo_limit = 2 if size >= 6 else 1
+    extra = len(right) - size
+    if min(size, len(right)) < 2 or extra < -typo_limit or len(right) > 3 * size:
+        return 0
+
+    # Extra characters in the form can be omitted by the user. Only allow
+    # additional misspellings in an abbreviation when enough characters agree.
+    limit = max(typo_limit, extra + min(2, size // 5))
+    distance = _edit_distance(left, right, limit)
+    if distance > limit:
+        return 0
+    common = _lcs_length(left, right)
+    if distance > typo_limit and (common < 3 or common * 5 < size * 4):
+        return 0
+    spelling = 1 - distance / max(size, len(right))
+    if distance <= typo_limit:
+        left_parts, right_parts = unicodedata.normalize("NFD", left), unicodedata.normalize("NFD", right)
+        parts = _edit_distance(left_parts, right_parts, 3 * typo_limit)
+        if size == 2 and parts > 1:
+            return 0
+        spelling = (spelling + 1 - parts / max(len(left_parts), len(right_parts))) / 2
+    overlap = 2 * common / (size + len(right))
+    return (spelling + overlap) / 2
+
+
+def _typo_candidates(sections, field_label):
+    heading, _, leaf = field_label.rpartition(" > ")
+    selectors = [(heading, leaf)]
+    if not heading:
+        # The model can return "section title field name" as one label. Try
+        # the word boundaries against actual heading/field pairs in this draft.
+        for boundary in re.finditer(r"\s+", leaf):
+            selectors.append((leaf[:boundary.start()], leaf[boundary.end():]))
+    # Real forms repeat headings and field names across many rows.
+    similarity = cache(_label_similarity)
+    ranked = []
+    for section in sections:
+        actual_heading, _, actual_leaf = section.field_label.rpartition(" > ")
+        best = 0
+        for qualifier, field in selectors:
+            field_score = similarity(field, actual_leaf)
+            if not field_score:
+                continue
+            heading_score = 1
+            if qualifier and not matches_short_field_label(section.field_label, compact_field_label(qualifier + actual_leaf)):
+                heading_score = max(similarity(qualifier, part) for part in actual_heading.split(" > "))
+            best = max(best, field_score * heading_score)
+        if best:
+            ranked.append(((-best, section.position, section.id), section))
+    return [section for _, section in sorted(ranked, key=lambda item: item[0])]
+
+
+def matching_sections(db, draft, arguments, context, *, suggest_typos=False):
     query = select(DraftSection).where(DraftSection.draft_id == draft.id)
     if arguments.section_id is not None:
         query = query.where(DraftSection.id == arguments.section_id)
     stored = list(db.scalars(query.order_by(DraftSection.position, DraftSection.id)))
+    if arguments.field_label:
+        resolve_source_headings(db, draft, context, stored)
     wanted = compact_field_label(arguments.field_label)
     def matches_label(section):
         return not wanted or wanted in (compact_field_label(section.field_label),
@@ -153,6 +244,10 @@ def matching_sections(db, draft, arguments, context):
         sections.extend(s for s in discovered if matches_label(s))
         if wanted and not sections:
             sections = [s for s in (*stored, *discovered) if matches_short_field_label(s.field_label, wanted)]
+            if suggest_typos:
+                exact_ids = {s.id for s in sections}
+                near = _typo_candidates([*stored, *discovered], arguments.field_label)
+                return sections + [s for s in near if s.id not in exact_ids]
         sections.sort(key=lambda s: (s.position, s.id))
     return [s for s in sections if not arguments.text or arguments.text in s.content
             or (not wanted and arguments.text in s.field_label)]
@@ -195,7 +290,8 @@ def get_draft(context: AgentContext, arguments: GetDraftInput, *, session_factor
 
         sections = matching_sections(db, draft, arguments, context)
         if not sections:
-            return ToolResult(status="needs_input", data={"draft_id": str(draft.id), "revision": draft.revision},
+            return ToolResult(status="needs_input", data={"draft_id": str(draft.id), "revision": draft.revision,
+                                                         "title": draft.title[:500]},
                               missing_information=["해당 항목이나 문구를 찾지 못했습니다. 수정할 항목명 또는 원문을 확인해 주세요."])
 
         entries = []
