@@ -46,7 +46,7 @@ def enable(factory, prep_id, enabled=True):
 
 
 def answer(batch, categories):
-    return [{'id': r['id'], 'labels': ['제품·기술', '재무·실적'], 'quote': r['text'][:10], 'page': r['page']} for r in batch]
+    return [{'id': r['id'], 'labels': ['제품·기술'], 'quote': r['text'][:10], 'page': r['page']} for r in batch]
 
 
 def test_default_off_never_calls_model(scope):
@@ -64,7 +64,7 @@ def test_on_classifies_existing_files_and_reuses_completed_result(scope):
     assert work_once(factory, answer)
     with factory() as db:
         result = svc.view(db, db.get(Preparation, prep_id))
-        assert result['items'][0]['tags'] == ['제품·기술', '재무·실적']
+        assert result['items'][0]['tags'] == ['제품·기술']
         assert db.get(DocumentClassificationRun, version_id).status == 'completed'
         assert db.get(DocumentVersion, version_id).extraction_status == 'completed'
     enable(factory, prep_id, False)
@@ -152,14 +152,19 @@ def test_completed_batch_checkpoint_survives_failure(scope):
 
 def test_model_selects_short_ids_and_code_restores_original_quote():
     p = {'id': str(uuid4()), 'text': '제품 기능과 매출액', 'page': 1}
-    response = {'done': True, 'response': json.dumps({'items': [{'id': 'P1', 'labels': ['C2', 'C3'], 'quote_ids': ['Q1']}]})}
+    response = {'done': True, 'response': json.dumps({'items': [{'id': 'P1', 'labels': ['C2'], 'quote_ids': ['Q1']}]})}
     from app.services.llm.loader import Ollama
     llm = Ollama('test', 'http://unused', 8192, 99, '0', 90)
     with patch('app.services.llm.loader.get_llm', return_value=llm), patch.object(Ollama, '_post', return_value=response) as post:
         result = svc.classify_request([p], svc.DEFAULT_CATEGORIES)[0]
-        assert result['labels'] == ['제품·기술', '재무·실적']
+        assert result['labels'] == ['제품·기술']
         assert result['id'] == p['id'] and result['quote'] == p['text']
         assert p['id'] not in post.call_args.args[0]['prompt']
+        assert post.call_args.args[0]['format']['properties']['items']['items']['properties']['labels']['maxItems'] == 1
+        # 분류를 여러 개 고른 답은 받지 않습니다.
+        response['response'] = json.dumps({'items': [{'id': 'P1', 'labels': ['C2', 'C3'], 'quote_ids': ['Q1']}]})
+        with pytest.raises(ValueError):
+            svc.classify_request([p], svc.DEFAULT_CATEGORIES)
         response['response'] = json.dumps({'items': [{'id': 'P1', 'labels': ['C2'], 'quote_ids': []}]})
         with pytest.raises(ValueError, match='missing_quote'):
             svc.classify_request([p], svc.DEFAULT_CATEGORIES)
@@ -258,3 +263,29 @@ def test_api_toggle_validation_manual_edit_and_scope(scope):
         assert client.get('/api/preparations/other/classification').status_code == 404
         body['categories'] = [svc.DEFAULT_CATEGORIES[0], svc.DEFAULT_CATEGORIES[0]]
         assert client.put(url, json=body).status_code == 422
+
+
+def test_file_tag_is_the_most_common_paragraph_label_and_ties_follow_category_order(scope):
+    factory, _, prep_id, _, version_id = scope
+    enable(factory, prep_id)
+    with factory() as db:
+        prep = db.get(Preparation, prep_id)
+        db.add(DocumentClassificationRun(version_id=version_id, signature=svc.signature(prep), status='completed', result=[
+            {'id': 'a', 'labels': ['신청 양식'], 'quote': '', 'page': 1},
+            {'id': 'b', 'labels': ['기업정보'], 'quote': '', 'page': 1},
+            {'id': 'c', 'labels': ['신청 양식'], 'quote': '', 'page': 2},
+            {'id': 'e', 'labels': ['신청 양식'], 'quote': '', 'page': 2},
+            # 한 단락이 두 조각으로 나뉘어 각각 다른 분류를 받은 경우: 앞선 분류 하나만 남습니다.
+            {'id': 'd', 'labels': ['재무·실적'], 'quote': '', 'page': 3},
+            {'id': 'd', 'labels': ['기업정보'], 'quote': '', 'page': 3},
+        ]))
+        db.commit()
+        item = svc.view(db, db.get(Preparation, prep_id))['items'][0]
+    assert item['tags'] == ['신청 양식']
+    assert {p['id']: p['labels'] for p in item['paragraphs']}['d'] == ['기업정보']
+    assert svc.closest(['재무·실적', '기업정보'], [c['name'] for c in svc.DEFAULT_CATEGORIES]) == ['기업정보']
+
+
+def test_manual_edit_accepts_one_label_only():
+    with pytest.raises(ValueError):
+        svc.ParagraphLabels(paragraph_id='p', labels=['기업정보', '신청 양식'])
