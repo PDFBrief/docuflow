@@ -237,6 +237,55 @@ def test_unverified_overlong_input_reports_failure_without_silent_truncation():
     assert section['writing_rules']['semantic_errors']
 
 
+@pytest.mark.parametrize('setting', ['0', '1'])
+def test_native_consent_prompt_is_not_sent_for_generation(monkeypatch, setting):
+    from app.services.llm.ljh import doc_draft_workflow as workflow
+    _, state = fixture_state()
+    stub = ModelStub()
+    state.update(extract_locations(state, llm(), stub))
+    field = state['form_fields'][0]
+    field['field_label'] = '확인'
+    field['fill_target']['context']['native_field'] = {'name': 'approval', 'prompt': '개인정보 수집 동의'}
+    state['field_evidence'] = [[]]
+    stub.calls.clear()
+    monkeypatch.setenv('DRAFT_ALLOW_UNVERIFIED_VALUES', setting)
+    monkeypatch.setattr(workflow, 'get_agent_llm', lambda: pytest.fail('모델 호출 불필요'))
+    monkeypatch.setattr(workflow, '_draft_model_call', stub)
+    section = workflow.generate_grounded_sections_node(state)['sections'][0]
+    assert not stub.calls
+    assert section['content'] == '' and section['fill_target'] is None
+    assert section['status'] == 'needs_input' and section['missing_information']
+
+
+@pytest.mark.parametrize('suffix', ['.hwp', '.hwpx'])
+@pytest.mark.parametrize('setting', ['0', '1'])
+def test_signature_in_full_cell_preserves_original(tmp_path, monkeypatch, suffix, setting):
+    from app.services.llm.ljh import doc_draft_workflow as workflow
+    document = HwpxDocument.new()
+    table = document.add_table(1, 1)
+    table.cell(0, 0).set_text('대표자: (      ) (인)')
+    stream = BytesIO()
+    document.save_to_stream(stream, format=suffix[1:], fallback='error')
+    data = stream.getvalue()
+    version = str(uuid4())
+    target = next(item['target'] for item in location_inventory(data, suffix, version)
+                  if item['target'].get('location_kind') == 'table_cell')
+    field = {'field_key': 'field_001', 'field_label': '대표자 이름', 'position': 0,
+             'writing_rules': [], 'required': None, 'value_status': 'blank',
+             'existing_value': None, 'fill_target': {**target, 'version_id': version}, 'sources': []}
+    monkeypatch.setenv('DRAFT_ALLOW_UNVERIFIED_VALUES', setting)
+    monkeypatch.setattr(workflow, 'get_agent_llm', lambda: pytest.fail('모델 호출 불필요'))
+    result = workflow.generate_grounded_sections_node(
+        {'context': context(), 'form_fields': [field], 'field_evidence': [[]]})
+    section = result['sections'][0]
+    assert section['original_fill_target'] == field['fill_target']
+    assert section['fill_target'] is None and section['missing_information']
+    path = tmp_path / ('form' + suffix)
+    path.write_bytes(data)
+    rendered, _, _, _, applied = render_draft_file(path, '초안', [section])
+    assert applied == 0 and rendered == data
+
+
 @pytest.mark.parametrize('setting,options', [
     ('0', {'reject': True}),
     ('0', {'no_citations': True}),

@@ -1749,6 +1749,80 @@ class DraftGenerationBatchTests(unittest.TestCase):
         }
 
     @patch.dict(os.environ, {"DRAFT_ALLOW_UNVERIFIED_VALUES": "1"})
+    def test_consent_and_signature_are_never_generated_or_filled(self):
+        from docx import Document as DocxDocument
+        from tempfile import TemporaryDirectory
+
+        state = self.fields_state(4)
+        labels = ["회사명", "개인정보 수집 및 이용 동의", "대표자 서명", "담당자"]
+        for index, field in enumerate(state["form_fields"]):
+            field["field_label"] = labels[index]
+            field["fill_target"] = {
+                "kind": "table_cell", "row": index, "column": 1,
+                "source_locator": {"table_index": 0}, "slot_kind": "blank",
+            }
+        state["form_fields"][3]["fill_target"].update(
+            slot_kind="inline", cells=[{"row": 3, "column": 1, "text": "담당자: (      ) (서명)"}],
+            blank_index=0,
+        )
+        real_client = httpx.Client
+        sent = []
+
+        def respond(request):
+            fields = json.loads(json.loads(request.content)["messages"][1]["content"])["fields"]
+            sent.extend(field["label"] for field in fields)
+            return httpx.Response(200, json={"done": True, "message": {"content": json.dumps({
+                "sections": [{"content": "가나다", "evidence_indexes": []} for _ in fields],
+            }, ensure_ascii=False)}})
+
+        with patch("app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+        ):
+            result = generate_grounded_sections_node(state)
+        self.assertEqual(sent, ["회사명"])
+        self.assertEqual([s["position"] for s in result["sections"]], list(range(4)))
+        for section in result["sections"][1:]:
+            self.assertEqual(section["content"], "")
+            self.assertIsNone(section["fill_target"])
+            self.assertTrue(section["missing_information"])
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "form.docx"
+            document = DocxDocument()
+            table = document.add_table(rows=4, cols=2)
+            table.cell(3, 1).text = "담당자: (      ) (서명)"
+            document.save(path)
+            sections = [{**s, "sources": [source.model_dump(mode="json") for source in s["sources"]]}
+                        for s in result["sections"]]
+            payload, _, _, _, applied = render_draft_file(path, "Draft", sections)
+            rendered = DocxDocument(BytesIO(payload))
+            self.assertEqual(applied, 1)
+            self.assertEqual(rendered.tables[0].cell(0, 1).text, "가나다")
+            self.assertEqual(rendered.tables[0].cell(3, 1).text, "담당자: (      ) (서명)")
+            sections[2].update(
+                status="user_edited", content="홍길동",
+                fill_target=sections[2]["original_fill_target"],
+            )
+            edited, _, _, _, applied = render_draft_file(path, "Draft", sections)
+            self.assertEqual(applied, 2)
+            self.assertEqual(DocxDocument(BytesIO(edited)).tables[0].cell(2, 1).text, "홍길동")
+
+    def test_manual_detection_uses_choices_and_labels_not_unrelated_fields(self):
+        from app.services.llm.ljh.doc_draft_workflow import _requires_manual_consent_or_signature
+
+        state = self.fields_state(5)
+        fields = state["form_fields"]
+        fields[0]["field_label"] = "대표자명"
+        fields[1]["field_label"] = "동의어"
+        fields[2]["field_label"] = "선택"
+        fields[2]["fill_target"] = {"kind": "table_cell", "options": ["동의함", "동의하지 않음"]}
+        fields[3]["field_label"] = "name"
+        fields[3]["fill_target"] = {"kind": "pdf_acro_field", "name": "applicant_signature"}
+        fields[4]["field_label"] = "서   명"
+        self.assertEqual([_requires_manual_consent_or_signature(field) for field in fields],
+                         [False, False, True, True, True])
+
+    @patch.dict(os.environ, {"DRAFT_ALLOW_UNVERIFIED_VALUES": "1"})
     @patch("app.services.llm.ljh.doc_draft_workflow._grounded_content", side_effect=AssertionError("unexpected evidence verification"))
     @patch("app.services.llm.ljh.doc_draft_workflow._recover_labeled_value", side_effect=AssertionError("unexpected evidence recovery"))
     def test_experimental_fill_keeps_unverified_values_and_review_warnings(self, _recover, _grounded):

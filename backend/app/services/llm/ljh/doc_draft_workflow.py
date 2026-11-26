@@ -3291,6 +3291,9 @@ def retrieve_evidence_node(state: DraftWorkflowState) -> dict:
         )
         selected_form_document = state["selected_form"].get("document_id")
         for index, field in enumerate(state.get("form_fields", [])):
+            if _requires_manual_consent_or_signature(field):
+                per_field.append([])
+                continue
             query = _evidence_query(field)
             if not query:
                 log.warning(
@@ -3561,10 +3564,76 @@ def _generation_error_summary(exc: Exception) -> str:
     return str(exc)[:120]
 
 
+_MANUAL_CONSENT_SIGNATURE = re.compile(
+    r"동\s*의(?!어|보감)|서\s*명|날\s*인|싸\s*인|직\s*인|도\s*장|"
+    r"[(（]\s*인\s*[)）]|"
+    r"(?<![A-Za-z])(?:signature|sign(?:ed|ature)?|consent|agree(?:ment|d)?|disagree)(?![A-Za-z])",
+    re.IGNORECASE,
+)
+
+
+def _requires_manual_consent_or_signature(field: dict) -> bool:
+    target = field.get("fill_target") or {}
+    context = target.get("context") or {}
+    native = context.get("native_field") or {}
+    texts = [
+        field.get("field_label", ""),
+        *(field.get("label_path") or []),
+        *(field.get("writing_rules") or []),
+        target.get("original_text", ""),
+        target.get("field_name", ""),
+        target.get("name", ""),
+        target.get("heading_text", ""),
+        *(target.get("options") or []),
+        *(cell.get("text", "") for cell in target.get("cells") or []),
+        *(native.get(key, "") for key in ("name", "prompt", "memo")),
+    ]
+    return any(_MANUAL_CONSENT_SIGNATURE.search(str(text)) for text in texts if text)
+
+
 def generate_grounded_sections_node(state: DraftWorkflowState) -> dict:
     """항목 내용을 생성하고 근거 검증 결과와 출처를 보존합니다."""
     allow_unverified = os.getenv("DRAFT_ALLOW_UNVERIFIED_VALUES", "1") == "1"
     all_fields = state.get("form_fields", [])
+    if len(all_fields) != len(state.get("field_evidence", [])):
+        raise ToolFailure("internal_error", "초안 항목과 근거 수가 일치하지 않습니다.")
+    manual = [i for i, field in enumerate(all_fields) if _requires_manual_consent_or_signature(field)]
+    if manual:
+        manual_indexes = set(manual)
+        remaining = [i for i in range(len(all_fields)) if i not in manual_indexes]
+        result = generate_grounded_sections_node({
+            **state,
+            "form_fields": [all_fields[i] for i in remaining],
+            "field_evidence": [state["field_evidence"][i] for i in remaining],
+        }) if remaining else {
+            "sections": [], "missing_information": list(state.get("form_extraction_warnings", []))
+        }
+        for index in manual:
+            field = all_fields[index]
+            message = f"{field['field_label']}: 동의 또는 서명 항목은 직접 확인하고 작성해 주세요."
+            result["sections"].append({
+                "field_key": field["field_key"],
+                "field_label": field["field_label"],
+                "position": field["position"],
+                "writing_rules": {
+                    "rules": field["writing_rules"], "required": field["required"],
+                    "value_status": field["value_status"],
+                },
+                "original_fill_target": field.get("fill_target"),
+                "fill_target": None,
+                "allow_unverified": False,
+                "verification_status": "not_checked",
+                "value_status": field["value_status"],
+                "content": "",
+                "sources": [],
+                "missing_information": [message],
+                "review_items": [{"category": "information", "message": message}],
+                "status": "needs_input",
+            })
+            result["missing_information"].append(message)
+        result["sections"].sort(key=lambda section: section["position"])
+        result["missing_information"] = list(dict.fromkeys(result["missing_information"]))
+        return result
     located = [
         index for index, f in enumerate(all_fields)
         if (f.get("fill_target") or {}).get("kind") == "hancom_location"
