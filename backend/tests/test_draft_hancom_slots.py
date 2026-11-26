@@ -332,3 +332,68 @@ def test_cell_with_only_column_control_is_writable():
     picture = ET.fromstring(f'<hp:subList {ns}><hp:p><hp:run><hp:ctrl><hp:fieldBegin/></hp:ctrl></hp:run></hp:p></hp:subList>')
     assert _safe_cell_content(column) is True
     assert _safe_cell_content(picture) is False
+
+
+def date_field(path, kind="inline"):
+    return {"field_label": " > ".join(path), "label_path": path,
+            "fill_target": {"kind": "table_cell", "slot_kind": kind, "cells": [{"row": 0, "column": 0, "text": ""}]}}
+
+
+@pytest.mark.parametrize("path,value,expected", [
+    (["신청서", "월"], "2026-09-02", "09"),
+    (["신청서", "일"], "2026-09-02", "02"),
+    (["신청서", "인턴기간", "시작 월"], "2026년 10월 1일 ~ 2026년 12월 31일", "10"),
+    (["신청서", "인턴기간", "종료 일"], "2026년 10월 1일 ~ 2026년 12월 31일", "31"),
+    (["신청서", "인턴 기간", "종료", "월"], "2026.10.01 ~ 2026.12.31", "12"),
+    (["신청서", "근무 시간", "오후", "시"], "09:00~18:00", "18"),
+    (["신청서", "근무 시간", "오전", "분"], "09:30~18:00", "30"),
+    (["신청서", "월"], "9", "9"),
+])
+def test_full_date_is_split_into_the_divided_date_cells(path, value, expected):
+    from app.services.llm.ljh.doc_draft_slots import slot_content_problem
+
+    field = date_field(path)
+    completed = complete_template_value(field, value)
+    assert completed == expected
+    assert slot_content_problem(field, completed) is None
+
+
+def test_text_in_a_divided_date_cell_is_rejected():
+    from app.services.llm.ljh.doc_draft_slots import slot_content_problem
+
+    field = date_field(["신청서", "일"])
+    assert complete_template_value(field, "주식회사 가나") == "주식회사 가나"
+    assert slot_content_problem(field, "주식회사 가나") is not None
+
+
+def test_two_space_month_blank_after_year_is_a_slot():
+    from app.services.llm.ljh.form_slots import inline_blank_labels
+
+    assert inline_blank_labels(" 2026년   월   일 ~ 2026년  월   일") == ["시작 월", "시작 일", "종료 월", "종료 일"]
+
+
+def test_value_copied_down_repeated_rows_is_kept_only_in_the_first_row():
+    def section(label, content):
+        return {"field_label": f"기업현황 > {label}", "content": content,
+                "fill_target": {"slot_kind": "blank"}, "verification_status": "passed",
+                "missing_information": [], "review_items": []}
+
+    sections = [section("사업의 종류(업태)", "제조업"), section("사업의 종류(업태) 2", "제조업"),
+                section("사업의 종류(업태) 3", "도소매업"), section("사업의 종류(업태) 4", "제조업")]
+    block_repeated_sibling_values(sections)
+    assert [s["fill_target"] is not None for s in sections] == [True, False, True, False]
+
+
+def test_model_answers_are_matched_to_fields_by_number_not_order():
+    from app.services.llm.ljh.doc_draft_workflow import GeneratedSection, _answers_by_field_number
+
+    answers = [GeneratedSection(field_number=2, content="2016년 4월"),
+               GeneratedSection(field_number=1, content="가나전자"),
+               GeneratedSection(field_number=3, content="구미시")]
+    assert [a.content for a in _answers_by_field_number(answers, 3)] == ["가나전자", "2016년 4월", "구미시"]
+    # 번호가 없으면 이전처럼 순서대로
+    assert _answers_by_field_number([GeneratedSection(content="a")], 1)[0].content == "a"
+    # 한 항목을 빠뜨리고 다른 번호를 두 번 쓰면 어느 칸의 답인지 알 수 없으므로 다시 요청합니다.
+    with pytest.raises(ValueError):
+        _answers_by_field_number([GeneratedSection(field_number=2, content="x"),
+                                  GeneratedSection(field_number=2, content="y")], 2)

@@ -2019,6 +2019,50 @@ class DraftGenerationBatchTests(unittest.TestCase):
         )
         self.assertEqual(result["missing_information"], [])
 
+    @patch.dict(os.environ, {"DRAFT_ALLOW_UNVERIFIED_VALUES": "0"})
+    def test_answers_are_placed_by_field_number_and_bad_numbers_split_the_batch(self):
+        real_client = httpx.Client
+        batches = []
+
+        def respond(request):
+            payload = json.loads(request.content)
+            input_fields = json.loads(payload["messages"][1]["content"])["fields"]
+            batches.append([field["label"] for field in input_fields])
+            schema = payload["format"]["$defs"]["GeneratedSection"]
+            # 번호를 내용보다 먼저, 묶음의 번호 범위 안에서만 쓰게 합니다.
+            self.assertEqual(list(schema["properties"])[0], "field_number")
+            self.assertEqual(schema["properties"]["field_number"]["enum"],
+                             list(range(1, len(input_fields) + 1)))
+            self.assertEqual([field["number"] for field in input_fields],
+                             list(range(1, len(input_fields) + 1)))
+            answers = [
+                {"field_number": field["number"], "content": f"Draft for {field['label']}",
+                 "evidence_label": field["label"], "evidence_indexes": [0]}
+                for field in input_fields
+            ]
+            if len(input_fields) == 4:
+                # 첫 묶음: 번호 2를 두 번 쓰고 1을 빠뜨린 답 → 어느 칸의 답인지 모름
+                answers[0]["field_number"] = 2
+            else:
+                answers.reverse()  # 순서를 바꿔도 번호로 제자리에 들어가야 합니다.
+            return httpx.Response(200, json={
+                "done": True, "message": {"content": json.dumps({"sections": answers})},
+            })
+
+        with patch(
+            "app.services.llm.ljh.doc_draft_workflow.get_agent_llm", return_value=self.llm,
+        ), patch(
+            "app.services.llm.ljh.doc_draft_workflow.httpx.Client",
+            side_effect=lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(respond)),
+        ):
+            result = generate_grounded_sections_node(self.fields_state(4))
+
+        self.assertEqual([len(batch) for batch in batches], [4, 2, 2])
+        self.assertEqual(
+            [section["content"] for section in result["sections"]],
+            [f"Draft for Field {index:03d}" for index in range(4)],
+        )
+
     def test_unusable_single_field_answer_skips_only_that_field_and_says_where(self):
         real_client = httpx.Client
         state = self.fields_state(5)
