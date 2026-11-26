@@ -199,9 +199,31 @@ VERIFICATION_REQUEST = re.compile(
 )
 
 
+# Read-only intents a clear "작성해줘" request must not be answered with.
+DRAFT_OVERRIDABLE_INTENTS = {
+    "company_search", "missing_information", "company_status",
+    "eligibility_check", "submission_checklist", "notice_search",
+}
+
+
+def explicit_draft_create(content: str) -> bool:
+    """"신청서 작성해줘"처럼 초안 생성을 분명히 요청한 문장인지(따옴표 속 파일명·인용은 제외)."""
+    unquoted = re.sub(r"'[^'\n]*'|\"[^\"\n]*\"|‘[^’\n]*’|“[^”\n]*”|`[^`\n]*`",
+                      lambda match: " " * len(match.group()), content)
+    found = DRAFT_CREATE_REQUEST.search(unquoted)
+    if not found:
+        return False
+    sentence = re.split(r"[.!?。\n]", unquoted[found.start():], maxsplit=1)[0]
+    return not DRAFT_CREATE_NON_EXECUTING.search(sentence)
+
+
 def route_information_request(plan: "RequestIntent", content: str,
                               can_check_submission: bool = False) -> "RequestIntent":
     """Never let a small model answer a non-draft information request from its own knowledge."""
+    if plan.intent in DRAFT_OVERRIDABLE_INTENTS and explicit_draft_create(content):
+        # 파일명에 "신청서"가 들어간 작성 요청을 모델이 제출서류 확인 등으로 분류해도
+        # 분명한 작성 요청이면 초안 작성으로 보냅니다.
+        return plan.model_copy(update={"intent": "draft_create", "query": None})
     if plan.intent == "notice_search" and (not plan.query or len(plan.query) < 2):
         return plan.model_copy(update={"query": content.strip()[:300]})
     if plan.intent in ("company_search", "other") and VERIFICATION_REQUEST.search(content) \
