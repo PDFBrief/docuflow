@@ -332,6 +332,11 @@ def model_request(stage, payload, schema, args):
         # A model trained for requirement extraction (training/company_requirements) is used
         # for this stage only; every other stage keeps the general model.
         llm=replace(llm,model=os.environ['COMPANY_INFORMATION_OUTLINE_MODEL'])
+    from . import sections
+    if stage in sections.STAGES:
+        section_model = sections.model_override()
+        if section_model:
+            llm = replace(llm, model=section_model)
     if getattr(args, 'request_timeout_seconds', None):
         llm = replace(llm, timeout=args.request_timeout_seconds)
     from . import chain

@@ -39,7 +39,7 @@ def notice_outline_path(args, scoped):
     filtering = [generation_model_key(), request_system('applicant_filter'), request_system('applicant_check')] \
         if applicant_filter.enabled() else None
     # Section extraction replaces the outline when enabled; its prompts decide the result.
-    by_section = [generation_model_key(), sections.MAX_ITEMS, sections.SEGMENT_CHARS,
+    by_section = [sections.model_override() or generation_model_key(), sections.MAX_ITEMS, sections.SEGMENT_CHARS,
                   *[request_system(stage) for stage in sections.STAGES]] if sections.enabled() else None
     key = hashlib.sha256(json.dumps([OUTLINE_CACHE_VERSION, [[str(r['id']), r['text']] for r in scoped],
         model, args.generation_context, args.chain_max_sections, request_system('outline'),
@@ -108,8 +108,12 @@ def _run_bounded_chain(reports, corpus, args, *, generate, embed, notice_corpus,
                     {str(d['owner_id']) for d in reports if d.get('owner_id')})
     if not owners:
         raise ValueError('No authorized upload owner in retrieval reports')
-    signature = hashlib.sha256(json.dumps([reports, corpus, notice_corpus, generation_model_key(),
-        args.generation_context], sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+    signature_inputs = [reports, corpus, notice_corpus, generation_model_key(), args.generation_context]
+    section_model = section_reader.model_override() if section_reader.enabled() else None
+    if section_model:
+        signature_inputs.append(section_model)
+    signature = hashlib.sha256(json.dumps(signature_inputs, sort_keys=True, ensure_ascii=False,
+                                          default=str).encode()).hexdigest()
     state_path = args.output / 'bounded-state.json'
     state = json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else {'signature': signature, 'owners': {}}
     if state['signature'] != signature:
