@@ -57,7 +57,7 @@ export function ClassificationPanel({ noticeId, documents, onResult }: {
       </div>
       {value.enabled && value.items.some(i => !['completed', 'needs_review', 'failed'].includes(i.status)) && <progress aria-label="문서 분류 진행률" value={completed} max={Math.max(1, value.items.length)} />}
       {editing && <div className="classification-editor">
-        <p>위에서부터 대표 태그 우선순위를 적용해요. 한 파일에 여러 태그가 붙을 수 있어요.</p>
+        <p>단락마다 가장 가까운 분류 하나만 붙고, 파일에는 가장 많이 나온 분류 하나가 붙어요. 비슷하면 위에 있는 분류를 골라요.</p>
         {categories.map((category, index) => <div className="classification-category" key={index}>
           <input aria-label={`분류 ${index + 1} 이름`} value={category.name} maxLength={60} placeholder="분류 이름" onChange={e => setCategories(categories.map((c, i) => i === index ? { ...c, name: e.target.value } : c))} />
           <input aria-label={`분류 ${index + 1} 설명`} value={category.description} maxLength={300} placeholder="이 분류에 들어갈 내용" onChange={e => setCategories(categories.map((c, i) => i === index ? { ...c, description: e.target.value } : c))} />
@@ -72,7 +72,7 @@ export function ClassificationPanel({ noticeId, documents, onResult }: {
         {item.error && <p role="alert">분류 처리 실패 ({item.error}). 기존 문서 기능은 계속 이용할 수 있어요.</p>}
         {item.paragraphs.map(p => <div className="classification-paragraph" key={p.id}>
           <p>{p.page ? `${p.page}쪽 · ` : ''}{p.needs_review ? '모델 응답을 확인하지 못했습니다. 태그를 직접 선택하거나 재시도해 주세요.' : p.quote || '분류 근거 없음'} {p.reviewed && '· 사용자 수정'}</p>
-          <div>{value.categories.map(c => <label key={c.name}><input type="checkbox" checked={p.labels.includes(c.name)} disabled={busy || !['completed', 'needs_review'].includes(item.status)} onChange={e => void apply(() => editClassification(noticeId, item.documentId, p.id, e.target.checked ? [...p.labels, c.name] : p.labels.filter(l => l !== c.name)))} />{c.name}</label>)}</div>
+          <div>{value.categories.map(c => <label key={c.name}><input type="checkbox" checked={p.labels.includes(c.name)} disabled={busy || !['completed', 'needs_review'].includes(item.status)} onChange={e => void apply(() => editClassification(noticeId, item.documentId, p.id, e.target.checked ? [c.name] : []))} />{c.name}</label>)}</div>
         </div>)}
       </details>)}
     </>}
