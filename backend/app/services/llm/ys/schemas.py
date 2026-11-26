@@ -1,5 +1,5 @@
 """Validated, model-visible arguments for a single scoped draft edit."""
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import Field, PrivateAttr, model_validator
@@ -8,6 +8,7 @@ from app.services.llm.contracts import ToolInput
 
 
 class GetDraftInput(ToolInput):
+    _suggest_typos: bool = PrivateAttr(default=False)
     draft_id: UUID | None = Field(default=None, description="조회 결과에서 확인한 초안 ID.")
     draft_title: str = Field(default="", max_length=500, description="초안을 구분할 제목. 생략하면 현재 공고의 초안을 조회한다.")
     latest_created: bool = Field(default=False, description="사용자가 방금 작성한 초안이나 가장 최근에 작성한 초안을 지정한 경우만 true.")
@@ -35,6 +36,14 @@ class SelectedDraftFields(ToolInput):
     section_ids: tuple[UUID, ...] = Field(min_length=1)
     replacement: str = Field(min_length=1, max_length=8000)
     action: Literal["set_value"] = "set_value"
+    _single_edit_per_request: bool = PrivateAttr(default=True)
+
+
+class DraftFieldValues(ToolInput):
+    """Assignments resolved by the server against a single draft revision."""
+    draft_id: UUID
+    expected_revision: int = Field(ge=1)
+    values: dict[UUID, Annotated[str, Field(min_length=1, max_length=8000)]] = Field(min_length=1)
     _single_edit_per_request: bool = PrivateAttr(default=True)
 
 

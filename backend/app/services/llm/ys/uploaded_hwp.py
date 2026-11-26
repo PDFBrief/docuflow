@@ -12,7 +12,7 @@ from app.services.llm.contracts import ToolFailure
 HWP_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 
 
-def edit_hwp(content, arguments):
+def edit_hwp(content, arguments, *, inspect_dates=False, selected_dates=None):
     if arguments.page_number is not None:
         raise ToolFailure("invalid_arguments", "HWP는 현재 전체 문서 수정만 지원합니다. 페이지 번호를 빼고 요청해 주세요.")
     if not content.startswith(HWP_MAGIC):
@@ -22,6 +22,10 @@ def edit_hwp(content, arguments):
         raise ToolFailure("unavailable", "HWP 변환 서버 주소가 설정되지 않았습니다.")
     excluded = {"filename"} if arguments.field_direction else {"filename", "field_direction"}
     request = arguments.model_dump(exclude=excluded)
+    if inspect_dates:
+        request["inspect_dates"] = True
+    if selected_dates:
+        request["date_targets"] = [{k: item[k] for k in ("path", "original_text")} for item in selected_dates]
     try:
         response = httpx.post(base_url + "/edit/hwp",
             files={"file": ("source.hwp", content, "application/x-hwp")},

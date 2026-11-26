@@ -7,6 +7,7 @@ from itertools import groupby
 import pymupdf as pdf
 
 from app.services.llm.contracts import ToolFailure
+from .date_fields import DATE_LINE, date_assignment
 
 
 FIELD_MATCH_VERSION = 3
@@ -323,6 +324,20 @@ def table_field_values(page, lines, labels, field_direction=None):
     return fields
 
 
+def pdf_date_fields(document, page_number=None):
+    for page in document:
+        if page_number and page.number + 1 != page_number:
+            continue
+        for line, (direction, chars) in enumerate(lines_on(page), 1):
+            if abs(direction[0] - 1) > .001 or abs(direction[1]) > .001:
+                continue
+            match = DATE_LINE.fullmatch("".join(c["c"] for c in chars))
+            if match and len(match[1]) <= 200:
+                yield dict(page_number=page.number + 1, original_text=match[1], date_slot=True,
+                           location=f"{page.number + 1}쪽 {line}번째 줄",
+                           rect=char_bounds(chars[match.start(1):match.end(1)]))
+
+
 def resolve_field_values(document, arguments, *, field_label=None, allow_missing=False):
     """Resolve inline values or table cells to the right of or below a label."""
     requested = reformat_hint(arguments.field_hint)
@@ -333,6 +348,7 @@ def resolve_field_values(document, arguments, *, field_label=None, allow_missing
     labels = (hint,)
     label = re.compile(r"^\s*" + field_label_pattern(labels) + r"(?=$|\s|[:：|])\s*(?P<separator>[:：|])?\s*")
     fields = []
+    date_request = date_assignment(arguments) and field_label is None
     for page in document:
         if arguments.page_number and page.number + 1 != arguments.page_number:
             continue
@@ -340,6 +356,8 @@ def resolve_field_values(document, arguments, *, field_label=None, allow_missing
         table_fields = table_field_values(page, lines, labels, arguments.field_direction)
         for direction, chars in lines:
             source = "".join(c["c"] for c in chars)
+            if date_request and (requested == "년월일" or DATE_LINE.fullmatch(source)):
+                continue
             match = label.match(source)
             if not match:
                 continue
@@ -374,6 +392,8 @@ def resolve_field_values(document, arguments, *, field_label=None, allow_missing
             while selected and selected[-1]["c"].isspace():
                 selected = selected[:-1]
             fields.append(dict(page_number=page.number + 1, original_text=value, rect=char_bounds(selected)))
+    if not fields and date_request:
+        fields = list(pdf_date_fields(document, arguments.page_number))
     if field_label is not None:
         # An inferred field can update one value, not a cell containing several values.
         fields = [{**field, "field_label": field_label, "field_match_version": FIELD_MATCH_VERSION}
@@ -432,6 +452,8 @@ def assign_pdf_field(content, arguments, *, selected_fields=None):
             fail("지정한 페이지가 문서에 없습니다.")
         if selected_fields is None:
             fields = resolve_field_values(document, arguments)
+            if len(fields) > 1 and any(f.get("date_slot") for f in fields):
+                fail("날짜 입력 칸이 여러 곳입니다. 수정할 위치를 선택해 주세요.")
         else:
             if any(field.get("field_label") and field.get("field_match_version") != FIELD_MATCH_VERSION
                    for field in selected_fields):
