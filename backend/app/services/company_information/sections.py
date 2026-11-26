@@ -33,6 +33,11 @@ class SectionExtractionError(ValueError):
     pass
 
 
+def model_override():
+    """공고 구역 분류와 추출에 사용할 전용 모델 이름을 읽는다."""
+    return os.getenv('COMPANY_INFORMATION_SECTION_MODEL', '').strip() or None
+
+
 def enabled():
     return os.getenv('COMPANY_INFORMATION_SECTION_EXTRACTION', 'true').strip().lower() not in ('0', 'false', 'no', 'off')
 
