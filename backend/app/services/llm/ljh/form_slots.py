@@ -43,6 +43,8 @@ class Slot(TypedDict):
     blank_index: int | None
     # 선택지가 칸마다 나뉜 선택 자리: cells와 같은 순서의 선택지 이름
     cell_options: list[str] | None
+    # 칸 오른쪽에 양식이 이미 적어 둔 단위("시간", "월"). 값에서는 뺍니다.
+    unit: str | None
 
 
 # 빈 상자만 선택 표시로 봅니다(■ ▣는 양식에서 대개 글머리표). U+F03C5는 한글 기호 글꼴 상자.
@@ -54,10 +56,16 @@ _PHONE_PREFIX = re.compile(r"^\s*\d{2,4}\s*-\s*$")
 _GUIDE = re.compile(r"(기입|기재|작성|삽입|입력|첨부)(하|해|할)?\s*(주십시오|주세요|바랍니다)?\s*\)?\s*$")
 # 글자 안의 빈칸: "(    )", ": )", "____", 공백 여러 개 뒤의 % ) 건 등
 # 빈칸 모양: "(   )", "____", "(주요고객 :   )", "   %", "예금주 :      계좌번호 :"(콜론 뒤 공백·줄 끝)
+# 대괄호 빈칸: 단위 앞의 "[   ]일", "[세전      ]원", "[  직접기입  ]"
+# (단위가 없는 "정책지정 [  ] 품목공모 [  ]"는 선택 표시라 빈칸이 아닙니다.)
 _INLINE_BLANK = re.compile(
-    r"\(\s+\)|（\s+）|_{2,}|[:：]\s*\)|\s{3,}(?=[%)건원명개])|[:：][ \t\u00a0]{3,}|[:：][ \t\u00a0]*(?=\n|$)"
+    r"[\[［][ \t\u00a0]+[\]］](?=[ \t\u00a0]*(?:%|건|원|명|개|년|월|일|시간|시|분|세|달러|만원|천원|백만원)(?![가-힣]))"
+    r"|[\[［][ \t\u00a0]*직접[ \t\u00a0]*기입[ \t\u00a0]*[\]］]"
+    r"|[\[［][가-힣A-Za-z]{1,6}[ \t\u00a0]{3,}[\]］]|"
+    r"\(\s+\)|（\s+）|_{2,}|[:：]\s*\)|\s{3,}(?=[%)건원명개]|[월일시분](?![가-힣]))|[:：][ \t\u00a0]{3,}|[:：][ \t\u00a0]*(?=\n|$)"
 )
-_SENTENCE_END = re.compile(r"(다|요|니다|시오|바랍니다)[.!]?\s*$")
+# "개요", "주요", "필요"처럼 '요'로 끝나는 낱말은 문장 끝이 아닙니다.
+_SENTENCE_END = re.compile(r"(다|[세어아해]요|니다|시오|바랍니다)[.!]?\s*$")
 _OUTLINE_LINE = re.compile(r"^\s*[ㅇ○◯•\-·]\s*\S")
 # 숫자 칸 옆의 단위만 있는 칸은 자리 이름이 아닙니다.
 _UNIT_ONLY = re.compile(r"^(원|달러|명|개|건|%|백만\s*원|천원|만원|USD|KRW)$")
@@ -72,6 +80,21 @@ _UNIT_AFTER = re.compile(r"[ \t]*(%|건|원|명|개|년|월|일|세|달러|만�
 _FORM_NUMBER = re.compile(r"^(서식|붙임|별지|별첨|참고|양식)\s*(제?\s*\d+\s*호?)?$")
 # 사진·사본을 붙이는 자리(값을 쓰는 칸이 아님)
 _ATTACHMENT_AREA = re.compile(r"사본|사진|이미지|스캔")
+# 칸으로 나뉜 대괄호 "[ | (빈 칸) | ]". 여는 칸이 "["뿐이면 선택 칸, 앞에 글자가 있으면 값 칸
+# ("▪ 1일 기준 :[ | (빈 칸) | ]시간").
+_OPEN_BRACKET = re.compile(r"^\s*(?P<name>.*?)\s*[\[［]\s*$", re.S)
+_CLOSE_BRACKET = re.compile(r"^\s*[\]］]\s*(?P<rest>.*)$", re.S)
+# 선택 칸에 이미 찍혀 있는 표시(필수 항목). 이 칸은 건드리지 않습니다.
+_CHECK_MARK = re.compile(r"^[○◯●OoＯVv✓✔■☑]$")
+# 대괄호 선택 칸에 쓰는 표시("[ ] 에는 ○ 기입")
+BRACKET_MARK = "○"
+# 칸 바로 오른쪽의 단위("월", "일 ~ 2026년", "분 (▸휴게시간…)", "]시간")
+_UNIT_LEAD = re.compile(r"^(시간|개월|년|월|일|시|분)(?![가-힣])")
+# 숫자·단위·물결만 있는 칸("2026년", "월", "일 ~ 2026년", "분 ~"): 날짜·시간 조각이라 자리 이름이 아님
+_UNIT_FRAGMENT = re.compile(r"^[\d\s~∼]*(?:(?:시간|개월|년|월|일|시|분)[\d\s~∼]*)+$")
+_BULLETS = " \t▪•·-/"
+# "항목 | 내용" 표의 내용 열 머리글
+_CONTENT_HEADERS = ("내용", "작성내용", "기재내용", "세부내용")
 
 
 def _clean(text: str) -> str:
@@ -151,15 +174,25 @@ def inline_blank_labels(text: str) -> list[str]:
     for match in _INLINE_BLANK.finditer(text):
         line_start = text.rfind("\n", 0, match.start()) + 1
         before = text[max(line_start, previous_end):match.start()]
-        before = re.sub(r"^[\sㅇ○◯•\-·(（]+", "", before).rstrip(" \t(（:：")
+        before = re.sub(r"^[\]］][^\s/]*\s*/?", "", before)  # 앞 대괄호의 닫는 글자("]일 / ")
+        before = re.sub(r"^[\sㅇ○◯•▪\-·(（]+", "", before).rstrip(" \t(（:：[［")
         # 넓은 공백 앞은 앞 항목의 글자입니다("(   )은행    계좌번호 :" → "계좌번호").
-        before = re.split(r"[ \t\u00a0]{2,}", before)[-1]
+        before = re.split(r"[ \t\u00a0]{2,}", before)[-1].lstrip(" ▪•·-/")
         label = compact_label(before).strip(" :")
+        if not label and match.group()[0] in "[［":
+            # "[세전      ]원": 대괄호 안 글자가 이름입니다.
+            label = re.sub(r"[\[\]［］\s]|직접\s*기입", "", match.group())
         unit = None
         if not match.group().endswith((")", "）")) or match.group().startswith(("(", "（")):
             found = _UNIT_AFTER.match(text, match.end())
             unit = found.group(1) if found else None
         previous_end = match.end()
+        if unit in ("년", "월", "일") and (not label or _UNIT_FRAGMENT.match(label)):
+            # "2026년   월   일 ~ 2026년  월   일": 앞 글자는 날짜 조각이므로 시작/종료 + 단위로 부릅니다.
+            tilde = re.search("[~∼]", text)
+            prefix = ("종료" if tilde.start() < match.start() else "시작") if tilde else ""
+            label, unit = f"{prefix} {unit}".strip(), None
+            previous_end = found.end()
         if unit:
             label = f"{label} ({unit})" if label else unit
             previous_end = found.end()  # 단위는 다음 빈칸 이름에 넣지 않습니다.
@@ -183,10 +216,13 @@ def fill_inline(text: str, values: dict[int, str]) -> str:
         blank = match.group()
         value = values[index].replace("\n", " ").strip()
         # 빈칸 바로 뒤 글자("(   )은행", "(   )건")를 값이 다시 쓰면 뺍니다("하나은행" → "하나").
-        suffix = re.match(r"[)）]?\s*([가-힣A-Za-z%]+)", text[match.end() - (blank[-1] in ")）"):])
+        suffix = re.match(r"[)）\]］]?\s*([가-힣A-Za-z%]+)", text[match.end() - (blank[-1] in ")）]］"):])
         if suffix and value.endswith(suffix.group(1)) and len(value) > len(suffix.group(1)):
             value = value[: -len(suffix.group(1))].strip()
-        if blank[0] in "(（":
+        if blank[0] in "[［":
+            inner = re.sub(r"[\[\]［］]|직접\s*기입", "", blank).strip()
+            filled = f"{blank[0]}{inner} {value} {blank[-1]}" if inner else f"{blank[0]} {value} {blank[-1]}"
+        elif blank[0] in "(（":
             filled = f"{blank[0]} {value} {blank[-1]}"
         elif blank[0] in ":：" and blank.rstrip().endswith(")"):
             filled = f"{blank[0]} {value} )"
@@ -440,6 +476,7 @@ def _mark_hint_cells(cells: list[Cell], grid, kinds) -> None:
     2) 입력 칸이 대부분인 줄에서 바로 위가 열 머리글이면 입력 칸입니다.
        (머리글 "휴대전화" 아래의 "책임자명의 번호")
     두 경우 모두 오른쪽이 입력 칸이면 항목명으로 둡니다("이메일 | (빈칸)").
+    3) "항목 | 내용" 표의 내용 열에 적힌 안내("주소", "총 인원 / R&D 인력 비중 등")는 입력 칸입니다.
     """
     original = dict(kinds)
 
@@ -464,7 +501,40 @@ def _mark_hint_cells(cells: list[Cell], grid, kinds) -> None:
         """머리글만 있는 줄(입력 칸이 없음)."""
         return bool(rows.get(row)) and all(original[_key(c)] in ("label", "note") for c in rows[row])
 
+    def content_column(cell: Cell) -> bool:
+        """'항목 | 내용' 표의 내용 열 칸(왼쪽은 항목명, 위쪽 머리글은 '내용', 줄의 오른쪽 끝)."""
+        left = grid.get((cell["row"], cell["column"] - 1))
+        if left is None or left["row"] != cell["row"] or original[_key(left)] != "label":
+            return False
+        if grid.get((cell["row"], cell["column"] + cell["column_span"])) is not None:
+            return False  # 내용 열 안의 하위 머리글("담당자 | 소속 | 이름 …")은 입력 칸이 아님
+        row = cell["row"] - 1
+        while row >= 0:
+            upper = grid.get((row, cell["column"]))
+            if upper is None:
+                return False
+            if (header_row(upper["row"]) and original[_key(upper)] == "label"
+                    and re.sub(r"\s+", "", upper["text"]) in _CONTENT_HEADERS):
+                # 두 칸짜리 머리글("항목 | 내용")만 봅니다. "항목 | 점수 | 내용"의 내용 열은 고정 문항입니다.
+                item = grid.get((upper["row"], left["column"]))
+                return (_covers(upper, cell) and len(rows[upper["row"]]) == 2
+                        and item is not None and original[_key(item)] == "label")
+            row = upper["row"] - 1
+        return False
+
+    def guide_beside_label(cell: Cell) -> bool:
+        """'운영 계획 | *월별 … 기술⏎*실제로 … 기입', '상장 여부 | 예: 비상장 / 코스닥 상장'처럼
+        항목명 오른쪽 끝 칸의 작성 안내(* ※ 예:). 표 중간의 '예)' 견본 줄은 건드리지 않습니다."""
+        left = grid.get((cell["row"], cell["column"] - 1))
+        right = grid.get((cell["row"], cell["column"] + cell["column_span"]))
+        text = _clean(cell["text"])
+        return ((text.startswith(("※", "*")) or re.match(r"^예\s*[:：)）]", text)) and right is None
+                and left is not None and left["row"] == cell["row"] and original[_key(left)] == "label")
+
     for cell in cells:
+        if original[_key(cell)] in ("label", "note") and (content_column(cell) or guide_beside_label(cell)):
+            kinds[_key(cell)] = "placeholder"
+            continue
         if original[_key(cell)] != "label":
             continue
         right = grid.get((cell["row"], cell["column"] + cell["column_span"]))
@@ -496,12 +566,113 @@ def _mark_hint_cells(cells: list[Cell], grid, kinds) -> None:
             kinds[_key(cell)] = "placeholder"
 
 
+def _brackets(cells: list[Cell], grid) -> dict[tuple[int, int], dict]:
+    """같은 줄에서 "[ | 칸 | ]"로 나뉜 대괄호를 찾습니다. {가운데 칸: 정보}
+
+    - 선택 칸: 여는 칸이 "["뿐이고 이름은 그 왼쪽 칸(" 대기업 | [ | | ]"). 가운데에 ○ 등이
+      이미 있으면 checked(필수 항목에 미리 찍힌 표시)입니다.
+    - 값 칸: 여는 칸 앞에 이름이 있음("▪ 1일 기준 :[ | | ]시간"). 닫는 칸의 단위를 함께 둡니다.
+    """
+    found: dict[tuple[int, int], dict] = {}
+    for cell in cells:
+        opening = _OPEN_BRACKET.match(cell["text"] or "")
+        if not opening:
+            continue
+        middle = grid.get((cell["row"], cell["column"] + cell["column_span"]))
+        if middle is None or middle["row"] != cell["row"]:
+            continue
+        close = grid.get((cell["row"], middle["column"] + middle["column_span"]))
+        closing = _CLOSE_BRACKET.match(close["text"] or "") if close is not None else None
+        mark = _clean(middle["text"])
+        if closing is None or close["row"] != cell["row"] or (mark and not _CHECK_MARK.match(mark)):
+            continue
+        info = {"open": _key(cell), "close": _key(close), "name": "", "name_cell": None,
+                "checkbox": not _clean(opening.group("name")), "checked": bool(mark), "unit": None}
+        if info["checkbox"]:
+            left = grid.get((cell["row"], cell["column"] - 1))
+            name = _clean(left["text"]).strip(_BULLETS) if left is not None and left["row"] == cell["row"] else ""
+            if not name or len(name) > _MAX_OPTION_CHARS or _OPEN_BRACKET.match(left["text"]):
+                continue
+            info["name"], info["name_cell"] = compact_label(name), _key(left)
+        else:
+            if mark:
+                continue
+            info["name"] = compact_label(_clean(opening.group("name")).strip(_BULLETS + ":："))
+            unit = _UNIT_LEAD.match(_clean(closing.group("rest")))
+            info["unit"] = unit.group(1) if unit else None
+        found[_key(middle)] = info
+    return found
+
+
+def _cell_kinds(cells: list[Cell]) -> tuple[list[Cell], dict, dict, dict]:
+    """칸 역할을 정합니다. (이름을 고친 칸 목록, grid, kinds, 대괄호 정보)
+
+    대괄호 값 칸의 여는 칸은 이름만 남깁니다("▪ 1일 기준 :[" → "1일 기준").
+    """
+    grid = _grid(cells)
+    kinds = {_key(c): classify_cell(c["text"]) for c in cells}
+    brackets = _brackets(cells, grid)
+    renamed: dict[tuple[int, int], str] = {}
+    for middle, info in brackets.items():
+        if kinds[info["close"]] != "inline":  # "]일 / ▪ 근무요일 : [  직접기입  ]"은 자기 빈칸이 있음
+            kinds[info["close"]] = "note"
+        if info["checkbox"]:
+            kinds[info["open"]] = "note"
+            kinds[info["name_cell"]] = "note"
+            kinds[middle] = "note" if info["checked"] else "option"
+        else:
+            kinds[info["open"]] = "label"
+            kinds[middle] = "blank"
+            renamed[info["open"]] = info["name"]
+    if renamed:
+        cells = [dict(c, text=renamed[_key(c)]) if _key(c) in renamed else c for c in cells]
+        grid = _grid(cells)
+    _mark_hint_cells(cells, grid, kinds)
+    return cells, grid, kinds, brackets
+
+
+def _split_unit(cell: Cell, grid, kinds) -> tuple[str | None, str] | None:
+    """칸으로 나뉜 날짜·시간 줄("2026년 | 00 | 월 | 00 | 일 ~ 2026년 | …", "오전 | | 시 | | 분 ~")
+    에서 이 칸의 (앞 이름, 단위). 단위는 칸 오른쪽 글자입니다. 해당 없으면 None.
+
+    앞 이름: 왼쪽의 의미 있는 글자("오전", "오후"). 없고 줄에 "~"가 있으면 "시작"/"종료".
+    """
+    def right_unit(c: Cell):
+        right = grid.get((c["row"], c["column"] + c["column_span"]))
+        if right is None or right["row"] != c["row"] or kinds[_key(right)] not in ("label", "note"):
+            return None
+        return _UNIT_LEAD.match(_clean(right["text"]))
+
+    unit = right_unit(cell)
+    if unit is None:
+        return None
+    row = sorted({_key(c): c for c in grid.values() if c["row"] == cell["row"]}.values(),
+                 key=lambda c: c["column"])
+    left = grid.get((cell["row"], cell["column"] - 1))
+    left_fragment = (left is not None and kinds[_key(left)] == "label"
+                     and _UNIT_FRAGMENT.match(_clean(left["text"])))
+    unit_cells = [c for c in row if kinds[_key(c)] in ("blank", "placeholder") and right_unit(c)]
+    if not left_fragment and len(unit_cells) < 2:
+        return None  # "기간 | (빈칸) | 개월"처럼 단위 칸 하나는 그대로 둡니다.
+    labels = [c for c in row if kinds[_key(c)] == "label"]
+    prefix, after_tilde = None, False
+    for other in reversed([c for c in labels if c["column"] < cell["column"]]):
+        text = _clean(other["text"])
+        if _UNIT_FRAGMENT.match(text):
+            after_tilde = after_tilde or bool(re.search("[~∼]", text))
+            continue
+        if other is not labels[0]:
+            prefix = compact_label(text.strip(_BULLETS))
+        break
+    if prefix is None and any(re.search("[~∼]", _clean(c["text"])) for c in labels):
+        prefix = "종료" if after_tilde else "시작"
+    return prefix, unit.group(1)
+
+
 def cell_context(cells: list[Cell], row: int, column: int,
                  title: str | list[str] | None = None) -> list[str]:
     """표 안의 한 칸이 놓인 자리의 이름 경로. 칸 속 표(중첩 표)의 상위 경로로 씁니다."""
-    grid = _grid(cells)
-    kinds = {_key(c): classify_cell(c["text"]) for c in cells}
-    _mark_hint_cells(cells, grid, kinds)
+    cells, grid, kinds, _ = _cell_kinds(cells)
     cell = grid.get((row, column))
     if cell is None:
         return _heading_path(title)
@@ -515,9 +686,7 @@ def find_slots(cells: list[Cell], title: str | list[str] | None = None,
     title은 표 바로 위 제목 문단(글자) 또는 이미 정해진 상위 경로(목록)입니다.
     skip은 자리로 보지 않을 칸(속에 다른 표가 든 칸 등)의 (행, 열)입니다.
     """
-    grid = _grid(cells)
-    kinds = {_key(c): classify_cell(c["text"]) for c in cells}
-    _mark_hint_cells(cells, grid, kinds)
+    cells, grid, kinds, brackets = _cell_kinds(cells)
     # "□ | 동의함 | □ | 동의하지 않음"처럼 상자만 있는 칸은 오른쪽 칸 글자가 선택지 이름입니다.
     # 그 이름 칸은 다른 자리의 머리글로 쓰지 않습니다.
     # "동의함 | □ | 동의하지 않음 | □"처럼 이름이 왼쪽에 있는 줄도 있습니다. 줄마다 모든 빈 상자에
@@ -541,6 +710,13 @@ def find_slots(cells: list[Cell], title: str | list[str] | None = None,
                     option_names[_key(box)] = _label_text(name, "label")
                     kinds[_key(name)] = "note"
                 break
+    # "대기업 | [ | | ]" 선택 칸의 이름은 "[" 왼쪽 칸입니다.
+    bracket_parts: set[tuple[int, int]] = set()
+    for middle, info in brackets.items():
+        bracket_parts.update({middle, info["open"], info["close"]})
+        if info["checkbox"]:
+            bracket_parts.add(info["name_cell"])
+            option_names[middle] = info["name"]
     heading = _heading_path(title)
     slots: list[Slot] = []
     option_groups: dict[tuple[str, ...], Slot] = {}
@@ -554,6 +730,7 @@ def find_slots(cells: list[Cell], title: str | list[str] | None = None,
             "text": _clean(cell["text"]),
             "blank_index": blank_index,
             "cell_options": None,
+            "unit": None,
         })
 
     for cell in sorted(cells, key=lambda c: (c["row"], c["column"])):
@@ -563,6 +740,9 @@ def find_slots(cells: list[Cell], title: str | list[str] | None = None,
         left = grid.get((cell["row"], cell["column"] - 1))
         if kind == "blank" and left is not None and kinds[_key(left)] == "option":
             continue  # 선택지 줄 끝의 남는 빈 칸
+        above = grid.get((cell["row"] - 1, cell["column"]))
+        if kind == "blank" and _key(cell) not in bracket_parts and above is not None and _key(above) in bracket_parts:
+            continue  # 대괄호 선택 칸 줄 아래의 장식용 빈 칸
         right = grid.get((cell["row"], cell["column"] + cell["column_span"]))
         if (
             kind == "blank" and left is not None and right is not None
@@ -575,6 +755,29 @@ def find_slots(cells: list[Cell], title: str | list[str] | None = None,
         path = [*heading, *_cell_path(cell, grid, kinds)]
         if kind == "placeholder" and _PHONE_PREFIX.match(cell["text"] or ""):
             path.append("전화번호")
+        unit = None
+        bracket = brackets.get(_key(cell))
+        split = _split_unit(cell, grid, kinds) if kind in ("blank", "placeholder") and not bracket else None
+        if bracket and not bracket["checkbox"]:
+            # 값 칸("1일 기준 :[ | | ]시간"): 이름 뒤에 단위를 붙입니다("1일 기준 (시간)").
+            unit = bracket["unit"]
+            if unit:
+                named = f"{bracket['name']} ({unit})"
+                path = [named if p == bracket["name"] else p for p in path]
+                if named not in path:
+                    path.append(named)
+        elif bracket and _key(cell) in option_names:
+            # 대괄호 선택 칸은 위 줄이 머리글만 있는 줄일 때만 열 머리글을 씁니다
+            # ("구분 | 상장여부" 아래는 쓰고, "오전 | 시 | 분" 아래 요일 칸은 쓰지 않음).
+            header = _header_above(cell, grid, kinds)
+            if header and not all(kinds[_key(c)] in ("label", "note")
+                                  for c in grid.values() if c["row"] == header[1]):
+                path = [*heading, *_left_labels(cell, grid, kinds)]
+        elif split:
+            # 날짜·시간 조각 칸: 왼쪽 조각 글자("2026년", "월") 대신 오른쪽 단위로 이름을 붙입니다.
+            prefix, unit = split
+            path = [p for i, p in enumerate(path) if i < len(heading) or not _UNIT_FRAGMENT.match(p)]
+            path += [part for part in (prefix, unit) if part]
         path = list(dict.fromkeys(p for p in path if p))
         if kind == "option":
             # 같은 머리글 아래 흩어진 선택지 칸들을 선택 자리 하나로 묶습니다.
@@ -583,7 +786,7 @@ def find_slots(cells: list[Cell], title: str | list[str] | None = None,
             if group is None:
                 group = {"row": cell["row"], "column": cell["column"], "kind": "choice",
                          "label": "", "label_path": path, "options": [], "cells": [],
-                         "text": "", "blank_index": None, "cell_options": []}
+                         "text": "", "blank_index": None, "cell_options": [], "unit": None}
                 option_groups[group_key] = group
                 slots.append(group)
             name = option_names.get(_key(cell)) or _label_text(cell, kind)
@@ -612,6 +815,7 @@ def find_slots(cells: list[Cell], title: str | list[str] | None = None,
         if any(re.search(r"작성\s*요령|삭제할\s*것", part) for part in path[len(heading):]):
             continue  # "작성요령(제출시 삭제할 것)" 같은 안내 칸
         add(cell, kind, path)
+        slots[-1]["unit"] = unit
     # 선택지가 하나도 없는 선택 자리는 뺍니다.
     slots = [slot for slot in slots if slot["kind"] != "choice" or slot["options"]]
     for slot in slots:
