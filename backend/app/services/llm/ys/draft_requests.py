@@ -1,6 +1,7 @@
 """Resolve structured draft edits against server-owned draft and section data."""
 
 import asyncio
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -39,7 +40,8 @@ DRAFT_EDIT_PROMPT = (
     "방금 작성한 초안을 가리키면 target=recent, 별도 제목으로 지정하면 named, 나머지는 unspecified로 반환하세요. "
     "선택한 파일 안에서 가리키는 표나 별지 제목은 section_heading에 원문 그대로 넣고 draft_title은 null로 두세요. "
     "구역명을 줄여 말해도 사용자가 지정한 구역 표현을 그대로 유지하세요. "
-    "항목명은 사용자가 쓴 언어 그대로 복사하고 번역하지 마세요. 파일명은 변경 전 값이 아닙니다. "
+    "'구역명란 성명 새값으로 바꿔줘'에서는 section_heading에 구역명, field_label에 성명을 넣으세요. "
+    "항목명은 오타까지 사용자의 표기 그대로 복사하세요. 번역하거나 맞춤법을 고치지 마세요. 파일명은 변경 전 값이 아닙니다. "
     "제목과 항목명은 요청에서 확인한 이름만 적으세요. 원문 일부를 바꿀 때 사용자가 지정한 기존 문구를 original_text에 적고, "
     "새 값이나 추가 문구는 사용자의 표현을 그대로 replacement에 적으세요. 인용부호는 값에서 제외하세요. "
     "빠진 내용은 null로 두세요. 첨부파일, 링크, 문서 ID, 초안 ID, 버전, 항목 ID를 선택하거나 추측하지 마세요."
@@ -88,6 +90,26 @@ def check_draft_selectors(context, draft_id, content, plan):
     return None
 
 
+def recover_assignment(content, plan):
+    """Recover a literal assignment if the planner duplicated its new value as the old text."""
+    if plan.action != "replace" or not plan.field_label or not plan.replacement or plan.original_text != plan.replacement:
+        return plan
+    command = content.strip()
+    ending = AFFIRMATIVE_EDIT.search(command)
+    if not ending:
+        return plan
+    match = re.fullmatch(re.escape(plan.field_label) + r"(?:란|항목)?(?:을|를|에)?\s+(.+?)(?:으로|로)\s*",
+                         command[:ending.start()])
+    if not match:
+        return plan
+    value = match[1].strip()
+    if value.startswith(('"', "'", "‘", "“")) or re.search(r"→|->", value):
+        return plan
+    if plan.replacement not in (value, command[match.start(1):]) or not direct_assignment(command, [plan.field_label], value):
+        return plan
+    return plan.model_copy(update={"action": "set_value", "original_text": None, "replacement": value})
+
+
 async def edit_requested_draft(get_tool: AgentTool, edit_tool: AgentTool, content: str, edit_json):
     context = edit_tool.context
     prompt = DRAFT_EDIT_PROMPT
@@ -102,6 +124,11 @@ async def edit_requested_draft(get_tool: AgentTool, edit_tool: AgentTool, conten
     if not plan.action or not (plan.field_label or plan.original_text):
         return "초안에서 수정할 항목명이나 원문과 변경할 내용을 함께 적어 주세요.", None
 
+    parsed_plan = recover_assignment(content, plan)
+    recovered_assignment = parsed_plan is not plan
+    plan = parsed_plan
+    if recovered_assignment and not context.edit_dialogue_enabled:
+        return "수정할 항목과 새 값을 확인할 수 있도록 요청을 다시 입력해 주세요.", None
     action = plan.action
     if action == "set_value" and not plan.field_label:
         return "값을 입력할 항목명을 적어 주세요.", None
@@ -114,6 +141,29 @@ async def edit_requested_draft(get_tool: AgentTool, edit_tool: AgentTool, conten
         value = replacement[len(plan.field_label):].lstrip()
         if direct_assignment(content, [plan.field_label], value):
             replacement = value
+    typed_label = None
+    if action == "set_value":
+        assignment = field_assignment_pattern(None, replacement).match(content.strip())
+        if assignment and direct_assignment(content, [assignment["label"]], replacement):
+            typed_label = assignment["label"]
+            if not direct_assignment(content, [plan.field_label], replacement):
+                # A planner may silently correct a typo. Look up what the user actually typed.
+                plan = plan.model_copy(update={"field_label": typed_label})
+        elif not plan.draft_title:
+            # Keep the explicitly named section even if the planner only returned the leaf.
+            scoped = re.fullmatch(r"(?P<heading>[^\n]{1,250}?)란(?:의|에서|에)?\s+(?P<assignment>.+)", content.strip())
+            if scoped:
+                command = scoped["assignment"]
+                field = field_assignment_pattern(None, replacement).match(command)
+                if field and direct_assignment(command, [field["label"]], replacement):
+                    plan = plan.model_copy(update={"section_heading": scoped["heading"].strip(),
+                                                   "field_label": field["label"]})
+            elif not plan.section_heading:
+                # Preserve a spoken qualifier even when the model kept only the leaf.
+                prefix, separator, _ = content.strip().partition(plan.field_label)
+                if (separator and prefix.strip() and len(prefix + separator) <= 300
+                        and prefix[-1].isspace() and direct_assignment(content, [prefix + separator], replacement)):
+                    plan = plan.model_copy(update={"field_label": (prefix + separator).strip()})
     if action in {"replace", "insert_after"} and not plan.original_text:
         return "초안에서 바꾸거나 뒤에 내용을 추가할 기존 문구를 적어 주세요.", None
     if action == "rewrite" and len(content) > 2000:
@@ -183,25 +233,34 @@ async def edit_requested_draft(get_tool: AgentTool, edit_tool: AgentTool, conten
         title = None
     if draft.error:
         return draft.error.message, None
-    if draft.missing_information:
+    sections = draft.data.get("sections", [])
+    short_heading = sections and (" > " in field_label or " " in field_label.strip()) and not any(
+        compact_field_label(field_label) in (compact_field_label(s["field_label"]),
+                                            compact_field_label(s["field_label"].rsplit(" > ", 1)[-1])) for s in sections)
+    suggest_typos = bool((draft.missing_information or short_heading or recovered_assignment) and draft.data.get("draft_id")
+                         and action == "set_value" and field_label and context.edit_dialogue_enabled)
+    if draft.missing_information and not suggest_typos:
         answer = "\n".join(draft.missing_information)
         if candidates := draft.data.get("drafts"):
             answer += "\n\n" + "\n".join(f"- {candidate['title']}" for candidate in candidates)
         return answer, None
     if title and not all(word in draft.data["title"].casefold() for word in title.casefold().split()):
         return "선택된 초안의 제목이 요청과 다릅니다. 수정할 초안 카드를 선택해 주세요.", None
-    sections = draft.data["sections"]
-    ambiguous = draft.data["matched_sections"] != 1 or (
+    needs_choice = suggest_typos or draft.data["matched_sections"] != 1 or (
         original and (len(sections[0].get("matches", [])) > 1 or sections[0].get("has_more_matches"))
     )
-    if ambiguous and context.edit_dialogue_enabled:
+    if needs_choice and context.edit_dialogue_enabled:
         from .draft_choices import ask_draft_choice
+        choice_label = field_label
+        if suggest_typos and typed_label and field_label == plan.field_label:
+            choice_label = typed_label
         try:
-            return await asyncio.to_thread(ask_draft_choice, context, draft.data, action, field_label,
-                                           original, replacement, content if action == "rewrite" else None)
+            return await asyncio.to_thread(ask_draft_choice, context, draft.data, action, choice_label,
+                                           original, replacement, content if action == "rewrite" else None,
+                                           suggest_typos=suggest_typos)
         except ToolFailure as error:
             return error.result.error.message, None
-    if ambiguous:
+    if needs_choice:
         return "초안에 같은 항목이나 문구가 여러 곳 있습니다. 상위 항목명까지 적어 주세요.", None
 
     section = draft.data["sections"][0]
