@@ -22,6 +22,11 @@ class HwpEditFailure(Exception):
         super().__init__(message)
 
 
+class DateTarget(BaseModel):
+    path: list[int] = Field(min_length=2, max_length=100)
+    original_text: str = Field(min_length=1, max_length=200)
+
+
 class HwpEditInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     original_text: str | None = Field(default=None, min_length=1, max_length=200)
@@ -29,6 +34,8 @@ class HwpEditInput(BaseModel):
     field_hint: str = Field(default="", max_length=100)
     page_number: int | None = Field(default=None, ge=1)
     field_direction: Literal["right", "below"] | None = None
+    inspect_dates: bool = False
+    date_targets: list[DateTarget] | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def bounded_text(self):
@@ -188,6 +195,25 @@ def input_cell(table, cell, request):
     return right[0] if len(right) == 1 else None
 
 
+def date_fields(view, label):
+    marker = re.compile(r"\s*((?:[0-9]{4}\s*)?년\s*(?:[0-9]{1,2}\s*)?월\s*(?:[0-9]{1,2}\s*)?일)\s*")
+    found = []
+    for p in view.paragraphs.values():
+        match = marker.fullmatch(p.text)
+        if not match:
+            if label and label.match(p.text):
+                return []  # An explicit field uses the normal label or table lookup.
+            continue
+        if p.identifier and len(match[1]) <= 200:
+            location = f"{p.path[0] + 1}구역 {p.path[1] + 1}번째 문단"
+            if p.cell is not None:
+                table, index = p.cell
+                cell = view.tables[table]["cells"][index]
+                location += f" · 표 {table + 1}, {cell['row'] + 1}행 {cell['col'] + 1}열"
+            found.append(dict(path=list(p.path), original_text=match[1], location=location))
+    return found
+
+
 def plan_edits(view, request):
     expected = view.texts.copy()
     ops, before, count, planned = [], [], 0, set()
@@ -195,6 +221,29 @@ def plan_edits(view, request):
     if request.original_text is None and not hint:
         raise HwpEditFailure("수정할 HWP 항목명을 확인하지 못했습니다.")
     label = re.compile(r"^\s*" + r"\s*".join(re.escape(c) for c in hint) + r"(?=$|\s|[:：(])") if hint else None
+    if request.original_text is None and not request.field_direction and hint in {"날짜", "일자", "년월일", "작성일"}:
+        dates = date_fields(view, label if hint != "년월일" else None)
+        if request.inspect_dates:
+            return [], expected, 0, dates
+        if request.date_targets:
+            wanted = {(tuple(t.path), t.original_text) for t in request.date_targets}
+            dates = [d for d in dates if (tuple(d["path"]), d["original_text"]) in wanted]
+            if len(dates) != len(request.date_targets):
+                raise HwpEditFailure("선택한 날짜 칸이 변경되었습니다. 위치를 다시 확인해 주세요.")
+        elif len(dates) > 1:
+            raise HwpEditFailure("날짜 입력 칸이 여러 곳입니다. 수정할 위치를 선택해 주세요.")
+        if not dates and hint == "년월일":
+            raise HwpEditFailure("지정한 날짜 입력 칸을 찾지 못했습니다.")
+        if dates:
+            for item in dates:
+                path, old = tuple(item["path"]), item["original_text"]
+                if old != request.replacement_text:
+                    ops.append(dict(op="replace", address={"id": view.paragraphs[path].identifier},
+                                    **{"from": old, "to": request.replacement_text}))
+                    expected[path] = expected[path].replace(old, request.replacement_text, 1)
+            return ops, expected, len(ops), dates
+    elif request.inspect_dates or request.date_targets:
+        raise HwpEditFailure("날짜 입력 칸을 다시 지정해 주세요.")
     for paragraph in view.paragraphs.values():
         source = paragraph.text
         cell_op = None

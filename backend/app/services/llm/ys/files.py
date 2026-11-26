@@ -14,15 +14,16 @@ from .service import scoped_draft
 
 def _render(template_path, title, sections):
     from app.services.llm.ljh.doc_draft_rendering import render_draft_file
-    from .draft_inline_fields import fill_inline_sections
+    from .draft_inline_fields import fill_date_sections, fill_inline_sections
 
     inline, regular = [], []
     for section in sections:
         target = section.get("fill_target") or {}
-        (inline if target.get("kind") == "hwpx_inline" else regular).append(section)
+        (inline if target.get("kind") in {"hwpx_inline", "hwp_date", "pdf_date"} else regular).append(section)
     content, _, suffix, mime_type, _ = render_draft_file(template_path, title, regular)
     if inline:
-        content = fill_inline_sections(content, inline)
+        content = (fill_inline_sections(content, inline) if suffix == ".hwpx"
+                   else fill_date_sections(content, inline, suffix))
     for section in regular:
         if section.get("status") != "user_edited":
             continue

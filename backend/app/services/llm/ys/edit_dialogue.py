@@ -59,7 +59,7 @@ def apply_answer(state, answer):
                for candidate in pending["candidates"]):
             return {"phase": "failed", "answer": "이 카드의 후보 위치를 다시 확인해야 합니다. 수정 요청을 다시 보내 주세요."}
         if selected is None and data.get("page_number"):
-            candidates = [c for c in pending["candidates"] if c["page_number"] == data["page_number"]]
+            candidates = [c for c in pending["candidates"] if c.get("page_number") == data["page_number"]]
         elif selected == "all":
             candidates = pending["candidates"]
         elif selected is not None and str(selected).isdigit() and int(selected) < len(pending["candidates"]):

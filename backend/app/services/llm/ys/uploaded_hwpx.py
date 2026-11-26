@@ -9,6 +9,7 @@ import zipfile
 from lxml import etree as XML
 
 from app.services.llm.contracts import ToolFailure
+from .date_fields import DATE_LINE, date_assignment
 from .uploaded_table_cells import choose_input_cell
 
 HP = "http://www.hancom.co.kr/hwpml/2011/paragraph"
@@ -310,11 +311,53 @@ def fields(root, hint, direction=None, *, allow_below=True):
     return found
 
 
-def edit_hwpx(content, arguments):
+def date_slots(package):
+    for section_index, (section, root) in enumerate(package.sections, 1):
+        tree = root.getroottree()
+        for index, paragraph in enumerate(root.iter(f"{{{HP}}}p"), 1):
+            runs = groups(paragraph)
+            if len(runs) != 1:
+                continue
+            cell = nearest(paragraph, "tc")
+            if cell is not None and cell.get("protect") == "1":
+                continue
+            match = DATE_LINE.fullmatch(runs[0].text)
+            if match:
+                yield dict(section_path=section, paragraph_path=tree.getelementpath(paragraph),
+                           location=f"{section_index}구역 {index}번째 문단", original_text=match[1]), (
+                               runs[0], match.start(1), match.end(1))
+
+
+def hwpx_date_candidates(package, arguments):
+    hint = "".join(arguments.field_hint.split()).removesuffix("란")
+    if hint != "년월일" and any(fields(root, hint) for _, root in package.sections):
+        return []
+    return list(date_slots(package))
+
+
+def edit_hwpx(content, arguments, *, selected_dates=None):
     """Return native bytes, count, PDF-style page list, and grounded old values."""
     if arguments.page_number is not None:
         fail("HWPX는 구역과 페이지가 일치하지 않아 현재 전체 문서 수정만 지원합니다. 페이지 번호를 빼고 요청해 주세요.")
     package = Package(content)
+    if date_assignment(arguments):
+        slots = hwpx_date_candidates(package, arguments)
+        if selected_dates:
+            slots = [(region, slot) for region, slot in slots if region in selected_dates]
+            if len(slots) != len(selected_dates):
+                fail("선택한 날짜 칸이 변경되었습니다. 위치를 다시 확인해 주세요.")
+        elif len(slots) > 1:
+            fail("날짜 입력 칸이 여러 곳입니다. 수정할 위치를 선택해 주세요.")
+        if not slots and "".join(arguments.field_hint.split()).removesuffix("란") == "년월일":
+            fail("지정한 날짜 입력 칸을 찾지 못했습니다.")
+        if slots:
+            changed, count = set(), 0
+            for region, (group, start, end) in slots:
+                if arguments.replacement_text != region["original_text"]:
+                    group.replace(start, end, arguments.replacement_text)
+                    changed.add(region["section_path"])
+                    count += 1
+            return package.save(changed) if changed else None, count, [], [region for region, _ in slots]
     if arguments.original_text == arguments.replacement_text:
         return None, 0, [], [{"original_text": arguments.original_text}]
     count, changed, before = 0, set(), []

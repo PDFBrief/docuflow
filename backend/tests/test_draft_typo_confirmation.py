@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 
 from app.services.llm.contracts import ToolResult
-from app.services.llm.ys import draft_choices, draft_requests, service
+from app.services.llm.ys import draft_batch, draft_choices, draft_requests, service
 
 
 def section(label, position):
@@ -67,6 +67,28 @@ def test_typo_requires_confirmation_even_when_planner_corrects_it(chat, planned)
     args = chat.write.call_args.args[1]
     assert args.section_ids == (chat.stored[0].id,)
     assert args.expected_revision == 3 and args.replacement == "스폰지밥"
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_batch_reply_uses_chosen_fuzzy_matches_in_request_order(chat, monkeypatch, changed):
+    chat.stored[:] = [section("제품 기술력 > 추후 확장성", 0), section("제품 기술력 > 향후 확장성", 1),
+                      section("신청 기업 정보 > 사업자번호 (법인번호)", 2)]
+    monkeypatch.setattr(draft_batch, "DialogueStore", lambda _: chat.store)
+    chat.write.return_value = ToolResult(status="success", data={"changed": changed})
+    plan = draft_requests.DraftEditPlan(action="set_value", edits=[
+        draft_batch.FieldAssignment(field_label="후 확장성", replacement="추가 생산"),
+        draft_batch.FieldAssignment(field_label="사업자번호", replacement="123"),
+    ])
+    _, card = chat.request("후 확장성", "후 확장성", plan=plan,
+                           instruction="후 확장성은 추가 생산으로 바꾸고 사업자번호는 123으로 바꿔")
+    assert "향후 확장성" in card["choices"][1]["label"]
+    next_card = chat.answer("2").interaction
+    assert "사업자번호 (법인번호)" in next_card["choices"][0]["label"]
+    reply = chat.answer("1")
+    names = "‘향후 확장성’, ‘사업자번호 (법인번호)’"
+    assert reply == (f"초안의 {names} 항목에 요청한 값을 반영했습니다." if changed
+                     else f"{names} 항목에 이미 요청한 값이 있습니다.")
+    assert chat.write.call_args.args[1].values == {chat.stored[1].id: "추가 생산", chat.stored[2].id: "123"}
 
 
 def test_tied_candidates_require_one_specific_selection(chat):

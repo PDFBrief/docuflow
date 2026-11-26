@@ -17,6 +17,10 @@ def section_location(section):
     locator = target.get("source_locator") or {}
     table = locator.get("table_index_in_section", locator.get("table_index"))
     parts = [f"양식 {section.position + 1}번째 항목"]
+    if target.get("location"):
+        parts.append(target["location"])
+    elif target.get("page_number"):
+        parts.append(f"{target['page_number']}쪽")
     if all(isinstance(n, int) for n in (table, target.get("row"), target.get("column"))):
         parts.append(f"표 {table + 1}, {target['row'] + 1}행 {target['column'] + 1}열")
     return f"{section.field_label} ({' · '.join(parts)})"
@@ -70,6 +74,21 @@ def ask_draft_choice(context, data, action, field_label, original, replacement, 
     return str(reply), reply.interaction
 
 
+def restore_batch_options(dialogue, state):
+    """Older pending cards saved just the section ID for an unambiguous match."""
+    missing = [item for item in state["assignments"] if "options" not in item]
+    if not missing:
+        return
+    with dialogue.store.factory() as db:
+        draft = scoped_draft(db, dialogue.context, UUID(state["draft_id"]))
+        for item in missing:
+            sections = matching_sections(db, draft, GetDraftInput(section_id=item["section_id"]), dialogue.context)
+            if not sections:
+                raise ToolFailure("revision_conflict", "선택한 항목이 변경되었습니다. 다시 요청해 주세요.")
+            section = sections[0]
+            item["options"] = [dict(section_id=str(section.id), field_label=section.field_label, position=section.position)]
+
+
 def answer_draft_choice(dialogue, state, content):
     store = dialogue.store
     pending = state["question"]
@@ -82,6 +101,24 @@ def answer_draft_choice(dialogue, state, content):
             key = pending["choices"][0]["value"]
         if key is None:
             return store.save(state, DialogueReply("수정할 항목을 목록에서 선택해 주세요.", public_question(pending)))
+        if "assignments" in state:
+            from .draft_batch import batch_arguments, batch_result, next_choice
+            item = next(item for item in state["assignments"] if "section_id" not in item)
+            item["section_id"] = key
+            pending = next_choice(state)
+            if pending:
+                return store.save({**state, "question": pending}, DialogueReply(pending["text"], public_question(pending)))
+            args = batch_arguments(state)
+            if args is None:
+                reply = DialogueReply("같은 칸이 두 번 지정되었습니다. 각 칸에 넣을 값을 하나씩 적어 주세요.",
+                                      {"type": "edit_result", "status": "failed"})
+            else:
+                try:
+                    restore_batch_options(dialogue, state)
+                    reply = batch_result(handle_edit_draft(dialogue.context, args), state)
+                except ToolFailure as error:
+                    reply = DialogueReply(error.result.error.message, {"type": "edit_result", "status": "failed"})
+            return store.save({**state, "phase": reply.interaction.get("status", "completed"), "question": None}, reply)
         targets = state["targets"]
         selected = list(targets.values()) if key == "all" else [targets[key]]
         common = dict(draft_id=state["draft_id"], expected_revision=state["revision"])

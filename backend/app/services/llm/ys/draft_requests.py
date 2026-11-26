@@ -12,6 +12,7 @@ from app.models import DraftSection
 from app.services.llm.chat_attachments import FILENAME
 from app.services.llm.contracts import ToolFailure, ToolResult
 from app.services.llm.tools import AgentTool
+from .draft_batch import FieldAssignment, assignments_from_message, edit_assignments
 from .schemas import EditDraftInput, EditTarget, GetDraftInput
 from .service import compact_field_label, scoped_draft
 from .uploaded_schemas import AFFIRMATIVE_EDIT, field_assignment_pattern
@@ -27,11 +28,14 @@ class DraftEditPlan(BaseModel):
     field_label: str | None = Field(default=None, max_length=300)
     original_text: str | None = Field(default=None, max_length=8000)
     replacement: str | None = Field(default=None, max_length=8000)
+    edits: list[FieldAssignment] | None = None
 
 
 DRAFT_EDIT_PROMPT = (
     "현재 요청에서 기존 신청서 초안을 실제로 수정하라는 지시만 구조화하세요. "
-    "조회, 방법 질문, 예시, 인용, 수정 금지, 새 초안 생성, 업로드 원본 수정, 서로 다른 여러 변경은 action=null입니다. "
+    "조회, 방법 질문, 예시, 인용, 수정 금지, 새 초안 생성, 업로드 원본 수정은 action=null, edits=null입니다. "
+    "같은 초안의 여러 항목에 각각 다른 값을 넣으면 action=set_value, edits에 모든 field_label과 replacement 쌍을 순서대로 넣으세요. "
+    "여러 항목일 때 최상위 field_label, replacement는 null입니다. 단일 수정은 기존 필드에 넣고 edits=null입니다. "
     "항목 값 전체를 채우거나 바꾸면 set_value, 특정 원문 교체는 replace, 삭제는 delete, "
     "지시에 따른 재작성은 rewrite, 특정 원문 뒤 추가는 insert_after입니다. "
     "항목명과 새 값만 있는 지시는 set_value이며 original_text는 null입니다. 항목명을 기존 값에 복사하지 마세요. "
@@ -80,7 +84,8 @@ def check_draft_selectors(context, draft_id, content, plan):
                 leaves.append(plan.field_label)
             label = direct_assignment(instruction, leaves, plan.replacement)
             if not label:
-                label = direct_assignment(instruction, [s.field_label for s in template_inline_sections(db, draft, context)],
+                label = direct_assignment(instruction, [s.field_label for s in template_inline_sections(
+                    db, draft, context, compact_field_label(plan.field_label or instruction))],
                                           plan.replacement)
             if label:
                 return plan.model_copy(update={"field_label": label, "original_text": None, "action": "set_value"})
@@ -121,6 +126,22 @@ async def edit_requested_draft(get_tool: AgentTool, edit_tool: AgentTool, conten
         )
     except (ValidationError, ValueError, TypeError):
         plan = DraftEditPlan()
+    title = plan.draft_title if plan.draft_title and plan.draft_title in content else None
+    command = content.strip()
+    if title and command.startswith(title):
+        command = command[len(title):].lstrip().removeprefix("에서").lstrip()
+    proposals = list(plan.edits or [])
+    if plan.action in {"set_value", "replace"} and plan.field_label and plan.replacement:
+        pair = FieldAssignment(field_label=plan.field_label, replacement=plan.replacement)
+        if pair not in proposals:
+            proposals.append(pair)
+    assignments = assignments_from_message(command, proposals)
+    if assignments is not None:
+        if not assignments:
+            return "각 항목과 새 값을 ‘항목은 새 값으로 바꾸고 다음 항목은 새 값으로 바꿔줘’처럼 적어 주세요.", None
+        return await edit_assignments(get_tool, edit_tool, assignments, plan, title)
+    if plan.edits and len(plan.edits) == 1 and plan.action == "set_value" and not plan.field_label:
+        plan = plan.model_copy(update=plan.edits[0].model_dump())
     if not plan.action or not (plan.field_label or plan.original_text):
         return "초안에서 수정할 항목명이나 원문과 변경할 내용을 함께 적어 주세요.", None
 

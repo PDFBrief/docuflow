@@ -112,6 +112,10 @@ def cleanup_unpublished(path, identifier, factory):
 
 def edit_bytes(original, suffix, arguments, target=None):
     regions = (target or {}).get("regions", [])
+    if regions and suffix == ".hwp":
+        return edit_hwp(original, arguments, selected_dates=regions)
+    if regions and suffix == ".hwpx":
+        return edit_hwpx(original, arguments, selected_dates=regions)
     if suffix in NATIVE_EDITORS:
         return NATIVE_EDITORS[suffix](original, arguments)
     if arguments.original_text is None:

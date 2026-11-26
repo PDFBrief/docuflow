@@ -18,7 +18,7 @@ from app.models.drafts import Draft, DraftSection, DraftRevision
 from app.models.documents import DocumentVersion
 from app.services.llm.contracts import AgentContext, ToolFailure, ToolResult
 from .prompts import REWRITE_SYSTEM_PROMPT
-from .schemas import EditDraftInput, GetDraftInput, SelectedDraftFields
+from .schemas import DraftFieldValues, EditDraftInput, GetDraftInput, SelectedDraftFields
 from .draft_inline_fields import template_inline_sections
 from .draft_source_headings import resolve_source_headings
 
@@ -115,7 +115,7 @@ def matches_short_field_label(field_label, requested):
     heading, _, leaf = field_label.rpartition(" > ")
     leaf = compact_field_label(leaf)
     # A standalone Korean year/month/day placeholder is a date field.
-    names = (leaf, "날짜", "일자") if leaf == "년월일" else (leaf,)
+    names = (leaf, "날짜", "일자", "작성일") if leaf == "년월일" else (leaf,)
     for name in names:
         if not name or not requested.endswith(name):
             continue
@@ -236,10 +236,10 @@ def matching_sections(db, draft, arguments, context, *, suggest_typos=False):
                                         compact_field_label(section.field_label.rsplit(" > ", 1)[-1]))
 
     sections = [s for s in stored if matches_label(s)]
-    if (wanted and all(s.field_key.startswith("hwpx_inline:") for s in sections)
+    if (wanted and all(s.field_key.startswith(("hwpx_inline:", "hwp_date:", "pdf_date:", "hancom_guide:")) for s in sections)
             or arguments.section_id and not sections):
         known = {s.id for s in stored}
-        discovered = [s for s in template_inline_sections(db, draft, context)
+        discovered = [s for s in template_inline_sections(db, draft, context, wanted)
                       if s.id not in known and (not arguments.section_id or arguments.section_id == s.id)]
         sections.extend(s for s in discovered if matches_label(s))
         if wanted and not sections:
@@ -288,7 +288,7 @@ def get_draft(context: AgentContext, arguments: GetDraftInput, *, session_factor
                 }, missing_information=["수정할 초안을 제목으로 지정해 주세요."])
             draft = drafts[0]
 
-        sections = matching_sections(db, draft, arguments, context)
+        sections = matching_sections(db, draft, arguments, context, suggest_typos=arguments._suggest_typos)
         if not sections:
             return ToolResult(status="needs_input", data={"draft_id": str(draft.id), "revision": draft.revision,
                                                          "title": draft.title[:500]},
@@ -348,7 +348,7 @@ def snapshot(draft, sections):
                 for s in sections]}
 
 
-def edit_draft(context: AgentContext, arguments: EditDraftInput | SelectedDraftFields, *, session_factory=None, rewrite=None):
+def edit_draft(context: AgentContext, arguments: EditDraftInput | SelectedDraftFields | DraftFieldValues, *, session_factory=None, rewrite=None):
     factory = session_factory or get_session_factory()
     fingerprint = hashlib.sha256(arguments.model_dump_json().encode()).hexdigest()
     # Do not hold a DB transaction or row lock while waiting for model inference.
@@ -373,23 +373,26 @@ def edit_draft(context: AgentContext, arguments: EditDraftInput | SelectedDraftF
             raise ToolFailure("revision_conflict", "초안이 변경되었습니다. 최신 버전을 확인한 뒤 다시 요청해주세요.")
         if draft.status not in ("editing", "review"):
             raise ToolFailure("permission_denied", "승인 또는 내보내기가 완료된 초안은 편집 상태로 전환한 뒤 수정해주세요.")
-        if isinstance(arguments, SelectedDraftFields):
+        if isinstance(arguments, (SelectedDraftFields, DraftFieldValues)):
+            values = (arguments.values if isinstance(arguments, DraftFieldValues)
+                      else dict.fromkeys(arguments.section_ids, arguments.replacement))
             selected = list(db.scalars(select(DraftSection).where(
-                DraftSection.draft_id == draft.id, DraftSection.id.in_(arguments.section_ids))))
-            missing_ids = set(arguments.section_ids) - {s.id for s in selected}
+                DraftSection.draft_id == draft.id, DraftSection.id.in_(list(values)))))
+            missing_ids = values.keys() - {s.id for s in selected}
             if missing_ids:
                 selected.extend(s for s in template_inline_sections(db, draft, context) if s.id in missing_ids)
             changes = {}
             found = set()
             for item in selected:
                 found.add(item.id)
+                replacement = values[item.id]
                 limit = item.writing_rules.get("max_characters")
-                if isinstance(limit, int) and len(arguments.replacement) > limit:
+                if isinstance(limit, int) and len(replacement) > limit:
                     return ToolResult(status="needs_input", missing_information=[
                         f"‘{item.field_label}’ 항목에 {limit}자까지 입력할 수 있습니다."])
-                if item.content != arguments.replacement or item.status != "user_edited":
-                    changes[item.id] = (item.content, item.revision, arguments.replacement)
-            if found != set(arguments.section_ids):
+                if item.content != replacement or item.status != "user_edited":
+                    changes[item.id] = (item.content, item.revision, replacement)
+            if found != values.keys():
                 raise ToolFailure("revision_conflict", "선택한 항목이 변경되었습니다. 다시 요청해 주세요.")
         else:
             section = db.scalar(select(DraftSection).where(
@@ -413,7 +416,7 @@ def edit_draft(context: AgentContext, arguments: EditDraftInput | SelectedDraftF
             if section in db:
                 db.expunge(section)
 
-    if isinstance(arguments, SelectedDraftFields):
+    if isinstance(arguments, (SelectedDraftFields, DraftFieldValues)):
         return commit_edits(factory, context, arguments, fingerprint, changes, {"changed_count": len(changes)})
     if arguments.action == "rewrite":
         replacement = (rewrite or rewrite_text)(arguments, section)

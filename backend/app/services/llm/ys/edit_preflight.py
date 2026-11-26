@@ -11,6 +11,9 @@ from app.services.llm.contracts import AgentContext, AttachedUpload, ToolFailure
 from .uploaded_schemas import ReplaceUploadedTextInput
 from .pdf_field_selection import infer_field_aliases, select_field_labels
 from .uploaded_pdf import discover_field_labels, resolve_field_values
+from .date_fields import date_assignment
+from .uploaded_hwp import edit_hwp
+from .uploaded_hwpx import Package, hwpx_date_candidates
 from . import uploaded_documents as documents
 
 
@@ -129,15 +132,21 @@ def inspect_plan(state, factory):
             if suffix == ".xlsx" and state.get("unsupported_selector"):
                 raise ToolFailure("invalid_arguments", "XLSX는 시트·셀 주소 지정 수정을 지원하지 않습니다.")
             content = documents.read_original(version)
-            if suffix == ".pdf" and arguments.original_text is None and not target["regions"]:
-                candidates = pdf_candidates(content, arguments, infer_aliases=infer_aliases)
-                if len(candidates) > 30:
+            if arguments.original_text is None and not target["regions"]:
+                candidates = []
+                if suffix == ".pdf":
+                    candidates = pdf_candidates(content, arguments, infer_aliases=infer_aliases)
+                elif date_assignment(arguments) and suffix == ".hwpx" and not arguments.page_number:
+                    candidates = [item for item, _ in hwpx_date_candidates(Package(content), arguments)]
+                elif date_assignment(arguments) and suffix == ".hwp" and not arguments.page_number:
+                    candidates = edit_hwp(content, arguments, inspect_dates=True)[3]
+                if suffix == ".pdf" and len(candidates) > 30:
                     return {**common, "question": question("page", "수정할 항목이 여러 페이지에 많습니다. 확인할 PDF 페이지 번호를 적어 주세요."), "phase": "ask"}
                 if len(candidates) > 1 and (
-                    any(c.get("field_label") or c["original_text"] == "" for c in candidates)
+                    any(c.get("field_label") or c.get("date_slot") or c.get("location") or c["original_text"] == "" for c in candidates)
                     or len({c["original_text"] for c in candidates}) > 1
                 ):
-                    opts = [choice(" · ".join(filter(None, (f"{c['page_number']}쪽", c.get("field_label"),
+                    opts = [choice(" · ".join(filter(None, (c.get("location") or f"{c['page_number']}쪽", c.get("field_label"),
                                         c["original_text"][:80] or "빈칸"))), str(index)) for index, c in enumerate(candidates)]
                     opts.append(choice("표시한 항목 모두", "all"))
                     return {**common, "question": question("location", f"{arguments.filename}에서 {arguments.field_hint}의 값이 여러 곳입니다. 어느 위치를 수정할까요?", choices=opts,

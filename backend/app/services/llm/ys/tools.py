@@ -4,7 +4,7 @@ import logging
 from uuid import UUID
 
 from app.services.llm.contracts import AgentContext, ToolFailure, ToolResult
-from .schemas import EditDraftInput, GetDraftInput, SelectedDraftFields
+from .schemas import DraftFieldValues, EditDraftInput, GetDraftInput, SelectedDraftFields
 from .service import edit_draft, get_draft
 from .files import refresh_draft_file
 
@@ -15,7 +15,7 @@ def handle_get_draft(context: AgentContext, arguments: GetDraftInput) -> ToolRes
     return get_draft(context, arguments)
 
 
-def handle_edit_draft(context: AgentContext, arguments: EditDraftInput | SelectedDraftFields) -> ToolResult:
+def handle_edit_draft(context: AgentContext, arguments: EditDraftInput | SelectedDraftFields | DraftFieldValues) -> ToolResult:
     report_progress("초안 수정 내용 반영 중")
     result = edit_draft(context, arguments)
     if result.status != "success":
