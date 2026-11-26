@@ -10,6 +10,7 @@ from .edit_dialogue import public_question
 from .edit_dialogue_store import DialogueReply, DialogueStore
 from .edit_preflight import choice, question
 from .schemas import DraftFieldValues, GetDraftInput
+from .service import compact_field_label, matches_exact_field_label
 from .uploaded_schemas import AFFIRMATIVE_EDIT, non_editing_reason
 
 
@@ -140,15 +141,21 @@ async def edit_assignments(get_tool, edit_tool, assignments, plan, title):
         if state.get("revision", data["revision"]) != data["revision"]:
             return "조회 중 초안이 변경됐습니다. 다시 요청해 주세요.", None
         state.update(draft_id=draft_id, revision=data["revision"], title=data["title"])
-        confirm_candidate = not data.get("sections")
+        sections = data.get("sections", [])
+        confirm_candidate = not sections
+        if context.edit_dialogue_enabled and sections:
+            confirm_candidate = len(sections) > 1 or (" " in pair.field_label and not matches_exact_field_label(
+                sections[0]["field_label"], compact_field_label(pair.field_label)))
         if confirm_candidate and context.edit_dialogue_enabled:
             retry = query.model_copy(update={"draft_id": draft_id})
-            if pair.field_label.endswith(("날짜", "일자")):
+            date_retry = not sections and pair.field_label.endswith(("날짜", "일자"))
+            if date_retry:
                 # A qualified date may refer to an unlabelled signature date.
-                retry.field_label = "년 월 일"
-            else:
+                date_query = retry.model_copy(update={"field_label": "년 월 일"})
+                result = ToolResult.model_validate_json(await get_tool.aexecute(date_query))
+            if not date_retry or not (result.error or result.data.get("sections")):
                 retry._suggest_typos = True
-            result = ToolResult.model_validate_json(await get_tool.aexecute(retry))
+                result = ToolResult.model_validate_json(await get_tool.aexecute(retry))
             if result.error:
                 return result.error.message, None
             data = result.data

@@ -20,6 +20,7 @@ from app.services.llm.contracts import AgentContext, ToolFailure, ToolResult
 from .prompts import REWRITE_SYSTEM_PROMPT
 from .schemas import DraftFieldValues, EditDraftInput, GetDraftInput, SelectedDraftFields
 from .draft_inline_fields import template_inline_sections
+from .draft_semantic_search import lexical_confident, semantic_candidates
 from .draft_source_headings import resolve_source_headings
 
 
@@ -110,6 +111,10 @@ def compact_field_label(label: str) -> str:
     return "".join(unicodedata.normalize("NFKC", label).casefold().split())
 
 
+def matches_exact_field_label(field_label, requested):
+    return requested in (compact_field_label(field_label), compact_field_label(field_label.rsplit(" > ", 1)[-1]))
+
+
 def matches_short_field_label(field_label, requested):
     """Match a leaf and an ordered abbreviation of its actual heading."""
     heading, _, leaf = field_label.rpartition(" > ")
@@ -196,7 +201,7 @@ def _label_similarity(requested, actual):
     return (spelling + overlap) / 2
 
 
-def _typo_candidates(sections, field_label):
+def _scored_typo_candidates(sections, field_label):
     heading, _, leaf = field_label.rpartition(" > ")
     selectors = [(heading, leaf)]
     if not heading:
@@ -220,7 +225,30 @@ def _typo_candidates(sections, field_label):
             best = max(best, field_score * heading_score)
         if best:
             ranked.append(((-best, section.position, section.id), section))
-    return [section for _, section in sorted(ranked, key=lambda item: item[0])]
+    return [(-rank[0], section) for rank, section in sorted(ranked, key=lambda item: item[0])]
+
+
+def _retain_lexical_matches(semantic, lexical, *, exact_only=False):
+    """Keep explicit label matches selectable even when cosine ranks them low."""
+    lexical_ids = {section.id for section in lexical}
+    choices = [section for section in semantic if not exact_only or section.id in lexical_ids]
+    shown = {section.id for section in choices}
+    return choices + [section for section in lexical if section.id not in shown]
+
+
+def _hybrid_candidates(draft_id, eligible, field_label, short_matches):
+    short_ids = {section.id for section in short_matches}
+    scored = [(1.0, section) for section in short_matches]
+    scored.extend((score, section) for score, section in _scored_typo_candidates(eligible, field_label)
+                  if section.id not in short_ids)
+    if lexical_confident([score for score, _ in scored]):
+        return [section for _, section in scored]
+
+    semantic = semantic_candidates(draft_id, eligible, field_label)
+    if semantic is None:
+        # A model failure must not erase the existing user-confirmed spelling suggestions.
+        return [section for _, section in scored]
+    return _retain_lexical_matches(semantic, short_matches)
 
 
 def matching_sections(db, draft, arguments, context, *, suggest_typos=False):
@@ -232,23 +260,26 @@ def matching_sections(db, draft, arguments, context, *, suggest_typos=False):
         resolve_source_headings(db, draft, context, stored)
     wanted = compact_field_label(arguments.field_label)
     def matches_label(section):
-        return not wanted or wanted in (compact_field_label(section.field_label),
-                                        compact_field_label(section.field_label.rsplit(" > ", 1)[-1]))
+        return not wanted or matches_exact_field_label(section.field_label, wanted)
 
+    eligible = stored
     sections = [s for s in stored if matches_label(s)]
     if (wanted and all(s.field_key.startswith(("hwpx_inline:", "hwp_date:", "pdf_date:", "hancom_guide:")) for s in sections)
             or arguments.section_id and not sections):
         known = {s.id for s in stored}
         discovered = [s for s in template_inline_sections(db, draft, context, wanted)
                       if s.id not in known and (not arguments.section_id or arguments.section_id == s.id)]
+        eligible = [*stored, *discovered]
         sections.extend(s for s in discovered if matches_label(s))
         if wanted and not sections:
-            sections = [s for s in (*stored, *discovered) if matches_short_field_label(s.field_label, wanted)]
-            if suggest_typos:
-                exact_ids = {s.id for s in sections}
-                near = _typo_candidates([*stored, *discovered], arguments.field_label)
-                return sections + [s for s in near if s.id not in exact_ids]
+            sections = [s for s in eligible if matches_short_field_label(s.field_label, wanted)]
+            if suggest_typos and arguments.section_id is None and not arguments.text:
+                return _hybrid_candidates(draft.id, eligible, arguments.field_label, sections)
         sections.sort(key=lambda s: (s.position, s.id))
+    if suggest_typos and wanted and len(sections) > 1 and arguments.section_id is None and not arguments.text:
+        # Exact duplicates are undecided, but their explicit choices (including “all”) stay intact.
+        semantic = semantic_candidates(draft.id, eligible, arguments.field_label)
+        return _retain_lexical_matches(semantic or [], sections, exact_only=True)
     return [s for s in sections if not arguments.text or arguments.text in s.content
             or (not wanted and arguments.text in s.field_label)]
 
